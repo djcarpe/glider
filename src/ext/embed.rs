@@ -1233,10 +1233,8 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
         handled: 0,
     };
     let mut done = false;
-    if run.phase != CLEANUP {
-        if job.advance(g, &mut run, &mut cx)? {
-            run.next(CLEANUP);
-        }
+    if run.phase != CLEANUP && job.advance(g, &mut run, &mut cx)? {
+        run.next(CLEANUP);
     }
     let target = cx.target.clone();
     cx.out.flush(g, &target)?;

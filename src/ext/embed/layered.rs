@@ -102,18 +102,15 @@ pub(super) fn fastrp(g: &Graph, a: &Args) -> Result<Layered> {
     };
     let self_weight = finite(a, "self_weight", 0.0)?;
     let beta = finite(a, "normalization", 0.0)?;
-    let beta2 = match beta {
-        b if b == -1.0 => -2,
-        b if b == -0.5 => -1,
-        b if b == 0.0 => 0,
-        b if b == 0.5 => 1,
-        b if b == 1.0 => 2,
-        b => {
-            return Err(Error::Msg(format!(
-                "normalization: {b} is not one of -1, -0.5, 0, 0.5, 1 (powers computed with a square root and a division, the same on every target)"
-            )))
-        }
-    };
+    let beta2 = [-1.0, -0.5, 0.0, 0.5, 1.0]
+        .iter()
+        .position(|b| *b == beta)
+        .map(|i| i as i8 - 2)
+        .ok_or_else(|| {
+            Error::Msg(format!(
+                "normalization: {beta} is not one of -1, -0.5, 0, 0.5, 1 (powers computed with a square root and a division, the same on every target)"
+            ))
+        })?;
     let sparsity = int_in(a, "sparsity", 3, 1, 1_000_000)?;
     let seed = a.get("seed").and_then(|v| v.as_i64()).unwrap_or(0) as u64;
     let start_labels = match a.str("start").map(|s| s.to_ascii_lowercase()).as_deref() {

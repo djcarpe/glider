@@ -362,7 +362,7 @@ impl Pool {
     fn wipe(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool> {
         cx.out.flush_ext(g)?;
         let sid = cx.target.sid;
-        for tag in [b'm', b'M'] {
+        for tag in *b"mM" {
             let prefix = key(tag, sid, &[]);
             loop {
                 let batch = scan(g, &prefix, None, SCAN);

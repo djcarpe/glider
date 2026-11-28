@@ -896,3 +896,123 @@ deletes, with an edge space) look up and remove their vectors.
 - A space cannot be altered, only dropped and made again.
 - Staleness needs `changes`, and is as good as what it can answer for
   (its cap and `release` push old changes out: such vectors turn unknown).
+
+## `embed`: vectors from the graph itself
+
+`embed` computes vectors from the graph, with no model and nothing
+outside the engine, and writes them into `vector` spaces. Use them to find
+things that are built alike (a station like this station) or to let a
+text vector reach what surrounds a node (a question worded like a work
+instruction finding the station that carries it). Two nodes whose vectors
+lie close together are candidates to look at, never the same thing: the
+procedures write vector spaces and nothing else.
+
+```
+CREATE EXTENSION changes        so that spaces can be brought up to date from what changed
+CREATE EXTENSION vector
+CREATE EXTENSION embed
+CALL embed.fastrp(space: "shape", dims: 64, iterations: 4, types: ["HAS_SIDE", ...], dir: "out", seed: 1)
+CALL embed.fastrp(space: "shape", ..., start: "labels")        structure alone, not which node
+CALL embed.fastrp(space: "mixed", from: "text", mix: 0.5)      start from another space's vectors
+CALL embed.propagate(space: "near", from: "text", hops: 2, weights: [1, 0.5, 0.25],
+                     type_weights: [["HAS_INSTRUCTION", 2]])
+CALL embed.pool(space: "stations", from: "text", by: "radius", radius: 4, labels: ["Station"], dir: "out")
+CALL embed.pool(space: "groups", from: "text", by: "property", key: "community")
+CALL embed.pool(space: "whole", from: "text", by: "graph")
+CALL embed.edges(space: "links", from: "shape", op: "mean", types: ["USES_TOOL"])
+CALL embed.fastrp(space: "shape", ..., update: true)           only what can have changed
+CALL embed.fastrp(space: "shape", ..., limit: 100000)          in pieces: repeat until done
+CALL embed.runs()                CALL embed.cancel(space: "shape")
+CALL vector.complete(space: "shape")                           then record the space complete
+```
+
+**The procedures.**
+
+- `embed.fastrp`: FastRP (Chen et al., 2019). Every node starts from a
+  very sparse random vector (elements +1, -1 or 0, `sparsity:` 3 meaning
+  one in three is not zero), drawn from `seed:` and the node's id, or
+  its `identity:` property's value, or with `start: "labels"` its label
+  names, so nodes are told apart only by what surrounds them. With
+  `from:` the start is mixed with the node's vector in that space
+  (`mix:`, 0.5; the space keeps that space's dimensions). Each of
+  `iterations:` (3) layers averages the layer before over the followed
+  edges (`types:`, all by default; `dir:` `both` by default) and brings it
+  to unit length; the vector is the sum of the layers weighted by
+  `weights:` (one a layer, 1 each) plus `self_weight:` (0) of the start,
+  at unit length. `normalization:` (-1, -0.5, 0, 0.5 or 1) scales each
+  start by its degree to that power, as in the paper. A node with no
+  followed edges gets its start. `labels:` chooses the nodes that get a
+  vector; all nodes are computed. The space is cosine, normalised,
+  `follows: "edges"`.
+- `embed.propagate`: each node's vector in `from:` blended with its
+  neighbours': hop k is the mean of hop k-1 over the followed edges whose
+  far end has a vector (weighted by `type_weights:`, pairs of a type and a
+  weight above 0), and the vector is the sum over hops 0 to `hops:` (2)
+  of `weights:` (1, 0.5, 0.25, ...) times each hop (at unit length, in a
+  cosine or normalised source). It stays in the source's dimensions and
+  metric, and the space names the source's model and version, so a query
+  vector from that model can search it. A node with nothing within reach
+  has no vector.
+- `embed.pool`: one vector for each group, the mean of its members'
+  vectors in `from:`, in a space of keys: `by: "radius"`, a node of
+  `labels:` and the nodes within `radius:` (1) followed hops of it, key
+  `around:<id>` (or `around:<identity value>` with `identity:`; `prefix:`
+  changes `around`); `by: "property"`, the nodes sharing a value of
+  `key:`, key `<property>=<value>`; `by: "graph"`, every node (of
+  `labels:`), key `graph`. A radius group above `max_members:` (100,000)
+  is refused.
+- `embed.edges`: a vector for each followed edge from its endpoints'
+  vectors in `from:`: `op:` `mean` ((a+b)/2), `hadamard` (a*b) or
+  `difference` (b-a), plus `type_weight:` (0.5) times a random unit
+  vector of its type. An edge an endpoint of which has no vector has none.
+
+Each space records the procedure (`algorithm`), every setting
+(`config`, including the source space's name, model and when it was
+made), the code version (`embed-fastrp/1`, ...) and what its vectors
+follow, so it says what made it. The same database, arguments and seed
+give the same bits on both tiers and every toolchain; with `identity:`
+(and `start: "labels"`), the same data under other ids gives vectors
+within 1e-6 an element and the same nearest neighbours.
+
+**Runs, in pieces.** A call returns one row: `done`, the `phase` and
+where it `stopped_at`, the records it `handled`, and the totals so far.
+With `limit:` a call handles at most that many records (nodes, edges,
+journal entries, set members) and returns; repeat the same call until
+`done` is true, letting other statements through between calls. What a
+run needs between two records is kept in the extension's keyspace, not
+in memory, so pieces give exactly the bytes of one call. If a node or an
+edge changes between two calls, or the source or target space is written
+by something else, the next call is refused ("must start again") and
+writes nothing; repeat it with `restart: true`. While a run is under way
+the space says it is not known to be current; a run never records the
+space complete. When it is done, run `CALL vector.complete(space:)`.
+
+**Bringing a space up to date.** `update: true` recomputes only what can
+have changed since the last finished run of that space: the nodes the
+change journal names (and nodes whose source vector was put again), then
+everything within `iterations:` (or `hops:`, or `radius:`) hops against
+the followed direction; for `pool`, the groups those touch; for `edges`,
+the edges the journal names and the edges at changed source vectors. The
+result is byte for byte what a full run on the current graph gives. When
+the journal cannot answer (it is not installed, or its floor is past the
+last run, after a `CLEAR`, a source vector removed with `vector.delete`,
+the space written by something else), the call says why and refuses, or
+with `otherwise: "full"` makes a full run and says why in `why`.
+
+### Limits
+
+- What is within reach of a change can be most of the graph: a node
+  joined to a hub (a catalogue tool used by thousands of work elements)
+  reaches everything the hub reaches. An update is then about as dear as
+  a full run (`bench/KNOWLEDGE.md`, "Embeddings").
+- A run's state is the size of its result or more while it runs (for
+  `fastrp` and `propagate`, two iterates and a sum a node), in the
+  keyspace and the log; a file database in one call holds all of it in
+  one transaction. Use `limit:` on large graphs.
+- Every node change is taken as a change, even a property the vectors do
+  not depend on (the journal does not say which property changed).
+- Means forget how many: a hub with two leaves and one with one look
+  alike two hops out.
+- Trained embeddings (random walks, graph2vec), subtree counts and text
+  models are not here; the stand-in text vectors of the benchmark are a
+  hashed bag of words.

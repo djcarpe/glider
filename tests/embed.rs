@@ -263,7 +263,7 @@ fn every_procedure_writes_a_space_that_says_what_made_it() {
         assert!(!vs.is_empty(), "{what}");
         let mut st = q(&mut g, &format!("CALL vector.complete(space: '{name}')"));
         assert_eq!(col(&st, "stale"), Value::Int(0), "{what}");
-        st = q(&mut g, &format!("CALL vector.spaces()"));
+        st = q(&mut g, "CALL vector.spaces()");
         assert!(!st.rows.is_empty());
     }
     // Keys a caller can predict.
