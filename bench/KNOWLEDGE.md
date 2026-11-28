@@ -192,11 +192,11 @@ every measurement in `MEASURES`, appending JSON lines to
 | `vector.stale` | after a property set on 100 nodes: `search_after_change_ms` (one search, which must report the space undetermined), then `rows`, `calls` (slices of 1,000), `ms` for the whole list |
 | `vector.drop` | `ms` |
 | `embed.text` | the stand-in text vectors (`bench/src/embed.rs`) put as space `text`: `dims`, `vectors`, `ms`, `bytes` |
-| `embed.run` | per `procedure` and `space`, a full run (`mode`; on the file tier above 500,000 nodes in slices of 250,000 records, and `fastrp` also in slices of 100,000 everywhere, with `same_as_one_call`): `ms`, `calls`, `rss_before_mb`, `rss_added_mb`, `log_bytes` (revision moved), `vectors`, `bytes` (from `vector.spaces()`) |
+| `embed.run` | per `procedure` and `space`, a full run in one call (`mode`; `fastrp` also in slices of 100,000 records, with `same_as_one_call` and `scratch_peak_bytes`, the most its working directory held between two calls): `ms`, `calls`, `rss_before_mb`, `rss_added_mb`, `log_bytes` (revision moved: the log, and what a replica is sent), `db_bytes_before` / `db_bytes_after` (`Graph::file_len`, the file tier checkpointed before and after), `vectors`, `bytes` (from `vector.spaces()`). Lines labelled `g11-embed` are the first version, whose working state was in the keyspace |
 | `embed.alike` | per `space` (`shape`: `fastrp` from node starts; `shape_l`: from label starts), stations' nearest stations (`sampled` of `stations`, at most 1,000): `p_at_k` and `r_at_k` for k of 1, 5, 10, 50 (same design), `r_precision`; beside it, depth-4 colours: `colour_precision`, `colour_recall`, `colour_alone` (stations alone in their colour) |
 | `embed.found` | per `space` (`text`, `near`), `k` (10, 50) and question `kind` (and `all`): `questions`, mean `recall` and `precision` of the expected ids among the first k results that are not anchors |
 | `embed.pool` | per `of` (`station`, `line`): `probes` (a local instruction's text under it), `pooled_hit_at_10` (its pooled vector among the first 10), `text_hit_at_10` (the node itself among the first 10 of its label in `text`), `pooled_same_design_at_1` (stations: the first is of its design) |
-| `embed.update` | per `round` (`catalogue`, `local`), `procedure` and `space`: `mode`, `ms` against `full_ms`, `calls`, memory, `log_bytes`, `affected` (within reach), `recomputed`, `written`, `removed`, and to 150,000 nodes `exact` (byte for byte a full run's) |
+| `embed.update` | per `round` (`catalogue`, `local`), `procedure` and `space`: `mode`, `ms` against `full_ms`, `calls`, memory, `log_bytes`, `db_bytes_before` / `db_bytes_after`, `affected` (within reach), `recomputed`, `written`, `removed`, and to 150,000 nodes `exact` (byte for byte a full run's) |
 
 | `structure.templates` | over `HAS_PLANT` ... `HAS_INSTRUCTION` outwards: `what: "design recovery"` (roots of `Station`): `templates`, `designs`, `designs_eligible` (two or more stations without a deviation), `designs_recovered` (exactly one template's instances), `deviated`, `deviated_in_design` (deviated stations among a design's template's instances: must be 0), `deviation_templates`, `exact`, `instances_ms`/`instances_calls` to list every instance; `what: "all shapes"` (every root): `templates`, `by_root` as `[label, templates, instances, largest]` |
 | `structure.paths` | `what: "patterns"`: the first pattern (`top`, `top_hops`, `top_paths`, `top_maximal`); `what: "chains"`: chains in the first slice |
@@ -678,8 +678,9 @@ uniquely), decoded with the decoder written from the documented notation
 `mfg-bench --only embed`, release build, one run each on a shared, busy
 machine (other builds and benchmarks ran beside it; times are
 indicative, every count and score is the same on both tiers); lines
-labelled `g11-embed` in `bench/results/mfg.jsonl`. The change journal is
-installed first.
+labelled `g11-scratch` in `bench/results/mfg.jsonl` (`g11-embed`: the
+first version, below under "What a run costs the database"). The change
+journal is installed first.
 
 **The stand-in text vectors.** No text model is used anywhere: the
 harness gives every node a hashed bag of words over its text properties
@@ -690,41 +691,64 @@ It is a stand-in, measured as such, and weaker than the engine's own
 text search (below). Making them for every node and putting them takes
 0.2 s at 10k, 1.3-2.2 s at 100k, 13-26 s at 1M.
 
-**Full runs**, in ms, memory / file (1M on the file tier in slices of
-250,000 records, the calls in brackets). `fastrp`: 64 dimensions, four
-iterations over the design edge types (the hierarchy and what work
-elements use) outwards, from node starts (`shape`) and from label starts
-(`shape_l`); `propagate` (`near`): the text vectors over every edge type
-both ways, two hops, weights 1, 0.5, 0.25; `pool`: the text vectors of a
-station's subtree (`HAS_SIDE` ... `HAS_INSTRUCTION`, radius 4) and of a
-line's (radius 5); `edges` (`uses`): from `shape`, over `USES_TOOL` and
-`CONSUMES`.
+**Full runs**, one call each, in ms, memory / file. `fastrp`: 64
+dimensions, four iterations over the design edge types (the hierarchy and
+what work elements use) outwards, from node starts (`shape`) and from
+label starts (`shape_l`); `propagate` (`near`): the text vectors over
+every edge type both ways, two hops, weights 1, 0.5, 0.25; `pool`: the
+text vectors of a station's subtree (`HAS_SIDE` ... `HAS_INSTRUCTION`,
+radius 4) and of a line's (radius 5); `edges` (`uses`): from `shape`,
+over `USES_TOOL` and `CONSUMES`.
 
 | dataset | `fastrp` node | `fastrp` labels | `propagate` | `pool` stations | `pool` lines | `edges` |
 |---|---|---|---|---|---|---|
-| n10000-s1 | 292 / 309 | 349 / 306 | 367 / 351 | 49 / 30 | 32 / 26 | 65 / 134 |
-| n100000-s1 | 3,608 / 3,188 | 3,444 / 2,627 | 3,007 / 4,628 | 275 / 266 | 247 / 199 | 700 / 680 |
-| n1000000-s1 | 23,117 / 57,015 (29) | 22,102 / 62,174 (29) | 23,206 / 53,752 (17) | 2,156 / 3,555 (5) | 2,063 / 2,993 (5) | 6,369 / 16,066 (10) |
+| n10000-s1 | 92 / 112 | 90 / 94 | 111 / 115 | 16 / 17 | 16 / 16 | 38 / 41 |
+| n100000-s1 | 1,325 / 1,298 | 1,201 / 1,429 | 2,313 / 3,295 | 191 / 208 | 182 / 219 | 552 / 780 |
+| n1000000-s1 | 15,919 / 57,199 | 15,427 / 30,095 | 32,967 / 65,358 | 2,796 / 5,073 | 2,446 / 2,963 | 7,669 / 15,838 |
 
-About 22 µs a node for `fastrp` at four layers in memory, 23 µs for
-`propagate` at two layers of 128 dimensions. What a run stores: the
-spaces cost what `vector` says (304 bytes a 64-dimension vector, 560 a
-128-dimension one; 311 MB for `shape` at 1M, 573 MB for `text` and
-`near`, 263 MB for 866,378 edge vectors). What a run writes on the way:
-its state lives in the keyspace (two 32-bit rows a node a layer for
-`fastrp` and `propagate`), so the log moves about 2,050 bytes a node for
-`fastrp` (2.09 GB at 1M) and 1,680 for `propagate` (1.72 GB), all of it
-removed by the run's last phase. In memory that is resident while the
-run lasts: `fastrp` at 1M added 2.0 GB at its peak (1.7 GB resident
-before it, the graph and the text space), and the process stayed at
-3.7 GB after it and 6.1 GB after `propagate`: the memory tier keeps the
-pages a run freed for reuse rather than returning them. On the file tier the database file
-grew from 0.66 GB to 8.3 GB over the whole measurement at 1M (pages
-copied by the runs' writes and freed again, not given back to the file
-system). `fastrp` in slices of 100,000 records gave the same bytes as one
-call at every size (`same_as_one_call`), in 1, 8 and 72 calls, at about
-the time of one call in memory (30.9 s against 23.1 s at 1M) and 73.3 s
-against 57.0 s on the file tier.
+About 15 µs a node for `fastrp` at four layers in memory (the first
+version, with its state in the keyspace: 22 µs), 32 µs for `propagate`
+at two layers of 128 dimensions; the file tier at 1M is two to four
+times slower, its page cache contending with the run's scratch files.
+`fastrp` in slices of 100,000 records gave the same bytes as one call at
+every size (`same_as_one_call`), in 1, 5 and 41 calls, at about the time
+of one call (17.5 s against 15.9 s at 1M in memory, 41 s against 57 s on
+the file tier).
+
+**What a run costs the database.** A run's working state is scratch
+beside the database (`<db>-tmp/embed/`, or the system temp directory for
+a graph in memory): not logged, not replicated, not checkpointed and not
+moving the revision. So a full run costs the database what putting its
+vectors costs, and the log and the replication stream carry the vectors
+once. Before and after a full `fastrp` run (`shape`, 64 dimensions; the
+file tier checkpointed before and after, so its log is folded in; the
+memory and file tiers agree to within a page), and the first version for
+comparison:
+
+| dataset | vectors (`bytes`) | log = replication stream | database grew | scratch at its largest | first version: log |
+|---|---|---|---|---|---|
+| n10000-s1 | 3.06 MB | 3.11 MB | 6.19 MB | (one call) | 20.6 MB |
+| n100000-s1 | 31.3 MB | 31.8 MB | 63.2 MB | 105.6 MB | 210.8 MB |
+| n1000000-s1 | 311.2 MB | 316.4 MB | 628.0 MB | 1,048 MB | 2,094.7 MB |
+
+The log is 1.02 times the vectors' bytes at every size and for every
+procedure (`propagate` 578 MB for 573 MB of vectors at 1M, `edges` 268
+MB for 263 MB, the pools 1.01). The database grows about twice the
+vectors' bytes, which is what putting the same vectors with `vector.put`
+in one transaction costs as well
+(`a_full_run_costs_the_database_what_putting_its_vectors_costs` in
+`tests/embed.rs` holds a run to within 5% of that; the vector slice's
+386 bytes a 64-dimension vector were measured with a commit every 1,000
+vectors). The scratch, about four rows a node (two iterates and two
+weighted sums of 64 floats: 1 GB at 1M), lives beside the database
+while the run lasts and is removed when it ends; in memory a run adds
+what its page cache holds (at most half of `algorithm_memory()`) and the
+batch of vectors it puts (0.6-1.1 GB resident added at 1M, against 2.0
+GB for the first version). The first version kept the scratch in the
+keyspace: a run logged about 6.7 times its vectors, sent them to replicas,
+and over the whole measurement at 1M the database file grew from 0.66
+GB to 8.3 GB; the same measurement now ends at 5.3 GB, all of it the
+vectors the spaces hold (2.4 GB of them, at twice their bytes in pages).
 
 **Built alike: stations' nearest stations.** For every station (at most
 1,000 sampled), its nearest stations under `fastrp`, scored by whether
@@ -811,12 +835,12 @@ is in the results file and in proportion):
 
 | dataset | round | `fastrp` | `propagate` | `pool` stations | `pool` lines | `edges` |
 |---|---|---|---|---|---|---|
-| n10000-s1 | catalogue | 5,381: 466 / 292 | 8,901: 361 / 367 | 931: 20 / 49 | 932: 26 / 32 | 4,159: 43 / 65 |
-| n10000-s1 | local | 1,134: 125 / 292 | 4,241: 320 / 367 | 843: 16 / 49 | 843: 27 / 32 | 760: 11 / 65 |
-| n100000-s1 | catalogue | 48,803: 4,593 / 3,608 | 76,347: 2,641 / 3,007 | 1,092: 24 / 275 | 1,149: 106 / 247 | 29,269: 214 / 700 |
-| n100000-s1 | local | 1,815: 227 / 3,608 | 34,365: 2,070 / 3,007 | 1,143: 27 / 275 | 1,162: 104 / 247 | 1,073: 15 / 700 |
-| n1000000-s1 | catalogue | 425,029: 23,524 / 23,117 | 680,945: 28,940 / 23,206 | 1,096: 121 / 2,156 | 1,191: 222 / 2,063 | 222,391: 1,770 / 6,369 |
-| n1000000-s1 | local | 1,736: 250 / 23,117 | 311,075: 19,044 / 23,206 | 1,140: 85 / 2,156 | 1,187: 152 / 2,063 | 1,124: 70 / 6,369 |
+| n10000-s1 | catalogue | 5,381: 82 / 92 | 8,901: 115 / 111 | 931: 12 / 16 | 932: 15 / 16 | 4,159: 20 / 38 |
+| n10000-s1 | local | 1,134: 42 / 92 | 4,241: 85 / 111 | 843: 8 / 16 | 843: 14 / 16 | 760: 5 / 38 |
+| n100000-s1 | catalogue | 48,803: 1,019 / 1,325 | 76,347: 2,301 / 2,313 | 1,092: 23 / 191 | 1,149: 89 / 182 | 29,269: 157 / 552 |
+| n100000-s1 | local | 1,815: 142 / 1,325 | 34,365: 1,766 / 2,313 | 1,143: 23 / 191 | 1,162: 70 / 182 | 1,073: 13 / 552 |
+| n1000000-s1 | catalogue | 425,029: 14,316 / 15,919 | 680,945: 34,798 / 32,967 | 1,096: 125 / 2,796 | 1,191: 190 / 2,446 | 222,391: 2,295 / 7,669 |
+| n1000000-s1 | local | 1,736: 273 / 15,919 | 311,075: 27,674 / 32,967 | 1,140: 127 / 2,796 | 1,187: 222 / 2,446 | 1,124: 116 / 7,669 |
 
 At 10k and 100k on both tiers every update was compared with a full run
 into another space: byte for byte the same, every time (`exact`).
@@ -824,8 +848,10 @@ into another space: byte for byte the same, every time (`exact`).
 What this says. An update costs what lies within reach of the change,
 and on this graph that is either very little or most of it. Changes
 away from the catalogue cost in proportion: `fastrp` after 200 local
-changes recomputes 1,736 nodes in 250 ms at 1M against 23 s for a full
-run (1%), `edges` 70 ms against 6.4 s, pools a twentieth of a full run.
+changes recomputes 1,736 nodes in 273 ms at 1M against 15.9 s for a
+full run (1.7%), `edges` 116 ms against 7.7 s, pools a twentieth of a
+full run. An update logs the vectors it rewrites and nothing else (270 KB
+for `fastrp` after the local round at 1M).
 A change at the catalogue reaches everything that uses it: 100 new
 `USES_TOOL` edges put 425,029 nodes within four hops at 1M, and the
 update costs a full run. Most of that is caution: under `dir: "out"` an
@@ -843,3 +869,17 @@ Where a procedure does not help, plainly: node-start `fastrp` for
 finding stations built alike; `propagate` over every edge type for any
 question here; any of these spaces for the lookup, multihop, aggregate
 and temporal questions; and an update after a change at a hub.
+
+**Known limits, recorded, not fixed here.**
+
+- After changes at a hub (100 edges to shared tools) the nodes within
+  reach are most of the graph and an update costs a full run, although
+  only 881 vectors actually changed. Two remedies are follow-ups: the
+  journal keeping a removed edge's ends (so reach can follow the
+  direction a procedure follows), and recomputing a hop only where the
+  hop before actually changed.
+- `embed.propagate` is unproven. Blending text vectors with their
+  neighbours' did not help with the stand-in text vector and hurt at
+  larger sizes, and the stand-in is itself weaker than text search. That
+  question is to be settled with real text embeddings by the
+  application's benchmark.
