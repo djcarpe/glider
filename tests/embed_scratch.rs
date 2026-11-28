@@ -1,9 +1,9 @@
 //! Where `embed` keeps a run's scratch for a graph in memory, and that it
 //! does not outlive what it belongs to: removed with its graph object
 //! (dropped in the middle of a run included), nothing left by a process
-//! that finished its runs, and what a killed process left removed by a
-//! later run where the platform can prove that process gone (Linux),
-//! never anything that is not a run's. One test in this file, because it
+//! that finished its runs, and what a killed process left never removed
+//! by another process (which cannot prove it gone), even from another pid
+//! namespace sharing the temp directory. One test in this file, because it
 //! points the process's temp directory elsewhere.
 
 use std::path::{Path, PathBuf};
@@ -68,6 +68,22 @@ fn child_starts_a_run_and_is_killed() {
     std::process::abort();
 }
 
+/// Run by the test below under `unshare -Urpf --mount-proc`: a whole run
+/// of a memory graph in another pid namespace, sharing the temp directory.
+#[test]
+#[ignore]
+fn child_runs_in_another_namespace() {
+    if std::env::var("EMBED_SCRATCH_CHILD").is_err() {
+        return;
+    }
+    let mut g = graph(10);
+    let r = q(
+        &mut g,
+        "CALL embed.fastrp(space: 'f', dims: 4, iterations: 1)",
+    );
+    assert!(done(&r));
+}
+
 #[test]
 fn scratch_does_not_outlive_its_graph_or_its_process() {
     let dir = tmp();
@@ -117,35 +133,54 @@ fn scratch_does_not_outlive_its_graph_or_its_process() {
     assert_eq!(left.len(), 1, "{left:?}");
     let dead = dir.join(&left[0]);
     assert!(listing(&dead)[0].starts_with("run-"));
-    // Something that is not a run's, beside it and inside it.
-    std::fs::create_dir_all(dir.join("glider-embed-notapid/run-x")).unwrap();
-    std::fs::write(dead.join("keep.txt"), b"not embed's").unwrap();
-
-    // The next run in another process (this one) removes the dead
-    // process's runs where the platform proves it gone, and nothing else.
+    // The next runs in another process (this one) never remove it: no
+    // proof that a process is gone holds across pid namespaces, so what a
+    // killed process left stays until an application clears it.
+    let before = listing(&dead);
     let mut h = graph(100);
     let r = q(&mut h, CALL);
     assert!(done(&r));
-    if cfg!(target_os = "linux") {
-        assert_eq!(listing(&dead), vec!["keep.txt"], "only runs are removed");
-    } else {
-        assert!(listing(&dead).iter().any(|n| n.starts_with("run-")));
-    }
     assert_eq!(
-        listing(&dir.join("glider-embed-notapid")),
-        vec!["run-x"],
-        "a name that is not a process's is not touched"
+        listing(&dead),
+        before,
+        "another process's scratch is never touched"
     );
-    std::fs::remove_file(dead.join("keep.txt")).unwrap();
-    // With nothing of its own left, a dead process's directory goes.
-    let r = q(
-        &mut h,
-        "CALL embed.fastrp(space: 'g', dims: 4, iterations: 1)",
-    );
-    assert!(done(&r));
-    if cfg!(target_os = "linux") {
-        assert!(!dead.exists());
+    std::fs::remove_dir_all(&dead).unwrap();
+
+    // A live run in this process, and a run in another pid namespace
+    // sharing the temp directory (where every process of this one looks
+    // gone): this run's scratch is untouched and it carries on.
+    let mut l = graph(2_000);
+    let first = q(&mut l, CALL);
+    assert!(!done(&first));
+    let exe = std::env::current_exe().unwrap();
+    let other = std::process::Command::new("unshare")
+        .args(["-Urpf", "--mount-proc"])
+        .arg(&exe)
+        .args(["child_runs_in_another_namespace", "--exact", "--ignored"])
+        .env("EMBED_SCRATCH_CHILD", "1")
+        .env("TMPDIR", &dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match other {
+        Ok(st) if st.success() => {
+            let next = match slices::split(&first).unwrap().1.next {
+                Some(glider::value::Value::Text(t)) => t,
+                n => panic!("{n:?}"),
+            };
+            let r = q(&mut l, &format!("{}, after: '{next}')", CALL.trim_end_matches(')')));
+            assert!(
+                slices::split(&r).unwrap().1.answered(),
+                "a run in another pid namespace removed this run's scratch: {:?}",
+                r.message
+            );
+        }
+        other => eprintln!(
+            "SKIPPED the pid-namespace check: `unshare -Urpf --mount-proc` is not available here ({other:?})"
+        ),
     }
+    drop(l);
     drop(h);
     drop(g);
     let _ = std::fs::remove_dir_all(&dir);

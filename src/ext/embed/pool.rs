@@ -118,17 +118,28 @@ pub(super) fn pool(g: &Graph, a: &Args) -> Result<Pool> {
 }
 
 /// `m<space><id>`: the group a node was counted in.
-/// A property value as a group key: JSON, with a number that is whole
-/// written without a fraction (and -0 as 0), so that values the engine
-/// groups together (`1` and `1.0`, `[1, 2]` and `[1.0, 2]`) share a key
-/// and values it keeps apart (`1` and `'1'`) do not. Iterative over lists.
+/// A property value as a group key, by exact value: JSON, with a float
+/// that holds a whole number an integer can hold written as that integer
+/// (and -0 as 0), every other float as its shortest decimal, and NaN as
+/// `NaN`. Two numbers share a key exactly when they are the same number
+/// (`1` and `1.0`, `[1, 2]` and `[1.0, 2]`); `1` and `'1'` do not. Below
+/// 2^53 that is the engine's own grouping; past it the engine compares an
+/// integer with a float after rounding the integer, which is not
+/// transitive, and the pool does not follow it. Iterative over lists.
 pub(super) fn canonical(v: &Value) -> String {
     fn number(f: f64) -> String {
-        if f == 0.0 {
-            "0".into()
-        } else if f.fract() == 0.0 && f.abs() < 9.0e15 {
+        if f.is_nan() {
+            "NaN".into()
+        } else if f.fract() == 0.0
+            && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
+        {
+            // A whole number an integer can hold: exactly that integer (so
+            // -0 is 0, and 2^60 is not the integer its shortest decimal
+            // would print).
             format!("{}", f as i64)
         } else {
+            // Any other float: its shortest decimal, which no integer and no
+            // other float shares.
             format!("{f}")
         }
     }

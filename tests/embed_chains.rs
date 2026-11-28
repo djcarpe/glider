@@ -675,3 +675,444 @@ fn a_target_written_by_something_else_still_refuses_an_update() {
     };
     assert!(e.contains("written by something else"), "{e}");
 }
+
+/// Pool groups by exact value: two numbers share a group exactly when
+/// they are the same number, whichever type carries it. Where the engine's
+/// own equality is exact (below 2^53, and between values of one type) the
+/// groups are the engine's; past 2^53 the engine compares an integer with
+/// a float after rounding the integer, which is not transitive, and the
+/// pool does not follow it.
+#[test]
+fn pool_groups_go_by_exact_value_at_the_edges() {
+    let mut g = Graph::memory();
+    for s in ["CREATE EXTENSION vector", "CREATE EXTENSION embed"] {
+        q(&mut g, s);
+    }
+    q(&mut g, "CALL vector.create(space: 'src', dims: 2)");
+    let two53 = 9_007_199_254_740_992i64;
+    let values: Vec<Value> = vec![
+        Value::Int(two53 + 1),
+        Value::Float(two53 as f64),
+        Value::Int(two53),
+        Value::Int(10_000_000_000_000_001),
+        Value::Float(1e16),
+        Value::Int(10_000_000_000_000_000),
+        Value::Int(i64::MAX),
+        Value::Int(i64::MIN),
+        Value::Float(-9_223_372_036_854_775_808.0),
+        Value::Float(9_223_372_036_854_775_808.0),
+        Value::Float(1_152_921_504_606_846_976.0),
+        Value::Int(1_152_921_504_606_847_000),
+        Value::Float(-0.0),
+        Value::Int(0),
+        Value::Float(0.1),
+        Value::Float(f64::NAN),
+        Value::Float(f64::NAN),
+        Value::Float(f64::INFINITY),
+        Value::Text("9007199254740992".into()),
+        Value::List(vec![Value::Int(two53), Value::Float(0.5)]),
+        Value::List(vec![Value::Float(two53 as f64), Value::Float(0.5)]),
+        Value::List(vec![Value::Int(two53 + 1), Value::Float(0.5)]),
+    ];
+    let mut ids = Vec::new();
+    for v in &values {
+        let id = g
+            .add_node(&["A".into()], vec![("k".into(), v.clone())])
+            .unwrap();
+        put(&mut g, "src", id, vec![1.0, ids.len() as f64]);
+        ids.push(id);
+    }
+    q(
+        &mut g,
+        "CALL embed.pool(space: 'po', from: 'src', by: 'property', key: 'k')",
+    );
+    // The expected groups by exact value, as members' indexes.
+    let same = |a: &Value, b: &Value| -> bool {
+        fn num(v: &Value) -> Option<(bool, i128, f64)> {
+            match v {
+                Value::Int(i) => Some((true, *i as i128, *i as f64)),
+                Value::Float(f) if f.fract() == 0.0 && f.abs() < 1.8e19 => {
+                    Some((true, *f as i128, *f))
+                }
+                Value::Float(f) => Some((false, 0, *f)),
+                _ => None,
+            }
+        }
+        fn eq(a: &Value, b: &Value) -> bool {
+            match (a, b) {
+                (Value::List(x), Value::List(y)) => {
+                    x.len() == y.len() && x.iter().zip(y).all(|(p, q)| eq(p, q))
+                }
+                _ => match (num(a), num(b)) {
+                    (Some((true, x, _)), Some((true, y, _))) => x == y,
+                    (Some((false, _, x)), Some((false, _, y))) => {
+                        x == y || (x.is_nan() && y.is_nan())
+                    }
+                    (None, None) => a == b,
+                    _ => false,
+                },
+            }
+        }
+        eq(a, b)
+    };
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in 0..values.len() {
+        match groups
+            .iter_mut()
+            .find(|grp| same(&values[grp[0]], &values[i]))
+        {
+            Some(grp) => grp.push(i),
+            None => groups.push(vec![i]),
+        }
+    }
+    let keys = vectors(&g, "po");
+    assert_eq!(
+        keys.len(),
+        groups.len(),
+        "{:?}",
+        keys.keys()
+            .map(|k| String::from_utf8_lossy(k).into_owned())
+            .collect::<Vec<_>>()
+    );
+    // Each expected group's members have one key, which no other group has.
+    let s = vector::space(&g, "po").unwrap();
+    let src = vector::space(&g, "src").unwrap();
+    for grp in &groups {
+        let mut sum = [0.0f64; 2];
+        for &i in grp {
+            let (v, _) = vector::get(&g, &src, &Target::Id(ids[i])).unwrap();
+            let n = ((v[0] as f64).powi(2) + (v[1] as f64).powi(2)).sqrt();
+            sum[0] += v[0] as f64 / n;
+            sum[1] += v[1] as f64 / n;
+        }
+        let want: Vec<u32> = sum
+            .iter()
+            .map(|x| ((x / grp.len() as f64) as f32).to_bits())
+            .collect();
+        assert!(
+            keys.values().any(|v| *v == want),
+            "group {grp:?} of {:?}",
+            grp.iter().map(|&i| &values[i]).collect::<Vec<_>>()
+        );
+    }
+    let _ = s;
+    // The two cases the review found: 2^53 + 1 alone, 2^53 as integer and
+    // as float together; 10^16 + 1 apart from 10^16.
+    for (key, n) in [
+        (format!("k={}", two53 + 1), 1),
+        (format!("k={two53}"), 2),
+        ("k=10000000000000001".to_string(), 1),
+        ("k=10000000000000000".to_string(), 2),
+        ("k=NaN".to_string(), 2),
+    ] {
+        assert!(keys.contains_key(key.as_bytes()), "{key}");
+        let _ = n;
+    }
+}
+
+/// Tombstones: a space nothing can be derived from (keys, edges) keeps
+/// none under any churn; a space of nodes keeps at most one a node of the
+/// graph; both are counted in the space's `bytes` and `tombstones`, and
+/// `check.run` agrees with the counts.
+#[test]
+fn tombstones_exist_only_where_they_can_be_read_and_are_counted() {
+    let mut g = Graph::memory();
+    for s in [
+        "CREATE EXTENSION changes",
+        "CREATE EXTENSION vector",
+        "CREATE EXTENSION embed",
+        "CREATE EXTENSION check",
+    ] {
+        q(&mut g, s);
+    }
+    q(&mut g, "CALL vector.create(space: 'src', dims: 2)");
+    let mut r = Rng(7);
+    let rp = "CALL embed.pool(space: 'rp', from: 'src', by: 'radius', radius: 1, labels: ['C'])";
+    let pp = "CALL embed.pool(space: 'pp', from: 'src', by: 'property', key: 'shift')";
+    let pr = "CALL embed.propagate(space: 'pr', from: 'src', hops: 1, labels: ['C'])";
+    let hub = g.add_node(&["A".into()], vec![]).unwrap();
+    put(&mut g, "src", hub, vec![1.0, 0.5]);
+    for c in [rp, pp, pr] {
+        q(&mut g, c);
+    }
+    let tombs = |g: &Graph, space: &str| -> u64 {
+        let s = vector::space(g, space).unwrap();
+        vector::removed_after(g, &s, None, usize::MAX).len() as u64
+    };
+    for round in 0..30 {
+        let mut made = Vec::new();
+        for _ in 0..10 {
+            let c = g
+                .add_node(&["C".into()], vec![("shift".into(), Value::Int(round))])
+                .unwrap();
+            g.add_edge(c, hub, "X", vec![]).unwrap();
+            put(&mut g, "src", c, vec![r.unit(), r.unit()]);
+            made.push(c);
+        }
+        for c in [rp, pp, pr] {
+            q(&mut g, &up(c));
+        }
+        // Half lose their source vector (tombstones in src and in pr),
+        // half are deleted (no tombstones kept for them).
+        for (i, c) in made.iter().enumerate() {
+            if i % 2 == 0 {
+                q(
+                    &mut g,
+                    &format!("CALL vector.delete(space: 'src', ids: [{c}])"),
+                );
+            } else {
+                g.delete_node(*c).unwrap();
+            }
+        }
+        for c in [rp, pp, pr] {
+            q(&mut g, &up(c));
+        }
+    }
+    assert_eq!(tombs(&g, "rp"), 0);
+    assert_eq!(tombs(&g, "pp"), 0);
+    let nodes = g.node_count() as u64;
+    for sp in ["src", "pr"] {
+        let t = tombs(&g, sp);
+        assert!(t <= nodes, "{sp}: {t} tombstones for {nodes} nodes");
+    }
+    assert!(tombs(&g, "src") > 0);
+    // Reported where a space's size is: `tombstones`, and in `bytes`.
+    let spaces = q(&mut g, "CALL vector.spaces()");
+    let col = |n: &str| spaces.columns.iter().position(|c| c == n).unwrap();
+    for row in &spaces.rows[..spaces.rows.len() - 1] {
+        let name = row[0].to_string();
+        let held = tombs(&g, &name) as i64;
+        assert_eq!(row[col("tombstones")].as_i64(), Some(held), "{name}");
+        if name == "src" {
+            let vs = row[col("vectors")].as_i64().unwrap();
+            let bytes = row[col("bytes")].as_i64().unwrap();
+            let per = vector::space(&g, "src").unwrap().bytes_per_vector(8, 0) as i64;
+            // A tombstone: the namespace and its key (tag, space, id), and
+            // its 8-byte position.
+            let tomb = ("vector".len() + 1 + 1 + 4 + 8 + 8) as i64;
+            assert_eq!(bytes, vs * per + held * tomb, "src counts everything");
+        }
+    }
+    let c = q(&mut g, "CALL check.run(checks: ['derived'])");
+    let faults: Vec<_> = c
+        .rows
+        .iter()
+        .filter(|row| row[1] == Value::from("fault"))
+        .collect();
+    assert!(faults.is_empty(), "{faults:?}");
+    for (n, call) in [("rp", rp), ("pp", pp), ("pr", pr)] {
+        assert!(
+            diff(&mut g, &call.replace(&format!("'{n}'"), "'{}'"), n).is_empty(),
+            "{n}"
+        );
+    }
+}
+
+/// A space dropped, however, leaves none of this extension's records once
+/// the next embed call has run, whether or not a space of its name is made
+/// again; `check.run` names them until then.
+#[test]
+fn a_dropped_space_leaves_nothing() {
+    for remake in [false, true] {
+        let (mut g, _) = world(4, 30, 40);
+        q(&mut g, "CREATE EXTENSION check");
+        let p = "CALL embed.pool(space: 'po', from: 'src', by: 'property', key: 'k')";
+        q(&mut g, p);
+        for id in g.node_ids().into_iter().take(10) {
+            g.set_node_prop(id, "k", Value::Int(9)).unwrap();
+        }
+        // An update cut short: unfinished and touched records too.
+        let c = with(&up(p), "limit: 3");
+        assert!(!done(&q(&mut g, &c)));
+        q(&mut g, "CALL vector.drop(space: 'po')");
+        if remake {
+            q(&mut g, "CALL vector.create(space: 'po', dims: 4)");
+        }
+        let check = q(&mut g, "CALL check.run(checks: ['derived'])");
+        let named = check
+            .rows
+            .iter()
+            .filter(|row| row.get(2) == Some(&Value::from("embed.orphan")))
+            .count();
+        assert!(named > 30, "check names the leftovers: {named}");
+        // The next embed call, on another space.
+        q(
+            &mut g,
+            "CALL embed.fastrp(space: 'other', dims: 4, iterations: 1)",
+        );
+        let mut left = Vec::new();
+        g.ext_scan("embed", b"", &mut |k, _| {
+            left.push(k[0] as char);
+            true
+        });
+        let other = vector::space(&g, "other").unwrap();
+        assert_eq!(
+            left,
+            vec!['d'],
+            "remake {remake}: only the other space's last run"
+        );
+        let _ = other;
+        let check = q(&mut g, "CALL check.run(checks: ['derived'])");
+        assert!(!check
+            .rows
+            .iter()
+            .any(|row| row.get(2) == Some(&Value::from("embed.orphan"))));
+    }
+}
+
+/// A call that fails before it writes anything to its run's scratch (a
+/// bad argument, a refusal, or a failure at its very first write) costs
+/// nothing: the run carries on from the same cursor.
+#[test]
+fn a_call_that_fails_before_writing_costs_nothing() {
+    let (mut g, _) = world(8, 60, 120);
+    let call = "CALL embed.fastrp(space: 'f', dims: 4, iterations: 3, limit: 25)";
+    let a = q(&mut g, call);
+    let b = q(&mut g, &cont(call, &a));
+    // A bad argument, then a failure at the first write of the next call.
+    assert!(query::execute(&mut g, &with(&cont(call, &b), "otherwise: 'maybe'")).is_err());
+    fail_write_after(Some(1));
+    assert!(query::execute(&mut g, &cont(call, &b)).is_err());
+    fail_write_after(None);
+    let c = q(&mut g, &cont(call, &b));
+    assert!(end(&c).answered(), "{:?}", c.message);
+    let mut r = c;
+    while !done(&r) {
+        r = q(&mut g, &cont(call, &r));
+    }
+    assert!(diff(
+        &mut g,
+        "CALL embed.fastrp(space: '{}', dims: 4, iterations: 3)",
+        "f"
+    )
+    .is_empty());
+}
+
+/// Tombstones are kept, as the vectors around them are, by an image, a
+/// replica and crash recovery: a space derived from the copy brought up to
+/// date there is a full run's bytes.
+#[test]
+fn tombstones_survive_an_image_a_replica_and_recovery() {
+    let path = {
+        let mut p = std::env::temp_dir();
+        p.push(format!("glider-embed-tomb-{}.db", std::process::id()));
+        p
+    };
+    let clean = |p: &std::path::Path| {
+        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(glider::store::lock_path(p));
+        for suffix in ["-wal", "-data", "-tmp", "-hot"] {
+            let mut d = p.as_os_str().to_os_string();
+            d.push(suffix);
+            let _ = std::fs::remove_dir_all(std::path::PathBuf::from(&d));
+            let _ = std::fs::remove_file(std::path::PathBuf::from(&d));
+        }
+    };
+    clean(&path);
+    let keyspace = |g: &Graph| {
+        let mut out = Vec::new();
+        g.ext_scan("vector", b"", &mut |k, v| {
+            out.push((k.to_vec(), v.to_vec()));
+            true
+        });
+        out
+    };
+    let p = "CALL embed.propagate(space: '{}', from: 'src', hops: 2)";
+    let live;
+    {
+        let mut f = Graph::open(&path, glider::store::Sync::Always).unwrap();
+        f.set_checkpoint_bytes(u64::MAX);
+        for s in [
+            "CREATE EXTENSION changes",
+            "CREATE EXTENSION vector",
+            "CREATE EXTENSION embed",
+        ] {
+            q(&mut f, s);
+        }
+        q(&mut f, "CALL vector.create(space: 'src', dims: 2)");
+        let mut ids = Vec::new();
+        for i in 0..20 {
+            ids.push(
+                f.add_node(&["A".into()], vec![("i".into(), Value::Int(i))])
+                    .unwrap(),
+            );
+        }
+        for w in ids.windows(2) {
+            f.add_edge(w[0], w[1], "X", vec![]).unwrap();
+        }
+        for (i, id) in ids.iter().enumerate() {
+            put(&mut f, "src", *id, vec![1.0, i as f64]);
+        }
+        q(&mut f, &p.replace("{}", "P"));
+        q(
+            &mut f,
+            &format!(
+                "CALL vector.delete(space: 'src', ids: [{}, {}])",
+                ids[3], ids[9]
+            ),
+        );
+        live = keyspace(&f);
+        assert!(live.iter().any(|(k, _)| k[0] == b'x'));
+        std::mem::forget(f);
+    }
+    // Crash recovery.
+    let mut f = Graph::open_forced(&path, glider::store::Sync::Always).unwrap();
+    assert_eq!(keyspace(&f), live);
+    f.checkpoint().unwrap();
+    // An image of the file.
+    let bytes = std::fs::read(&path).unwrap();
+    let mut c = Graph::from_bytes(&bytes).unwrap();
+    assert_eq!(keyspace(&c), live);
+    q(&mut c, &up(&p.replace("{}", "P")));
+    assert!(diff(&mut c, p, "P").is_empty());
+    q(&mut f, &up(&p.replace("{}", "P")));
+    assert!(diff(&mut f, p, "P").is_empty());
+    drop(f);
+    clean(&path);
+    // A replica of base and log.
+    let mut g = Graph::memory_with_page_size(1024, u64::MAX);
+    g.enable_log(glider::storage::log::DEFAULT_LOG_CAP).unwrap();
+    q(&mut g, "CREATE (:Before)");
+    let snap = g.snapshot().unwrap();
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    snap.write_image(1 << 20, &mut |_, b| {
+        parts.push(b);
+        Ok(())
+    })
+    .unwrap();
+    let from = snap.lsn();
+    drop(snap);
+    for s in [
+        "CREATE EXTENSION changes",
+        "CREATE EXTENSION vector",
+        "CREATE EXTENSION embed",
+    ] {
+        q(&mut g, s);
+    }
+    q(&mut g, "CALL vector.create(space: 'src', dims: 2)");
+    let mut ids = Vec::new();
+    for i in 0..20 {
+        ids.push(
+            g.add_node(&["A".into()], vec![("i".into(), Value::Int(i))])
+                .unwrap(),
+        );
+    }
+    for w in ids.windows(2) {
+        g.add_edge(w[0], w[1], "X", vec![]).unwrap();
+    }
+    for (i, id) in ids.iter().enumerate() {
+        put(&mut g, "src", *id, vec![1.0, i as f64]);
+    }
+    q(&mut g, &p.replace("{}", "P"));
+    q(
+        &mut g,
+        &format!("CALL vector.delete(space: 'src', ids: [{}])", ids[5]),
+    );
+    let (_, end_) = g.log_span().unwrap();
+    let log = g.log_range(from, end_).unwrap();
+    let refs: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
+    let (mut m, _) = Graph::from_replica(&refs, &[(from, &log)], u64::MAX, 1 << 20).unwrap();
+    assert_eq!(keyspace(&m), keyspace(&g));
+    q(&mut m, &up(&p.replace("{}", "P")));
+    assert!(diff(&mut m, p, "P").is_empty());
+}

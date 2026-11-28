@@ -57,7 +57,7 @@ pub(crate) mod scratch;
 use scratch::{fail_point, Scratch};
 pub use scratch::{fail_write_after, scratch_pages, writes_counted};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::changes::{self, Kind};
 use super::slices::{self, End, Reason};
@@ -729,6 +729,9 @@ fn done_value(d: &Done) -> Vec<u8> {
 /// finish leaves no base at all (its start removed `d<space>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Unfinished {
+    /// The space it wrote: its number and creation.
+    sid: u32,
+    created: u64,
     update: bool,
     config: u64,
     base: u64,
@@ -746,6 +749,8 @@ fn load_unfinished(g: &Graph, name: &str) -> Option<Unfinished> {
     let b = g.ext_get(NS, &unfinished_key(name))?;
     let mut r = Rd(&b, 0);
     let u = Unfinished {
+        sid: r.u32()?,
+        created: r.u64()?,
         update: r.u8()? == 1,
         config: r.u64()?,
         base: r.u64()?,
@@ -756,7 +761,9 @@ fn load_unfinished(g: &Graph, name: &str) -> Option<Unfinished> {
 }
 
 fn unfinished_value(u: &Unfinished) -> Vec<u8> {
-    let mut v = vec![u.update as u8];
+    let mut v = u.sid.to_be_bytes().to_vec();
+    v.extend_from_slice(&u.created.to_be_bytes());
+    v.push(u.update as u8);
     for n in [u.config, u.base, u.put, u.removed] {
         v.extend_from_slice(&n.to_be_bytes());
     }
@@ -870,7 +877,8 @@ fn update_base(
         // Written since: by this extension's own unfinished update from
         // the same base (which a new update redoes), or by something else.
         let ours = load_unfinished(g, name).is_some_and(|u| {
-            u.update
+            (u.sid, u.created) == (t.sid, t.created)
+                && u.update
                 && u.config == digest_of(config)
                 && u.base == d.pos
                 && (u.put, u.removed) == (tt.put, tt.removed)
@@ -1128,6 +1136,7 @@ fn phase_name(phase: u8) -> &'static str {
 /// when asked and the journal can answer), within `limit:` records.
 fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
     require_vector(g)?;
+    sweep_orphans(g)?;
     let def = job.definition().clone();
     let name = def.name.clone();
     let config = def.config.clone().unwrap_or_default();
@@ -1178,9 +1187,7 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
     };
     // The database holds only which run is in progress (its token); the
     // run itself, its cursor and its working state are beside it.
-    let marker = g
-        .ext_get(NS, &run_key(&name))
-        .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let marker = g.ext_get(NS, &run_key(&name)).map(|b| marker_token(&b));
     // Why the run a cursor names cannot carry on: an answer, not misuse.
     let start_again = |why: String| {
         Ok(slices::cannot(
@@ -1280,6 +1287,8 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
             // there is no base to update from.
             let t = vector::touched(g, &made);
             let u = Unfinished {
+                sid: made.sid,
+                created: made.created,
                 update: fresh.update,
                 config: digest_of(&config),
                 base: fresh.base,
@@ -1290,7 +1299,10 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
             g.ext_write(
                 NS,
                 vec![
-                    (run_key(&name), scr.token.clone().into_bytes()),
+                    (
+                        run_key(&name),
+                        format!("{}@{}:{}", scr.token, made.sid, made.created).into_bytes(),
+                    ),
                     (unfinished_key(&name), unfinished_value(&u)),
                 ],
                 if fresh.update {
@@ -1309,7 +1321,7 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
     run.calls += 1;
     let mut scr = scr;
     run.busy = true;
-    scr.save_run(&run.encode())?;
+    scr.arm(run.encode());
     let before = g.log_end();
     let mut cx = Cx {
         target,
@@ -1367,6 +1379,8 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
             // This call wrote: say so, with where the space now stands.
             let t = vector::touched(g, &target);
             let u = Unfinished {
+                sid: target.sid,
+                created: target.created,
                 update: run.update,
                 config: digest_of(&config),
                 base: run.base,
@@ -1458,10 +1472,95 @@ fn markers(g: &Graph) -> Vec<(String, String)> {
         .map(|(k, v)| {
             (
                 String::from_utf8_lossy(&k[1..]).into_owned(),
-                String::from_utf8_lossy(&v).into_owned(),
+                marker_token(&v),
             )
         })
         .collect()
+}
+
+/// The token of a run marker (`<token>@<space number>:<creation>`).
+fn marker_token(v: &[u8]) -> String {
+    let t = String::from_utf8_lossy(v);
+    t.split('@').next().unwrap_or("").to_string()
+}
+
+/// The space a run marker belongs to: its number and creation.
+fn marker_space(v: &[u8]) -> Option<(u32, u64)> {
+    let t = String::from_utf8_lossy(v);
+    let (sid, created) = t.split('@').nth(1)?.split_once(':')?;
+    Some((sid.parse().ok()?, created.parse().ok()?))
+}
+
+/// What this extension keeps for spaces that are gone (dropped, or made
+/// again under the same name with another number): by name (`d`, `p`,
+/// `r`), the space's number and creation do not match; by number (`m`,
+/// `M`, `T`), no space has it. Each with its key and why.
+fn orphans(g: &Graph) -> Vec<(Vec<u8>, String)> {
+    let live: BTreeMap<String, (u32, u64)> = vector::spaces(g)
+        .into_iter()
+        .map(|s| (s.name.clone(), (s.sid, s.created)))
+        .collect();
+    let sids: BTreeSet<u32> = live.values().map(|v| v.0).collect();
+    let mut out = Vec::new();
+    for tag in *b"dpr" {
+        for (k, v) in scan(g, &[tag], None, usize::MAX) {
+            let name = String::from_utf8_lossy(&k[1..]).into_owned();
+            let owner = match tag {
+                b'd' => load_done(g, &name).map(|d| (d.sid, d.created)),
+                b'p' => load_unfinished(g, &name).map(|u| (u.sid, u.created)),
+                _ => marker_space(&v),
+            };
+            if owner.is_none() || owner != live.get(&name).copied() {
+                out.push((k, format!("a record of space '{name}', which is gone")));
+            }
+        }
+    }
+    // By number: skip from one space number to the next.
+    for tag in *b"mMT" {
+        let mut from: Option<Vec<u8>> = None;
+        loop {
+            let first = scan(g, &[tag], from.as_deref(), 1);
+            let Some((k, _)) = first.into_iter().next() else {
+                break;
+            };
+            let sid = u32::from_be_bytes(k[1..5].try_into().unwrap());
+            let prefix = key(tag, sid, &[]);
+            if !sids.contains(&sid) {
+                for (k, _) in scan(g, &prefix, None, usize::MAX) {
+                    out.push((k, format!("a record of space number {sid}, which is gone")));
+                }
+            }
+            let mut last = prefix;
+            last.extend_from_slice(&[0xff; 16]);
+            from = Some(last);
+        }
+    }
+    out
+}
+
+/// Remove what this extension keeps for spaces that are gone, and the
+/// scratch of their runs.
+fn sweep_orphans(g: &mut Graph) -> Result<()> {
+    let gone = orphans(g);
+    if gone.is_empty() {
+        return Ok(());
+    }
+    for (k, _) in &gone {
+        if k[0] == b'r' {
+            if let Some(v) = g.ext_get(NS, k) {
+                Scratch::remove(g, &marker_token(&v));
+            }
+        }
+    }
+    for chunk in gone.chunks(FLUSH) {
+        step(chunk.len() as u64)?;
+        g.ext_write(
+            NS,
+            Vec::new(),
+            chunk.iter().map(|(k, _)| k.clone()).collect(),
+        )?;
+    }
+    Ok(())
 }
 
 fn runs_proc(g: &Graph) -> Result<QueryResult> {
@@ -1519,7 +1618,7 @@ fn cancel_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             "no run in progress on space '{name}'"
         )));
     };
-    Scratch::remove(g, &String::from_utf8_lossy(&t));
+    Scratch::remove(g, &marker_token(&t));
     g.ext_write(NS, Vec::new(), vec![run_key(&name)])?;
     let mut q = QueryResult::message(format!(
         "the run on space '{name}' is forgotten; what it had written to the space stays, and the space is not recorded complete"
@@ -1540,6 +1639,24 @@ impl Extension for Embed {
     }
     fn procedures(&self) -> &[Spec] {
         PROCEDURES
+    }
+    /// `check.run`'s `derived` check: records kept for spaces that are gone
+    /// (`orphan`), which the next embed call removes.
+    fn check(&self, g: &Graph, probe: &mut super::check::Probe) -> Result<bool> {
+        if probe.after().is_some() {
+            return Ok(true);
+        }
+        for (k, why) in orphans(g) {
+            if !probe.look()? {
+                return Ok(true);
+            }
+            probe.found(
+                "orphan",
+                hex(&k),
+                format!("{why}; the next embed call removes it"),
+            );
+        }
+        Ok(true)
     }
     fn call(&self, g: &mut Graph, procedure: &str, a: &Args) -> Result<QueryResult> {
         match procedure {

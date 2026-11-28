@@ -28,10 +28,12 @@
 //! must start again. A graph object's runs' scratch is removed when it is
 //! dropped (`Graph`'s `Drop` calls [`graph_dropped`]), and the process's
 //! directory with it when empty. Leftovers are removed when a run starts:
-//! under a database file every directory not live for this graph; in the
-//! system temp directory this process's directories that are not live,
-//! and the `run-*` directories of other processes the platform proves
-//! gone (Linux only; see [`dead_processes`]).
+//! under a database file every directory not live for this graph object
+//! (the database's lock gives one writer); in the system temp directory
+//! only this process's own directories that are not live. Nothing ever
+//! removes another process's scratch: no proof that a process is gone
+//! holds across pid namespaces, mounts and machines, so what a killed
+//! process left stays until an application clears it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -301,6 +303,10 @@ enum Store {
 pub(super) struct Scratch {
     pub token: String,
     store: Store,
+    /// The run record marked busy, written just before this call's first
+    /// write to scratch: a call that fails before it writes anything
+    /// leaves the run as it was.
+    busy: Option<Vec<u8>>,
 }
 
 fn read_keys(path: &PathBuf) -> Result<BTreeSet<Vec<u8>>> {
@@ -365,7 +371,11 @@ impl Scratch {
                 }
             }
         };
-        Ok(Scratch { token, store })
+        Ok(Scratch {
+            token,
+            store,
+            busy: None,
+        })
     }
 
     fn cap_pages(g: &Graph) -> usize {
@@ -399,6 +409,7 @@ impl Scratch {
                 store: Store::Mem {
                     cap: g.algorithm_memory(),
                 },
+                busy: None,
             });
         }
         let dir = base(g).join(format!("run-{token}"));
@@ -413,6 +424,7 @@ impl Scratch {
                 keys: BTreeMap::new(),
                 cap: Scratch::cap_pages(g),
             },
+            busy: None,
         })
     }
 
@@ -446,9 +458,6 @@ impl Scratch {
     /// system temp directory), or live for this graph and no longer named
     /// by the database (a run whose first call was rolled back).
     fn leftovers(g: &Graph, referenced: &BTreeSet<String>) {
-        if g.path().is_none() {
-            dead_processes();
-        }
         let Ok(list) = std::fs::read_dir(base(g)) else {
             return;
         };
@@ -473,7 +482,20 @@ impl Scratch {
         }
     }
 
-    /// Write the run record alone (before a call writes anything else).
+    /// Have the run record `run` (marked busy) written before this call's
+    /// first write to scratch.
+    pub fn arm(&mut self, run: Vec<u8>) {
+        self.busy = Some(run);
+    }
+
+    fn before_write(&mut self) -> Result<()> {
+        if let Some(b) = self.busy.take() {
+            self.save_run(&b)?;
+        }
+        Ok(())
+    }
+
+    /// Write the run record alone.
     pub fn save_run(&mut self, run: &[u8]) -> Result<()> {
         fail_point()?;
         match &self.store {
@@ -544,6 +566,7 @@ impl Scratch {
 
     pub fn row_put(&mut self, slot: u8, id: u64, v: &[f64]) -> Result<()> {
         check_id(id)?;
+        self.before_write()?;
         fail_point()?;
         let b = super::pack32(v);
         match self.store {
@@ -569,6 +592,7 @@ impl Scratch {
 
     pub fn set_put(&mut self, tag: u8, id: u64, dist: u8) -> Result<()> {
         check_id(id)?;
+        self.before_write()?;
         fail_point()?;
         let v = dist.saturating_add(1);
         match self.store {
@@ -639,6 +663,7 @@ impl Scratch {
     }
 
     pub fn key_put(&mut self, tag: u8, k: &[u8]) -> Result<()> {
+        self.before_write()?;
         fail_point()?;
         match self.store {
             Store::Dir { .. } => {
@@ -685,6 +710,7 @@ impl Scratch {
 
     /// Write back everything this call changed, and the run record last.
     pub fn flush(&mut self, run: &[u8]) -> Result<()> {
+        self.busy = None;
         fail_point()?;
         match &mut self.store {
             Store::Dir {
@@ -709,37 +735,5 @@ impl Scratch {
             }
             Store::Mem { .. } => self.mem_do(|m| m.run = Some(run.to_vec())),
         }
-    }
-}
-
-/// Remove what killed processes left in the shared temp directory: the
-/// `glider-embed-<pid>` directories of processes the platform can prove
-/// are gone (on Linux, no `/proc/<pid>`; elsewhere nothing is proved and
-/// nothing is removed), and in them only `run-*` directories, then the
-/// directory itself if that left it empty.
-fn dead_processes() {
-    let Ok(list) = std::fs::read_dir(crate::ooc::system_temp_dir()) else {
-        return;
-    };
-    for e in list.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Some(pid) = name
-            .strip_prefix("glider-embed-")
-            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|p| p.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if !crate::store::process_is_gone(pid) {
-            continue;
-        }
-        if let Ok(runs) = std::fs::read_dir(e.path()) {
-            for r in runs.flatten() {
-                if r.file_name().to_string_lossy().starts_with("run-") {
-                    let _ = std::fs::remove_dir_all(r.path());
-                }
-            }
-        }
-        let _ = std::fs::remove_dir(e.path());
     }
 }

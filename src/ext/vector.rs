@@ -535,23 +535,32 @@ pub struct Stats {
     pub bytes: u64,
     /// The log position of the last change to the space.
     pub changed: u64,
+    /// Tombstones held (their bytes are in `bytes`).
+    pub tombs: u64,
 }
 
 impl Stats {
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(24);
+        let mut out = Vec::with_capacity(32);
         out.extend_from_slice(&self.count.to_be_bytes());
         out.extend_from_slice(&self.bytes.to_be_bytes());
         out.extend_from_slice(&self.changed.to_be_bytes());
+        if self.tombs > 0 {
+            out.extend_from_slice(&self.tombs.to_be_bytes());
+        }
         out
     }
     fn decode(b: &[u8]) -> Option<Stats> {
         let mut r = Rd { b, at: 0 };
-        let s = Stats {
+        let mut s = Stats {
             count: r.u64()?,
             bytes: r.u64()?,
             changed: r.u64()?,
+            tombs: 0,
         };
+        if r.at < b.len() {
+            s.tombs = r.u64()?;
+        }
         (r.at == b.len()).then_some(s)
     }
 }
@@ -907,26 +916,38 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
         return Ok(done);
     }
     st.changed = rev;
+    // Looked up only when the space holds tombstones at all, so a put into
+    // a space without (every space nothing is derived from) costs nothing.
+    let tombs: Vec<Vec<u8>> = if st.tombs > 0 {
+        tombs
+            .into_iter()
+            .filter(|k| g.ext_get(NS, k).is_some())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for k in &tombs {
+        st.tombs = st.tombs.saturating_sub(1);
+        st.bytes = st.bytes.saturating_sub(rec_bytes(k.len(), 8) as u64);
+    }
     puts.push((stats_key(s.sid), st.encode()));
     let t = Touched {
         put: rev,
         ..touched(g, s)
     };
     puts.push((touched_key(s.sid), t.encode()));
-    let tombs = tombs
-        .into_iter()
-        .filter(|k| g.ext_get(NS, k).is_some())
-        .collect();
     g.ext_write(NS, puts, tombs)?;
     Ok(done)
 }
 
-/// Remove the vectors of `targets` that exist; returns how many. Each
-/// removal leaves a tombstone (`x<space><target>`: the position it was
-/// removed at), so that whatever is derived from the space can find what
-/// it lost ([`removed_after`]), and moves [`touched`]'s `removed`. A
-/// tombstone goes when the target is given a vector again, or when its
-/// node or edge is deleted.
+/// Remove the vectors of `targets` that exist; returns how many. Moves
+/// [`touched`]'s `removed`. In a space of nodes (the only kind another
+/// space can be derived from) each removal leaves a tombstone
+/// (`x<space><id>`: the position it was removed at), so that whatever is
+/// derived from the space can find what it lost ([`removed_after`]); it
+/// goes when the node is given a vector again or is deleted, so a space
+/// holds at most one tombstone a node of the graph. Tombstones are counted
+/// in the space's `bytes` and `tombstones`.
 pub fn delete(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
     delete_inner(g, s, targets, true)
 }
@@ -964,8 +985,14 @@ fn delete_inner(g: &mut Graph, s: &Space, targets: &[Target], note: bool) -> Res
                 ..touched(g, s)
             };
             puts.push((touched_key(s.sid), t.encode()));
-            for tb in &tbs {
-                puts.push((rec_key(b'x', s.sid, tb), st.changed.to_be_bytes().to_vec()));
+            if s.of == Of::Node {
+                for tb in &tbs {
+                    let k = rec_key(b'x', s.sid, tb);
+                    st.tombs += 1;
+                    st.bytes += rec_bytes(k.len(), 8) as u64;
+                    puts.push((k, st.changed.to_be_bytes().to_vec()));
+                }
+                puts[0] = (stats_key(s.sid), st.encode());
             }
         }
         g.ext_write(NS, puts, dels)?;
@@ -1878,6 +1905,7 @@ pub fn create(g: &mut Graph, mut def: Space) -> Result<(Space, bool)> {
         count: 0,
         bytes: 0,
         changed: def.created,
+        tombs: 0,
     };
     g.ext_write(
         NS,
@@ -1980,6 +2008,7 @@ fn spaces_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             cur.since().map_or(Value::Null, |v| Value::Int(v as i64)),
         ];
         row.extend(tallied);
+        row.push(Value::Int(st.tombs as i64));
         rows.push(row);
     }
     let cols = [
@@ -2005,6 +2034,7 @@ fn spaces_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         "stale",
         "missing",
         "unknown",
+        "tombstones",
     ];
     let mut r = QueryResult::table(cols.iter().map(|c| c.to_string()).collect(), rows);
     r.message = Some(match &next {
@@ -2647,9 +2677,14 @@ fn forget(g: &mut Graph, of: Of, id: u64) -> Result<()> {
     for s in spaces(g).into_iter().filter(|s| s.of == of) {
         // The journal records the delete: no tombstone, and none is kept.
         delete_inner(g, &s, &[Target::Id(id)], false)?;
-        let tk = rec_key(b'x', s.sid, &id.to_be_bytes());
-        if g.ext_get(NS, &tk).is_some() {
-            g.ext_write(NS, Vec::new(), vec![tk])?;
+        let mut st = stats(g, &s);
+        if st.tombs > 0 {
+            let tk = rec_key(b'x', s.sid, &id.to_be_bytes());
+            if g.ext_get(NS, &tk).is_some() {
+                st.tombs -= 1;
+                st.bytes = st.bytes.saturating_sub(rec_bytes(tk.len(), 8) as u64);
+                g.ext_write(NS, vec![(stats_key(s.sid), st.encode())], vec![tk])?;
+            }
         }
     }
     Ok(())
@@ -2735,6 +2770,7 @@ impl Extension for Vector {
                         count: 0,
                         bytes: 0,
                         changed: now,
+                        tombs: 0,
                     };
                     (stats_key(s.sid), st.encode())
                 })
@@ -2760,7 +2796,7 @@ fn check_vectors(g: &Graph, probe: &mut super::check::Probe) -> Result<bool> {
     let end = g.log_end();
     let by_sid: BTreeMap<u32, Space> = spaces(g).into_iter().map(|s| (s.sid, s)).collect();
     // Per space: vectors, metadata records, bytes, as found.
-    let mut found: BTreeMap<u32, (u64, u64, u64)> = BTreeMap::new();
+    let mut found: BTreeMap<u32, (u64, u64, u64, u64)> = BTreeMap::new();
     let mut after: Option<Vec<u8>> = probe.after().map(|a| a.to_vec());
     loop {
         let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -2782,7 +2818,7 @@ fn check_vectors(g: &Graph, probe: &mut super::check::Probe) -> Result<bool> {
     }
     if whole {
         for (sid, s) in &by_sid {
-            let (vs, ms, bytes) = found.get(sid).copied().unwrap_or_default();
+            let (vs, ms, bytes, tombs) = found.get(sid).copied().unwrap_or_default();
             let st = match g
                 .ext_get(NS, &stats_key(*sid))
                 .and_then(|b| Stats::decode(&b))
@@ -2797,7 +2833,7 @@ fn check_vectors(g: &Graph, probe: &mut super::check::Probe) -> Result<bool> {
                     continue;
                 }
             };
-            if st.count != vs || st.count != ms || st.bytes != bytes {
+            if st.count != vs || st.count != ms || st.bytes != bytes || st.tombs != tombs {
                 probe.found(
                     "count",
                     format!("space {}", s.name),
@@ -2816,7 +2852,7 @@ fn check_record(
     g: &Graph,
     probe: &mut super::check::Probe,
     by_sid: &BTreeMap<u32, Space>,
-    found: &mut BTreeMap<u32, (u64, u64, u64)>,
+    found: &mut BTreeMap<u32, (u64, u64, u64, u64)>,
     end: u64,
     k: &[u8],
     v: &[u8],
@@ -2885,7 +2921,10 @@ fn check_record(
                 );
             }
         }
-        b'x' if s.of == Of::Key || tb.len() == 8 => {
+        b'x' if s.of == Of::Node && tb.len() == 8 => {
+            let e = found.entry(sid).or_default();
+            e.2 += rec_bytes(k.len(), v.len()) as u64;
+            e.3 += 1;
             if v.len() != 8 {
                 bad(probe, "a tombstone that does not decode");
             } else if u64::from_be_bytes(v.try_into().unwrap()) > end {
