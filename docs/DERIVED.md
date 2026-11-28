@@ -304,6 +304,56 @@ What is true now:
   commit; in memory with 512-byte pages and in a file with 1 KiB pages
   and a 64 KiB cache that spills, reopened at the end. Reading the open
   root instead fails both.
+- **A cursor is honoured only where it can be (review, findings 1 and
+  2).** `changes.since`'s `next` is `kind:id:watermark:lineage` (the
+  lineage, `Graph::generation`, as 32 hex digits, left out where the
+  database has none). Before, a cursor whose watermark was past the
+  committed revision of the database answering it (an earlier copy, a
+  replica behind) had its watermark lowered to that revision and the
+  answer said complete, while the slices before could hold changes that
+  database never had; now that is `ahead`, as data. A cursor from another
+  lineage was answered from that database's entries after `kind:id`, as
+  complete, leaving out the rest; now it is misuse, an error, since no
+  revision of that database can continue the answer (decided: an error,
+  not cannot-answer). A watermark below the revision asked about, which no
+  slice gives, is misuse too. Shown by the reviewer's
+  `a_cursor_watermark_past_the_committed_revision_is_answered_as_complete`
+  and `a_cursor_from_another_database_is_answered_as_complete`
+  (`tests/review_g18.rs`, both failed before) and
+  `a_cursor_is_honoured_only_by_its_own_lineage_at_or_past_its_watermark`.
+  Limits: a database without a lineage (a memory graph without a log, an
+  image loaded with `from_bytes`) neither stamps nor checks one, so two of
+  them are told apart only by the watermark; and because a file and a
+  memory graph have different lineages, the end row's `next` is the one
+  value of an answer that differs between the tiers (as `STATS`'s
+  `generation` does), where D7 otherwise holds byte for byte.
+
+  Every other place a caller's position is adjusted rather than refused,
+  and why it stays: `changes.release(below:)` past the database is
+  lowered to the log's end, which forgets no more than was asked and only
+  leaves the journal answering for positions it does hold; `limit:`
+  everywhere is lowered to the most a call returns, which is not a
+  position, and the end row says more follows; a `kind:id` cursor without
+  a watermark (the form the message gives, which the binding in use reads)
+  takes the committed revision of the slice reading it, the behaviour
+  before this slice, and a caller that needs a watermark across commits
+  takes `next` from the end row. `check.run`'s and `structure`'s cursors
+  are positions in this database's records and carry no lineage: their
+  slices already make a report about "a mix of states" when the database
+  changes between them (documented), they hand out no watermark that a
+  consumer trusts afterwards, and putting a lineage in them would make
+  `check.run`'s rows (the partial summary's `id`) differ between tiers.
+  `vector`'s cursors likewise: `stale` is a to-do list, and only
+  `vector.complete`'s full count records a space complete. No other
+  procedure takes a position from a caller.
+- **States the review did not reach.** A block the engine rolls back
+  itself when a memory graph outgrows its limit, with questions while it
+  grows to the limit (the committed readers in use there), once it is
+  spent and after it ends
+  (`questions_through_a_block_the_engine_rolls_back_at_the_memory_limit`);
+  a block a failing hook rolls back, and a transaction opened by assigning
+  the `autocommit` field, with the review's case replayed in it
+  (`questions_through_a_failing_hook_and_a_field_opened_transaction`).
 - **The message's wording is unchanged, and no longer the contract.** The
   binding in use reads it; it can move to the data. One difference it will
   see: a refusal that was an error is now a result whose message is the

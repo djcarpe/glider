@@ -894,3 +894,258 @@ fn vector_answers_end_with_the_end_row() {
     )
     .is_err());
 }
+
+// ------------------------------------------------- cursors (the review)
+
+fn file_graph(name: &str) -> (std::path::PathBuf, Graph) {
+    let p = std::env::temp_dir().join(format!(
+        "glider-watermarks-{name}-{}.db",
+        std::process::id()
+    ));
+    cleanup(&p);
+    let g = Graph::open(&p, glider::store::Sync::Normal).unwrap();
+    (p, g)
+}
+
+fn cleanup(p: &std::path::Path) {
+    let _ = std::fs::remove_file(p);
+    let _ = std::fs::remove_file(glider::store::lock_path(p));
+    for suffix in ["-wal", "-data", "-tmp"] {
+        let mut d = p.as_os_str().to_os_string();
+        d.push(suffix);
+        let _ = std::fs::remove_dir_all(std::path::PathBuf::from(d));
+    }
+}
+
+/// A cursor names the lineage that issued it: another lineage's database
+/// refuses it as misuse (an error: no revision of that database can
+/// continue the answer), even when it is far enough along to pass the
+/// watermark. A watermark below the revision asked about is misuse too;
+/// one past the committed revision cannot be answered (`ahead`), never a
+/// clamped, complete answer.
+#[test]
+fn a_cursor_is_honoured_only_by_its_own_lineage_at_or_past_its_watermark() {
+    let (pa, mut a) = file_graph("lineage-a");
+    let (pb, mut b) = file_graph("lineage-b");
+    assert_ne!(a.generation(), b.generation());
+    for g in [&mut a, &mut b] {
+        q(g, "CREATE EXTENSION changes");
+    }
+    for i in 0..10 {
+        q(&mut a, &format!("CREATE (:A {{i: {i}}})"));
+    }
+    for i in 0..40 {
+        q(&mut b, &format!("CREATE (:B {{i: {i}}})"));
+    }
+    let (_, end) = since(&mut a, "revision: 0, limit: 3");
+    let next = end.next.clone().unwrap();
+    let text = match &next {
+        Value::Text(t) => t.clone(),
+        v => panic!("{v:?}"),
+    };
+    let hex: String = a.generation().iter().map(|b| format!("{b:02x}")).collect();
+    assert!(text.ends_with(&hex), "the cursor names its lineage: {text}");
+    // On its own database it carries on.
+    let (_, e) = since(&mut a, &format!("revision: 0, after: '{text}'"));
+    assert!(e.complete_());
+    // On another, past its watermark: misuse.
+    assert!(b.revision() > end.watermark.unwrap());
+    let err = query::execute(
+        &mut b,
+        &format!("CALL changes.since(revision: 0, after: '{text}')"),
+    )
+    .err()
+    .expect("another lineage is refused");
+    assert!(err.to_string().contains("another database"), "{err}");
+    // A watermark below the revision asked about: misuse.
+    let w = end.watermark.unwrap();
+    let forged = text.replacen(&format!(":{w}:"), ":0:", 1);
+    assert!(query::execute(
+        &mut a,
+        &format!("CALL changes.since(revision: 5, after: '{forged}')")
+    )
+    .is_err());
+    // Past the committed revision of the same lineage: ahead, as data.
+    let ahead = text.replacen(&format!(":{w}:"), &format!(":{}:", a.revision() + 1), 1);
+    let (rows, e) = since(&mut a, &format!("revision: 0, after: '{ahead}'"));
+    assert!(rows.is_empty());
+    assert_eq!(e.reason, Some(Reason::Ahead));
+    drop(a);
+    drop(b);
+    cleanup(&pa);
+    cleanup(&pb);
+}
+
+/// The answers a block's questions get, by statement and by the Rust API.
+fn journal_answer(g: &mut Graph, from: u64) -> (Vec<Vec<Value>>, End) {
+    since(g, &format!("revision: {from}"))
+}
+
+fn rust_answer(g: &Graph, from: u64) -> (usize, u64) {
+    match changes::answer(g, from, &[], None, 100_000).unwrap() {
+        Answer::Changes {
+            entries, watermark, ..
+        } => (entries.len(), watermark),
+        a => panic!("{a:?}"),
+    }
+}
+
+/// A block the engine rolls back itself, because it outgrew a memory
+/// graph's limit: questions asked before, while it grows to the limit (the
+/// committed readers in use at the limit), after the engine rolled it back
+/// (the block spent) and after it is ended, all answer about the committed
+/// state; then later commits are listed from the watermark.
+#[test]
+fn questions_through_a_block_the_engine_rolls_back_at_the_memory_limit() {
+    let mut g = Graph::memory_with_limit(4 << 20);
+    q(&mut g, "CREATE EXTENSION changes");
+    q(&mut g, "CREATE (:A)-[:E]->(:B)");
+    let start = changes::oldest(&g).unwrap().0;
+    let before = journal_answer(&mut g, start);
+    let rust_before = rust_answer(&g, start);
+    let rev = g.revision();
+    g.begin().unwrap();
+    let big = Value::Text("x".repeat(4096));
+    let mut full = None;
+    for i in 0..10_000 {
+        if let Err(e) = g.add_node(
+            &["Big".into()],
+            vec![("b".into(), big.clone()), ("i".into(), Value::Int(i))],
+        ) {
+            full = Some(e);
+            break;
+        }
+        if i % 25 == 0 {
+            assert_eq!(rust_answer(&g, start), rust_before, "growing, write {i}");
+            assert_eq!(g.ext_get_committed(changes::NS, b"s"), {
+                let mut x = None;
+                g.ext_scan_after_committed(changes::NS, b"s", None, &mut |k, v| {
+                    if k == b"s" {
+                        x = Some(v.to_vec());
+                    }
+                    false
+                });
+                x
+            });
+        }
+    }
+    assert!(matches!(full, Some(glider::Error::Full(_))), "{full:?}");
+    assert!(g.spent().is_some());
+    assert_eq!(rust_answer(&g, start), rust_before, "spent");
+    assert!(g.commit().is_err(), "ends the spent block");
+    assert_eq!(g.revision(), rev);
+    assert_eq!(
+        journal_answer(&mut g, start),
+        before,
+        "after the engine's rollback"
+    );
+    q(&mut g, "CREATE (:Later)");
+    let (rows, _) = journal_answer(&mut g, before.1.watermark.unwrap());
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r[1] == Value::Text("node".into()))
+            .count(),
+        1
+    );
+}
+
+struct Fails;
+
+impl glider::ext::Extension for Fails {
+    fn name(&self) -> &str {
+        "fails_on_label"
+    }
+    fn version(&self) -> &str {
+        "1"
+    }
+    fn summary(&self) -> &str {
+        "refuses a node labelled Fail"
+    }
+    fn procedures(&self) -> &[glider::ext::Spec] {
+        &[]
+    }
+    fn call(&self, _: &mut Graph, _: &str, _: &glider::ext::Args) -> glider::Result<QueryResult> {
+        unreachable!()
+    }
+    fn wants_writes(&self, _: &Graph) -> bool {
+        true
+    }
+    fn on_node_write(
+        &self,
+        _: &mut Graph,
+        _: u64,
+        _: Option<&glider::ext::NodeImage>,
+        after: Option<&glider::ext::NodeImage>,
+    ) -> glider::Result<()> {
+        if after.is_some_and(|n| n.labels.iter().any(|l| l == "Fail")) {
+            return Err(glider::Error::Msg("refused".into()));
+        }
+        Ok(())
+    }
+}
+
+/// A block a failing hook rolls back, and a transaction opened by
+/// assigning the autocommit field: questions before, inside, after the
+/// failure and after the end answer about the committed state, and the
+/// review's case (a watermark taken inside, a rollback, later commits)
+/// misses nothing.
+#[test]
+fn questions_through_a_failing_hook_and_a_field_opened_transaction() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| glider::ext::register(std::sync::Arc::new(Fails)));
+    let mut g = Graph::memory();
+    q(&mut g, "CREATE EXTENSION changes");
+    q(&mut g, "CREATE EXTENSION fails_on_label");
+    for i in 0..5 {
+        q(&mut g, &format!("CREATE (:K {{i: {i}}})"));
+    }
+    let start = changes::oldest(&g).unwrap().0;
+    let before = journal_answer(&mut g, start);
+
+    // A failing hook in a begin() block.
+    g.begin().unwrap();
+    q(&mut g, "CREATE (:Pending)");
+    assert_eq!(journal_answer(&mut g, start), before, "inside");
+    assert!(query::execute(&mut g, "CREATE (:Fail)").is_err());
+    assert!(g.spent().is_some());
+    assert_eq!(
+        rust_answer(&g, start).1,
+        before.1.watermark.unwrap(),
+        "spent"
+    );
+    let _ = g.rollback();
+    assert_eq!(journal_answer(&mut g, start), before, "after");
+
+    // A transaction opened by assigning the field.
+    g.autocommit = false;
+    for i in 0..23 {
+        g.add_node(&["Pending".into()], vec![("i".into(), Value::Int(i))])
+            .unwrap();
+    }
+    assert!(g.log_end() > g.revision());
+    let inside = journal_answer(&mut g, start);
+    assert_eq!(inside, before, "inside a field-opened transaction");
+    let w = inside.1.watermark.unwrap();
+    assert!(
+        query::execute(&mut g, "CREATE (:Fail)").is_err(),
+        "a failing hook rolls it back"
+    );
+    assert_eq!(journal_answer(&mut g, start), before);
+    g.rollback().unwrap();
+    g.autocommit = true;
+    let kept: Vec<u64> = node_ids(&mut g).into_iter().collect();
+    for id in &kept {
+        q(
+            &mut g,
+            &format!("MATCH (n) WHERE id(n) = {id} SET n.seen = true"),
+        );
+    }
+    let (rows, end) = journal_answer(&mut g, w);
+    let listed: BTreeSet<u64> = rows
+        .iter()
+        .filter(|r| r[1] == Value::Text("node".into()))
+        .map(|r| int(&r[2]))
+        .collect();
+    assert!(kept.iter().all(|id| listed.contains(id)), "{listed:?}");
+    assert_eq!(end.watermark, Some(g.revision()));
+}

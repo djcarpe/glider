@@ -362,7 +362,10 @@ graph holds now) or `drop` (it is gone). An id appears once per kind, with
 its latest change; old values are not kept. Rows come by kind (node,
 edge, adjacency), then id; at most 9,999 and the end row a call (`limit:`
 lowers it). The end row's `next` is the `after:` to continue with
-(`kind:id:watermark`; the `kind:id` the message gives is accepted too), and
+(`kind:id:watermark:lineage`; pass it back unchanged, to the same
+database: a database behind its watermark answers `ahead`, one of another
+lineage refuses it as an error; the `kind:id` the message gives is
+accepted too), and
 its `watermark` is the committed revision the whole answer is complete up
 to: that of the answer's first slice, so a change committed between two
 slices to an id already passed is listed by the next question from it.
