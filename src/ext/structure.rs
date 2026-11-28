@@ -66,7 +66,8 @@
 //! is `ooc::StateVec`s inside half of `algorithm_memory()`, spilling past
 //! it; distinct colours are counted, and classes are formed, by external
 //! sorts in a quarter of it. Rows come in slices (`after:`, `limit:`, at
-//! most [`MAX_ROWS`] a call). A colouring is a whole-graph computation, so
+//! most [`MAX_ROWS`] a call, the end row of [`super::slices`] included,
+//! whose `next` is the `after:` to continue with). A colouring is a whole-graph computation, so
 //! a slice of a colouring computed in the call bounds what it returns, not
 //! what it reads; a kept colouring is read in true slices.
 //!
@@ -81,6 +82,7 @@ mod templates;
 pub use notation::NOTATION;
 pub use plan::{CODE as TEMPLATES_CODE, LEGEND};
 
+use super::slices::{self, End};
 use super::{Args, Extension, Spec};
 use crate::graph::{Dir, Error, Graph, Result};
 use crate::ooc::{self, SpillQueue, StateVec};
@@ -179,7 +181,7 @@ impl Extension for Structure {
     fn call(&self, g: &mut Graph, procedure: &str, a: &Args) -> Result<QueryResult> {
         let memory = (g.algorithm_memory() / 2).max(64 << 10);
         let dir = g.temp_dir();
-        ooc::with_budget(memory, dir, || match procedure {
+        let r = ooc::with_budget(memory, dir, || match procedure {
             "colors" => colors(g, a),
             "classes" => classes(g, a),
             "read" => read(g, a),
@@ -194,7 +196,15 @@ impl Extension for Structure {
             "plan" => plan::plan(g, a),
             "dictionaries" => plan::dictionaries(g),
             _ => unreachable!("dispatch checks the procedure list"),
-        })
+        });
+        // Every procedure that answers in slices ends with the end row
+        // (docs/EXTENSIONS.md, "Answers in slices"); one that said nothing
+        // of a next slice has given the whole answer.
+        let mut r = r?;
+        if SLICED.contains(&procedure) && !r.columns.iter().any(|c| c == slices::COLUMN) {
+            slices::finish(&mut r, &End::complete());
+        }
+        Ok(r)
     }
     fn check(&self, g: &Graph, probe: &mut super::check::Probe) -> Result<bool> {
         // A kept colouring is not maintained as the graph changes: going
@@ -508,11 +518,21 @@ impl ColorArgs {
     }
 }
 
+/// The procedures that answer in slices, and so end with the end row.
+const SLICED: &[&str] = &["colors", "classes", "read", "templates", "paths", "plan"];
+
+/// End a slice-taking procedure's table: the next slice starts from
+/// `next` (what `after:` takes), or there is none.
+fn end(r: &mut QueryResult, next: Option<u64>) {
+    slices::finish(r, &End::more(next.map(|n| Value::Int(n as i64))));
+}
+
+/// Rows of a call's own, at most: one of [`MAX_ROWS`] is the end row.
 fn limit_arg(a: &Args) -> Result<usize> {
     match a.get("limit") {
-        None | Some(Value::Null) => Ok(MAX_ROWS),
+        None | Some(Value::Null) => Ok(MAX_ROWS - 1),
         Some(v) => match v.as_i64() {
-            Some(n) if n >= 1 => Ok((n as usize).min(MAX_ROWS)),
+            Some(n) if n >= 1 => Ok((n as usize).min(MAX_ROWS - 1)),
             _ => Err(Error::Msg(format!(
                 "limit: {v} is not a number of rows; give 1 or more"
             ))),
@@ -914,6 +934,7 @@ fn colors(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let mut r = QueryResult::table(columns, rows);
     r.message = Some(msg);
     r.touched = touched as usize;
+    end(&mut r, next);
     Ok(r)
 }
 
@@ -1047,6 +1068,17 @@ fn is_fresh(g: &Graph, at: u64) -> bool {
     }
 }
 
+/// The revision a kept record is said to be computed at: its position,
+/// or the committed revision when it was kept by the open transaction.
+/// A position handed to a caller is never past the committed revision, so
+/// no rollback can take it back and leave the caller ahead of the
+/// database; a record kept and committed by one transaction says the
+/// position inside it where it was made, below the revision it committed
+/// at, from which `changes.since` lists exactly what it does not reflect.
+fn shown_at(g: &Graph, at: u64) -> u64 {
+    at.min(g.revision())
+}
+
 fn full_key(key: &[u8]) -> Vec<u8> {
     let mut k = NS.as_bytes().to_vec();
     k.push(0);
@@ -1165,7 +1197,7 @@ fn open_kept(g: &Graph, name: &str, fresh: Fresh) -> Result<(Meta, bool)> {
     if !ok && fresh == Fresh::Require {
         return Err(Error::Msg(format!(
             "the colouring kept as '{name}' was computed at revision {} and the database has changed since; compute it again with CALL structure.colors(store: '{name}', ...), or read it with fresh: \"report\"",
-            m.at
+            shown_at(g, m.at)
         )));
     }
     Ok((m, ok))
@@ -1214,22 +1246,25 @@ fn read(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         m.nodes,
         m.colors,
         m.depth,
-        m.at,
+        shown_at(g, m.at),
         if fresh {
             "fresh: nothing has changed since"
         } else {
             "stale: the database has changed since"
         }
     );
+    let mut next = None;
     if more {
         if let Some((last, _)) = got.last() {
             msg.push_str(&format!(
                 "; more: CALL structure.read again with after: {last}"
             ));
+            next = Some(*last);
         }
     }
     let mut r = QueryResult::table(columns, rows);
     r.message = Some(msg);
+    end(&mut r, next);
     Ok(r)
 }
 
@@ -1257,7 +1292,7 @@ fn stored(g: &mut Graph) -> Result<QueryResult> {
         };
         rows.push(vec![
             Value::Text(name),
-            Value::Int(m.at as i64),
+            Value::Int(shown_at(g, m.at) as i64),
             Value::Bool(is_fresh(g, m.at)),
             Value::Int(m.depth as i64),
             m.stable
@@ -1525,7 +1560,7 @@ fn classes(g: &mut Graph, a: &Args) -> Result<QueryResult> {
                 note = format!(
                     "; by the colouring kept as '{name}' (depth {}, revision {}, {})",
                     m.depth,
-                    m.at,
+                    shown_at(g, m.at),
                     if fresh { "fresh" } else { "stale" }
                 );
                 let prefix = colour_prefix(&name);
@@ -1830,14 +1865,17 @@ fn emit(
     let mut msg = format!(
         "{classes} classes of {min_size} or more interchangeable nodes hold {in_classes} of the {nodes} nodes looked at{note}; members are distinct nodes that the structure cannot tell apart, not one thing, and nothing was merged"
     );
+    let mut next = None;
     if more {
         let last = rows.last().and_then(|r| r[0].as_i64()).unwrap_or(0);
         msg.push_str(&format!(
             "; more: CALL structure.classes again with after: {last} and the same arguments"
         ));
+        next = Some(last as u64);
     }
     let mut r = QueryResult::table(columns, rows);
     r.message = Some(msg);
+    end(&mut r, next);
     Ok(r)
 }
 

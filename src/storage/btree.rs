@@ -356,9 +356,21 @@ impl Tree {
         p.root(self.slot)
     }
 
+    /// The root of the tree as the last commit left it
+    /// ([`Pager::committed_root`]).
+    pub fn committed_root(&self, p: &Pager) -> u64 {
+        p.committed_root(self.slot)
+    }
+
     /// The value stored under `key`.
     pub fn get(&self, p: &Pager, key: &[u8]) -> SResult<Option<Vec<u8>>> {
-        let mut pno = self.root(p);
+        self.get_at(p, self.root(p), key)
+    }
+
+    /// The value stored under `key` in the tree whose root is `root` (the
+    /// current one, or [`Tree::committed_root`]).
+    pub fn get_at(&self, p: &Pager, root: u64, key: &[u8]) -> SResult<Option<Vec<u8>>> {
+        let mut pno = root;
         if pno == 0 {
             return Ok(None);
         }
@@ -397,6 +409,12 @@ impl Tree {
     /// A cursor at the first key >= `from`.
     pub fn seek<'p>(&self, p: &'p Pager, from: &[u8]) -> SResult<Cursor<'p>> {
         Cursor::seek(p, self.root(p), from)
+    }
+
+    /// A cursor at the first key >= `from` in the tree whose root is
+    /// `root` (the current one, or [`Tree::committed_root`]).
+    pub fn seek_at<'p>(&self, p: &'p Pager, root: u64, from: &[u8]) -> SResult<Cursor<'p>> {
+        Cursor::seek(p, root, from)
     }
 
     /// A cursor over the whole tree.

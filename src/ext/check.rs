@@ -39,7 +39,8 @@
 //! out the same on every run and on both tiers (D7).
 //!
 //! **Slices (D6).** `limit:` caps the records one call looks at (and the
-//! rows it returns at 10,000). A call that stops early ends with the summary
+//! rows it returns at 10,000, summaries and the end row of
+//! [`super::slices`] included). A call that stops early ends with the summary
 //! of the check it stopped in, `kind: "partial"`, and its `id` is the
 //! cursor: pass it back as `after:` with the same arguments and the next
 //! call carries on from the next record. The pieces' rows together are
@@ -52,6 +53,7 @@
 
 use std::collections::BTreeMap;
 
+use super::slices::{self, End};
 use super::{Args, Extension, Spec};
 use crate::codec;
 use crate::graph::{Error, Graph, RawTree, Result};
@@ -84,8 +86,14 @@ pub const CHECKS: &[&str] = &[
 /// How many of [`CHECKS`] run when none are named: the database's own.
 const OF_THE_DATABASE: usize = 6;
 
-/// Rows one call returns at most; past it the call stops as at its limit.
+/// Rows one call returns at most, its summaries and its end row
+/// (docs/EXTENSIONS.md, "Answers in slices") included; past it the call
+/// stops as at its limit.
 pub const MAX_ROWS: usize = 10_000;
+
+/// Rows of findings one call returns at most: [`MAX_ROWS`] less a summary
+/// for every check and the end row.
+pub const ROW_ROOM: usize = MAX_ROWS - CHECKS.len() - 1;
 
 /// Records read from a tree at a time.
 const BATCH: usize = 512;
@@ -336,7 +344,7 @@ impl Run<'_> {
     /// Count one record about to be looked at. False: the slice is full.
     fn look(&mut self) -> Result<bool> {
         // G2 (statement budgets): one statement step per record goes here.
-        if self.left == 0 || self.rows.len() >= MAX_ROWS {
+        if self.left == 0 || self.rows.len() >= ROW_ROOM {
             return Ok(false);
         }
         self.left -= 1;
@@ -602,12 +610,14 @@ fn run(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         ],
         run.rows,
     );
+    let end = End::more(stopped.clone().map(Value::Text));
     r.message = Some(match stopped {
         Some(at) => format!(
             "stopped after {total} records ({problems} problems) at the slice's limit; CALL check.run again with after: \"{at}\" and the same arguments to continue"
         ),
         None => format!("{ran} checks looked at {total} records: {problems} problems"),
     });
+    slices::finish(&mut r, &end);
     Ok(r)
 }
 
@@ -1277,7 +1287,7 @@ fn derived(run: &mut Run<'_>, cur: &mut Cursor) -> Result<Flow> {
         let mut probe = Probe::new(
             after,
             run.left,
-            MAX_ROWS.saturating_sub(run.rows.len()),
+            ROW_ROOM.saturating_sub(run.rows.len()),
             run.memory,
         );
         let checks = ext.check(run.g, &mut probe)?;

@@ -21,7 +21,24 @@ use glider::value::Value;
 // ------------------------------------------------------------------ helpers
 
 fn q(g: &mut Graph, src: &str) -> QueryResult {
-    query::execute(g, src).unwrap_or_else(|e| panic!("{src}: {e}"))
+    own(query::execute(g, src).unwrap_or_else(|e| panic!("{src}: {e}")))
+}
+
+/// A result without the end row and `slice` column of an answer in slices
+/// (docs/EXTENSIONS.md, "Answers in slices"), which says as data what the
+/// message says of a next slice.
+fn own(mut r: QueryResult) -> QueryResult {
+    if let Some((rows, end)) = glider::ext::slices::split(&r) {
+        let more = r
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("; more") || m.contains("again with after:"));
+        assert_eq!(end.next.is_some(), more, "{:?}", r.message);
+        assert!(end.answered());
+        r.rows = rows;
+        r.columns.pop();
+    }
+    r
 }
 
 fn col(r: &QueryResult, name: &str) -> usize {

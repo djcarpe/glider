@@ -103,6 +103,68 @@ functions work in any expression as `<extension>.<function>(...)`.
   state; if it is the same later, nothing has changed since
   ([`DERIVED.md`](DERIVED.md), "Revision").
 
+### Answers in slices
+
+A procedure that answers a piece at a time (`changes.since`, `check.run`,
+and `structure.colors`, `classes`, `read`, `templates`, `paths` and `plan`)
+gives the facts a caller needs to go on as data, in one shape for all of
+them. This is part of the contract; the message beside the table says the
+same in words, but its wording is not, and may change.
+
+- The table has the procedure's own columns and then one more, `slice`.
+- The last row is the **end row**: its `slice` is the only one that is not
+  null, and all its other columns are null. Every other row has `slice`
+  null.
+- The end row's `slice` is a JSON object with these fields, always all of
+  them, in this order:
+
+  | field | value |
+  |---|---|
+  | `answered` | `false` when the procedure cannot answer the question (there are then no other rows); `true` otherwise |
+  | `complete` | `true` when this slice ends the answer: with the slices before it, it is the whole answer |
+  | `next` | what to pass as `after:`, with the same other arguments, for the next slice; `null` when there is none |
+  | `reason` | `null` when answered; otherwise why not, one of the reasons below |
+  | `oldest` | `changes.since` only: the oldest revision the journal answers for, where there is one; `null` otherwise |
+  | `watermark` | `changes.since` only: the committed revision the answer is complete up to; `null` otherwise |
+
+  ```
+  {"answered":true,"complete":false,"next":"node:7:1042","reason":null,"oldest":900,"watermark":1042}
+  ```
+
+- A call returns at most 10,000 rows, the end row included.
+- An empty answer (`answered: true, complete: true`, no other rows) and a
+  question that cannot be answered (`answered: false` with a reason) differ
+  in the data. "Cannot answer" is an answer, not an error: it does not fail
+  the statement, so inside `BEGIN ... COMMIT` or a `begin()` block it costs
+  nothing. A bad argument is still an error.
+- The reasons are a fixed set:
+
+  | reason | the journal cannot answer for the revision because |
+  |---|---|
+  | `not_installed` | there is no journal in the committed state: it is not installed, or is installed only by the open transaction |
+  | `installed` | the revision is before the journal was installed |
+  | `released` | `release` forgot the changes at or below `oldest` |
+  | `cap` | the cap pushed out the changes at or below `oldest` |
+  | `cleared` | the graph was cleared (or written in bulk) at `oldest`: everything before it must be rebuilt |
+  | `reset` | the journal's state was lost and started again at `oldest` |
+  | `ahead` | the revision is past the committed revision (inside an open transaction too, whatever the end of its log) |
+  | `restarting` | positions went back (a copy of a later state, another line of history): the journal is forgetting what it holds and answers nothing until it starts again |
+
+  For every reason but `ahead`, rebuild what was derived from a scan of the
+  graph, then ask from a revision at or above `oldest` (or, without one,
+  from the revision `STATS` reports once the journal answers again).
+- `glider::ext::slices::split(&result)` gives a Rust caller the own rows
+  and the end row read back (`End`); `glider::ext::changes::answer` gives
+  the journal's answer as a value (`Answer::Changes` or `Answer::Cannot`).
+
+**Positions handed out are committed ones.** A watermark, a cursor's
+watermark and a kept colouring's or dictionary's `revision` are never past
+the committed revision, so a rollback cannot take one back and leave a
+caller ahead of the database. Inside an open transaction, `changes.since`
+and `changes.status` answer about the committed journal: pending changes
+are not listed, and the watermark is the committed revision. A colouring
+or dictionary kept by the open transaction says the committed revision.
+
 ### Writing one
 
 Implement `glider::ext::Extension` and register it once per process:
@@ -278,27 +340,35 @@ CALL changes.release(below: 1500)                          forget changes at or 
 CALL changes.cap(entries: 100000)                          the most entries it holds (default 1,000,000)
 ```
 
-Rows of `since` are `revision, kind, id, change`: `kind` is `node`, `edge`
+Rows of `since` are `revision, kind, id, change`, then `slice` and the end
+row ("Answers in slices", above): `kind` is `node`, `edge`
 or `adjacency` (the edges at a node: one added, removed or altered at either
 end), `change` is what happened to it last, `put` (it exists, with what the
 graph holds now) or `drop` (it is gone). An id appears once per kind, with
 its latest change; old values are not kept. Rows come by kind (node,
-edge, adjacency), then id; at most 10,000 a call (`limit:` lowers it), and the
-message gives the `after:` to continue with.
+edge, adjacency), then id; at most 9,999 and the end row a call (`limit:`
+lowers it). The end row's `next` is the `after:` to continue with
+(`kind:id:watermark`; the `kind:id` the message gives is accepted too), and
+its `watermark` is the committed revision the whole answer is complete up
+to: that of the answer's first slice, so a change committed between two
+slices to an id already passed is listed by the next question from it.
 
 **How to use it.** Read `revision` (from `STATS` or `Graph::revision()`)
 when you derive something, and keep it beside what you derived. Later, ask
 `since` for that revision: what it lists is exactly what was written by the
 transactions committed since, by any path (statements, the API, imports,
 replayed operations), and nothing else. Recompute those ids, and keep the
-revision you did it at. Rolled-back work never appears.
+end row's `watermark` as the revision to ask from next time. Rolled-back
+work never appears, and neither does the open transaction's: inside one,
+`since` answers about what is committed.
 
 **When it cannot answer.** The journal is bounded: the cap forgets the
 oldest entries, `release` forgets entries at or below a revision, and it
 knows nothing from before it was installed or before a `CLEAR`. Asking for
-an older revision is an error that says why and names the oldest revision
-it answers for: rebuild from a scan of the graph, then carry on from that
-revision. It never returns a partial list as if it were whole. To set the
+an older revision is answered "cannot answer" (`answered: false`, with the
+reason and `oldest`, the oldest revision it answers for; not an error):
+rebuild from a scan of the graph, then carry on from that revision. It
+never returns a partial list as if it were whole. To set the
 cap from the start, run `CALL changes.cap(entries: N)` in the same
 `BEGIN ... COMMIT` as `CREATE EXTENSION changes`.
 
@@ -306,7 +376,10 @@ cap from the start, run `CALL changes.cap(entries: N)` in the same
 Kind::Node, &ids)` says which of the ids changed, `changed_any(g, since,
 kind)` whether anything of that kind did, `answers(g, since)` whether the
 journal can say; each returns `None` when it cannot, which means "assume
-everything changed". `structure` uses it: with the journal installed, a
+everything changed". `changed` and `changed_any` see the open
+transaction's own writes (they answer about positions recorded inside the
+database, which go with a rollback); `answer`, `since`, `status`,
+`oldest` and `answers` read the committed journal. `structure` uses it: with the journal installed, a
 kept colouring is stale only when a node or an edge changed since it was
 computed.
 
@@ -380,12 +453,15 @@ name in `kind` (`context.stale_node`). An extension that does not implement
 `severity: "summary"`, `kind: "done"` (or `"partial"`), `detail`
 `{"records":N,"problems":M}`. Checks run in the order of the table, each
 walking its trees in key order, so the same database gives the same rows
-every time and on both tiers.
+every time and on both tiers. The table ends with the `slice` column and
+the end row ("Answers in slices", above).
 
 **Slices.** `limit:` caps the records one call looks at; a call also stops
-once it holds 10,000 rows. A call that stops ends with a `partial` summary
-whose `id` is a cursor: call again with `after:` set to it and the same
-other arguments, and the next call carries on from the next record. Slices
+once it holds 9,990 rows of findings (so that with a summary for each check
+and the end row it stays within 10,000). A call that stops ends with a
+`partial` summary whose `id` is a cursor, which is also the end row's
+`next`: call again with `after:` set to it and the same other arguments,
+and the next call carries on from the next record. Slices
 together report exactly the rows of one whole run, and their counts add up
 to it. A call holds a few batches of records, plus an external sort within
 `algorithm_memory()` for the parallel edges of a hub and for node
@@ -503,9 +579,10 @@ move. A kept colouring is derived data: `CLEAR` and `DROP EXTENSION` remove
 it, and `check.run` reports only records of it that do not decode (going
 stale is expected, and reported by `read`).
 
-**Slices and memory.** At most 10,000 rows a call (`limit:` lowers it);
-continue with `after:` (the last id for colours, the last class number for
-classes), as the message says. Colours are a whole-graph computation, so a
+**Slices and memory.** At most 9,999 rows and the end row a call
+(`limit:` lowers it; "Answers in slices", above); continue with `after:`
+set to the end row's `next` (the last id for colours, the last class
+number for classes). Colours are a whole-graph computation, so a
 slice of a colouring computed in the call bounds what it returns, not the
 work; read a kept colouring to slice the work too. Per-node state (41 bytes
 a node) is held within half of `algorithm_memory()` and spills to temporary
@@ -753,8 +830,9 @@ reads only the definitions its shapes can use.
 `algorithm_memory()` and spilling past it; candidates are grouped by
 external sorts; only roots whose shape repeats are walked, each at most
 `max_nodes:` nodes. At most 100,000 templates a call (narrow with
-`labels:`, `types:` or larger `min_count:`/`min_nodes:`), and 10,000 rows,
-continued with `after:`.
+`labels:`, `types:` or larger `min_count:`/`min_nodes:`), and 9,999 rows
+and the end row a call, continued with `after:` set to the end row's `next`
+(`templates`, `paths` and `plan` all end with it).
 
 ### Limits of templates
 

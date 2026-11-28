@@ -3,3 +3,15 @@
 pub mod checks;
 pub mod mfg;
 pub mod structure;
+
+/// A procedure's result without the end row and the `slice` column that a
+/// procedure answering in slices adds (docs/EXTENSIONS.md, "Answers in
+/// slices"); any other result as it is. The measurements count and read
+/// the procedure's own rows.
+pub fn own_rows(mut r: glider::QueryResult) -> glider::QueryResult {
+    if let Some((rows, _)) = glider::ext::slices::split(&r) {
+        r.rows = rows;
+        r.columns.pop();
+    }
+    r
+}

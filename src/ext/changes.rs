@@ -49,7 +49,16 @@
 //! sweep ends below the cap, and at its end the floor rises when more than
 //! half the cap may be held. No write pays more than one step. Raising the
 //! floor is what makes forgetting safe: `since(R)` with R below the floor
-//! is an error that says why and names the floor, never a partial list.
+//! answers "cannot answer" with the reason and the floor, never a partial
+//! list.
+//!
+//! **What `since` hands out is committed.** It reads the committed state
+//! of the journal and is bounded by the committed revision: inside an
+//! open transaction its pending changes are not listed and the watermark
+//! is the committed revision. Its table ends with the end row
+//! ([`super::slices`]): the next slice (`kind:id:watermark`), the
+//! watermark (its answer's first slice's), the floor, or why it cannot
+//! answer.
 //!
 //! **Positions past the database's.** The journal never answers while its
 //! state, its floor or an entry it reads lies past [`Graph::log_end`], or
@@ -62,6 +71,7 @@
 //! Every loop over entries passes through [`step`], the one place the
 //! statement budget (slice G2) is to be counted.
 
+use super::slices::{self, End, Reason};
 use super::{Args, EdgeImage, Extension, NodeImage, Spec};
 use crate::graph::{Error, Graph, Result};
 use crate::query::QueryResult;
@@ -107,7 +117,7 @@ const PROCEDURES: &[Spec] = &[
     Spec {
         name: "since",
         args: "(revision, kinds, after, limit)",
-        doc: "Nodes, edges and adjacencies changed after a revision, once each with its latest change (put or drop), by kind then id; an error when the journal cannot answer for it",
+        doc: "Nodes, edges and adjacencies changed after a committed revision, once each with its latest change (put or drop), by kind then id; ends with the end row (next slice, watermark, oldest, or why it cannot answer)",
     },
     Spec {
         name: "status",
@@ -266,6 +276,17 @@ impl Floor {
             Floor::Cap => "cap",
             Floor::Cleared => "cleared",
             Floor::Reset => "reset",
+        }
+    }
+
+    /// The reason a question below this floor cannot be answered.
+    pub fn reason(self) -> Reason {
+        match self {
+            Floor::Installed => Reason::Installed,
+            Floor::Released => Reason::Released,
+            Floor::Cap => Reason::Cap,
+            Floor::Cleared => Reason::Cleared,
+            Floor::Reset => Reason::Reset,
         }
     }
 
@@ -543,11 +564,54 @@ fn state(g: &Graph) -> Option<State> {
     State::decode(&g.ext_get(NS, STATE_KEY)?)
 }
 
+/// Which state of the database a question reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    /// What the open transaction sees, its own writes included: for
+    /// questions about positions recorded inside the database (a kept
+    /// colouring's), which go with a rollback, and for the writers.
+    Open,
+    /// What the last commit left: for answers that hand a caller a
+    /// position to continue from, which must be a committed revision.
+    Committed,
+}
+
+impl View {
+    /// The position nothing in this view may lie past.
+    fn end(self, g: &Graph) -> u64 {
+        match self {
+            View::Open => g.log_end(),
+            View::Committed => g.revision(),
+        }
+    }
+
+    fn get(self, g: &Graph, key: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            View::Open => g.ext_get(NS, key),
+            View::Committed => g.ext_get_committed(NS, key),
+        }
+    }
+
+    fn state(self, g: &Graph) -> Option<State> {
+        State::decode(&self.get(g, STATE_KEY)?)
+    }
+}
+
 /// Walk the entries of `kinds` (all when empty) in key order, starting
 /// after `after`, until `f` returns false. An entry that does not decode
 /// is passed as None.
 fn walk(
     g: &Graph,
+    kinds: &[Kind],
+    after: Option<&[u8]>,
+    f: &mut dyn FnMut(&[u8], Option<Entry>) -> bool,
+) {
+    walk_in(g, View::Open, kinds, after, f)
+}
+
+fn walk_in(
+    g: &Graph,
+    view: View,
     kinds: &[Kind],
     after: Option<&[u8]>,
     f: &mut dyn FnMut(&[u8], Option<Entry>) -> bool,
@@ -568,17 +632,31 @@ fn walk(
         }
         let prefix = [k.byte()];
         let from = after.filter(|a| a.first() == Some(&k.byte()));
-        g.ext_scan_after(NS, &prefix, from, &mut |key, v| {
+        let mut each = |key: &[u8], v: &[u8]| {
             go = f(key, decode_entry(key, v));
             go
-        });
+        };
+        match view {
+            View::Open => g.ext_scan_after(NS, &prefix, from, &mut each),
+            View::Committed => g.ext_scan_after_committed(NS, &prefix, from, &mut each),
+        }
     }
 }
 
 // ------------------------------------------------------------- the Rust API
+//
+// Two kinds of question. `answer`, `since`, `status`, `oldest` and
+// `answers` hand a caller positions to continue from (a watermark, a
+// floor), so they read the committed state and bound everything by the
+// committed revision: inside an open transaction they answer about what is
+// committed, as if it were not open. `changed`, `changed_any` and `entry`
+// answer yes or no about positions recorded inside the database (a kept
+// colouring's), which roll back with the transaction that wrote them, so
+// they read what the open transaction sees and are bounded by the log's
+// end; they hand out no position.
 
 /// The journal's state, or None when it is not installed (or its state is
-/// unreadable, which `check.run` reports).
+/// unreadable, which `check.run` reports). What the open transaction sees.
 pub fn state_of(g: &Graph) -> Option<State> {
     if !installed(g) {
         return None;
@@ -586,12 +664,16 @@ pub fn state_of(g: &Graph) -> Option<State> {
     state(g)
 }
 
-/// Entries, bytes, cap and floor, counted by a scan; None when the journal
-/// is not installed.
+/// Entries, bytes, cap and floor of the committed journal, counted by a
+/// scan; None when the journal is not installed, or is installed only by
+/// the open transaction.
 pub fn status(g: &Graph) -> Option<Status> {
-    let s = state_of(g)?;
+    if !installed(g) {
+        return None;
+    }
+    let s = View::Committed.state(g)?;
     let (mut entries, mut bytes, mut looked) = (0u64, 0u64, 0u64);
-    g.ext_scan(NS, b"", &mut |k, v| {
+    g.ext_scan_after_committed(NS, b"", None, &mut |k, v| {
         looked += 1;
         if is_entry_key(k) {
             entries += 1;
@@ -609,64 +691,98 @@ pub fn status(g: &Graph) -> Option<Status> {
     })
 }
 
-/// The oldest revision the journal can answer for, and why it is that one;
-/// None when it is not installed.
+/// The oldest revision the committed journal can answer for, and why it is
+/// that one; None when it is not installed (or only by the open
+/// transaction). A floor, not a watermark: it may lie inside the
+/// transaction that set it, below the revision that transaction committed
+/// at, so every committed revision at or above it can be asked about.
 pub fn oldest(g: &Graph) -> Option<(u64, Floor)> {
-    state_of(g).map(|s| (s.floor, s.why))
+    if !installed(g) {
+        return None;
+    }
+    View::Committed.state(g).map(|s| (s.floor, s.why))
 }
 
 /// Whether the journal is installed and can answer for `since`: every
-/// change after it is still listed. Never when `since` is above the
-/// database's position (it comes from another line of history), when the
+/// change committed after it is still listed. Never when `since` is above
+/// the committed revision (whatever the end of the log: it is a position
+/// of the open transaction, or of another line of history), when the
 /// journal's state was written at a position above it (positions went
 /// back: an image of a later state, or a copy), or while it purges.
 pub fn answers(g: &Graph, since: u64) -> bool {
-    refusal(g, since).is_none()
+    refusal(g, since, View::Committed).is_none()
 }
 
-/// Why the journal cannot answer for `since`, if it cannot.
-fn refusal(g: &Graph, since: u64) -> Option<String> {
-    let Some(s) = state_of(g) else {
-        return Some(if installed(g) {
-            "the change journal's state does not decode; CALL check.run(checks: [\"derived\"]) reports it, and DROP EXTENSION changes then CREATE EXTENSION changes starts it again".into()
-        } else {
+/// Why a question cannot be answered.
+enum Refusal {
+    /// It cannot, as data: the reason, the floor where there is one, and
+    /// the message that says so.
+    Cannot(Reason, Option<u64>, String),
+    /// The journal is broken: an error.
+    Fault(String),
+}
+
+/// Why the journal cannot answer for `since` in `view`, if it cannot.
+fn refusal(g: &Graph, since: u64, view: View) -> Option<Refusal> {
+    if !installed(g) {
+        return Some(Refusal::Cannot(
+            Reason::NotInstalled,
+            None,
             "extension 'changes' is not installed in this database; run CREATE EXTENSION changes"
-                .into()
-        });
-    };
-    let now = g.log_end();
-    if s.mode == Mode::Purging || s.at > now || s.floor > now {
-        return Some(format!(
-            "the change journal cannot answer: it holds positions past this database's ({now}), so positions here went back (a copy of a later state, or another line of history); it is forgetting them and starts again with the next writes. Rebuild what was derived from a scan of the graph, then ask from the revision CALL changes.status() reports"
+                .into(),
         ));
+    }
+    let Some(s) = view.state(g) else {
+        if view == View::Committed
+            && g.ext_get_committed(NS, STATE_KEY).is_none()
+            && state(g).is_some()
+        {
+            return Some(Refusal::Cannot(
+                Reason::NotInstalled,
+                None,
+                "the change journal is installed by the open transaction and answers nothing until it commits; ask again after COMMIT, from the revision CALL changes.status() then reports".into(),
+            ));
+        }
+        return Some(Refusal::Fault(
+            "the change journal's state does not decode; CALL check.run(checks: [\"derived\"]) reports it, and DROP EXTENSION changes then CREATE EXTENSION changes starts it again".into(),
+        ));
+    };
+    let now = view.end(g);
+    if s.mode == Mode::Purging || s.at > now || s.floor > now {
+        return Some(Refusal::Cannot(Reason::Restarting, None, format!(
+            "the change journal cannot answer: it holds positions past this database's ({now}), so positions here went back (a copy of a later state, or another line of history); it is forgetting them and starts again with the next writes. Rebuild what was derived from a scan of the graph, then ask from the revision CALL changes.status() reports"
+        )));
     }
     if since > now {
-        return Some(format!(
+        return Some(Refusal::Cannot(Reason::Ahead, Some(s.floor), format!(
             "the change journal cannot answer for revision {since}: this database is at {now}, so that revision belongs to another line of history or a later state of a copy. Rebuild what was derived from a scan of the graph"
-        ));
+        )));
     }
     if since < s.floor {
-        return Some(format!(
+        return Some(Refusal::Cannot(s.why.reason(), Some(s.floor), format!(
             "the change journal cannot answer for revision {since}: {}; it answers for revision {} and later. Rebuild what was derived from a scan of the graph, then ask CALL changes.since(revision: {}) or later",
             s.why.why(s.floor, s.cap),
             s.floor,
             s.floor
-        ));
+        )));
     }
     None
 }
 
-/// The latest change to one id of `kind`, if the journal holds one.
+/// The latest change to one id of `kind`, if the journal holds one, as the
+/// open transaction sees it.
 pub fn entry(g: &Graph, kind: Kind, id: u64) -> Option<Entry> {
     let k = entry_key(kind, id);
     decode_entry(&k, &g.ext_get(NS, &k)?)
 }
 
-/// Which of `ids` (of `kind`) changed after revision `since`, one bool
-/// each; None when the journal is not installed or cannot answer for
-/// `since`, so the caller must assume all of them did. One lookup an id.
+/// Which of `ids` (of `kind`) changed after position `since`, one bool
+/// each, as the open transaction sees it (its own changes count); None
+/// when the journal is not installed or cannot answer for `since`, so the
+/// caller must assume all of them did. One lookup an id. For positions
+/// recorded inside the database, which may be the open transaction's own.
 pub fn changed(g: &Graph, since: u64, kind: Kind, ids: &[u64]) -> Option<Vec<bool>> {
-    if !answers(g, since) {
+    if refusal(g, since, View::Open).is_some() {
         return None;
     }
     let now = g.log_end();
@@ -682,11 +798,11 @@ pub fn changed(g: &Graph, since: u64, kind: Kind, ids: &[u64]) -> Option<Vec<boo
     Some(out)
 }
 
-/// Whether anything of `kind` changed after revision `since`; None when
-/// the journal is not installed or cannot answer for `since`. Scans the
-/// entries of the kind until it finds one.
+/// Whether anything of `kind` changed after position `since`, as the open
+/// transaction sees it; None when the journal is not installed or cannot
+/// answer for `since`. Scans the entries of the kind until it finds one.
 pub fn changed_any(g: &Graph, since: u64, kind: Kind) -> Option<bool> {
-    if !answers(g, since) {
+    if refusal(g, since, View::Open).is_some() {
         return None;
     }
     let now = g.log_end();
@@ -704,28 +820,107 @@ pub fn changed_any(g: &Graph, since: u64, kind: Kind) -> Option<bool> {
     (!past).then_some(found)
 }
 
-/// The entries changed after revision `since`, by kind then id, starting
-/// after `after` (an entry's (kind, id), from [`Entry::cursor`]), of
-/// `kinds` (all when empty), at most `limit`; and whether more follow. An
-/// error when the journal is not installed or cannot answer for `since`.
-pub fn since(
+/// Where a slice of `since` ended: the last (kind, id) it listed, and the
+/// watermark of the first slice of the answer, which the answer as a whole
+/// is complete up to. Written `kind:id:watermark`; `kind:id` (the form the
+/// message gives) is read too, and then the watermark is the committed
+/// revision of the slice that reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct After {
+    pub kind: Kind,
+    pub id: u64,
+    pub watermark: Option<u64>,
+}
+
+impl After {
+    pub fn text(&self) -> String {
+        match self.watermark {
+            Some(w) => format!("{}:{}:{w}", self.kind.name(), self.id),
+            None => format!("{}:{}", self.kind.name(), self.id),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<After> {
+        let mut parts = s.split(':');
+        let kind = parts.next().and_then(Kind::parse)?;
+        let id = parts.next()?.parse().ok()?;
+        let watermark = match parts.next() {
+            None => None,
+            Some(w) => Some(w.parse().ok()?),
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(After {
+            kind,
+            id,
+            watermark,
+        })
+    }
+}
+
+/// An answer of `since`, as [`answer`] gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The committed changes after the revision asked about, in this slice.
+    Changes {
+        entries: Vec<Entry>,
+        /// Where the next slice starts; None: this slice ends the answer.
+        next: Option<After>,
+        /// The committed revision the answer is complete up to: every
+        /// change committed after the revision asked about and at or below
+        /// this one is in this slice or an earlier one of the same answer.
+        watermark: u64,
+        /// The oldest revision the journal answers for.
+        oldest: u64,
+    },
+    /// The journal cannot answer for that revision; the caller rebuilds
+    /// from a scan of the graph, then asks from `oldest` (when there is
+    /// one) or later.
+    Cannot { reason: Reason, oldest: Option<u64> },
+}
+
+/// The committed changes after revision `since`, by kind then id, starting
+/// after `after`, of `kinds` (all when empty), at most `limit`: an answer,
+/// or why there is none. Reads the committed state: inside an open
+/// transaction, its pending changes are not listed and the watermark is
+/// the committed revision. An error only when the journal is broken (a
+/// record that does not decode).
+pub fn answer(
     g: &Graph,
     since: u64,
     kinds: &[Kind],
-    after: Option<(Kind, u64)>,
+    after: Option<After>,
     limit: usize,
-) -> Result<(Vec<Entry>, bool)> {
-    if let Some(why) = refusal(g, since) {
-        return Err(Error::Msg(why));
+) -> Result<Answer> {
+    answer_text(g, since, kinds, after, limit).map(|(a, _)| a)
+}
+
+/// [`answer`], with the message that says why when it cannot.
+fn answer_text(
+    g: &Graph,
+    since: u64,
+    kinds: &[Kind],
+    after: Option<After>,
+    limit: usize,
+) -> Result<(Answer, Option<String>)> {
+    match refusal(g, since, View::Committed) {
+        Some(Refusal::Cannot(reason, oldest, why)) => {
+            return Ok((Answer::Cannot { reason, oldest }, Some(why)))
+        }
+        Some(Refusal::Fault(why)) => return Err(Error::Msg(why)),
+        None => {}
     }
-    let now = g.log_end();
-    let start = after.map(|(k, id)| entry_key(k, id));
+    let now = g.revision();
+    let oldest = View::Committed.state(g).map(|s| s.floor).unwrap_or(0);
+    let watermark = after.and_then(|a| a.watermark).map_or(now, |w| w.min(now));
+    let start = after.map(|a| entry_key(a.kind, a.id));
     let mut out = Vec::new();
     let mut more = false;
     let mut bad = false;
     let mut past = false;
     let mut looked = 0u64;
-    walk(g, kinds, start.as_deref(), &mut |_, e| {
+    walk_in(g, View::Committed, kinds, start.as_deref(), &mut |_, e| {
         looked += 1;
         let Some(e) = e else {
             bad = true;
@@ -747,16 +942,61 @@ pub fn since(
     });
     step(looked)?;
     if past {
-        return Err(Error::Msg(format!(
-            "the change journal cannot answer: it holds a change at a position past this database's ({now}), so positions here went back; it forgets what it holds and starts again with the next writes. Rebuild what was derived from a scan of the graph"
-        )));
+        return Ok((
+            Answer::Cannot {
+                reason: Reason::Restarting,
+                oldest: None,
+            },
+            Some(format!(
+                "the change journal cannot answer: it holds a change at a position past this database's ({now}), so positions here went back; it forgets what it holds and starts again with the next writes. Rebuild what was derived from a scan of the graph"
+            )),
+        ));
     }
     if bad {
         return Err(Error::Msg(
             "the change journal holds an entry that does not decode; CALL check.run(checks: [\"derived\"]) names it".into(),
         ));
     }
-    Ok((out, more))
+    let next = match (more, out.last()) {
+        (true, Some(last)) => Some(After {
+            kind: last.kind,
+            id: last.id,
+            watermark: Some(watermark),
+        }),
+        _ => None,
+    };
+    Ok((
+        Answer::Changes {
+            entries: out,
+            next,
+            watermark,
+            oldest,
+        },
+        None,
+    ))
+}
+
+/// The committed entries changed after revision `since`, by kind then id,
+/// starting after `after` (an entry's (kind, id), from [`Entry::cursor`]),
+/// of `kinds` (all when empty), at most `limit`; and whether more follow.
+/// An error when the journal is not installed or cannot answer for
+/// `since` ([`answer`] says so as data instead).
+pub fn since(
+    g: &Graph,
+    since: u64,
+    kinds: &[Kind],
+    after: Option<(Kind, u64)>,
+    limit: usize,
+) -> Result<(Vec<Entry>, bool)> {
+    let after = after.map(|(kind, id)| After {
+        kind,
+        id,
+        watermark: None,
+    });
+    match answer_text(g, since, kinds, after, limit)? {
+        (Answer::Changes { entries, next, .. }, _) => Ok((entries, next.is_some())),
+        (Answer::Cannot { .. }, why) => Err(Error::Msg(why.unwrap_or_default())),
+    }
 }
 
 // --------------------------------------------------------------- recording
@@ -1108,30 +1348,44 @@ fn kinds_arg(a: &Args) -> Result<Vec<Kind>> {
     Ok(out)
 }
 
-fn after_arg(a: &Args) -> Result<Option<(Kind, u64)>> {
+fn after_arg(a: &Args) -> Result<Option<After>> {
     let Some(s) = a.str("after") else {
         return Ok(None);
     };
-    let bad = || {
+    After::parse(&s).map(Some).ok_or_else(|| {
         Error::Msg(format!(
             "after: '{s}' is not a position; pass back the one the previous call's message gave (kind:id)"
         ))
-    };
-    let mut parts = s.split(':');
-    let k = parts.next().and_then(Kind::parse).ok_or_else(bad)?;
-    let id = parts.next().and_then(|p| p.parse().ok()).ok_or_else(bad)?;
-    if parts.next().is_some() {
-        return Err(bad());
-    }
-    Ok(Some((k, id)))
+    })
 }
 
 fn since_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let r = revision_arg(a, "revision", "since")?;
     let kinds = kinds_arg(a)?;
     let after = after_arg(a)?;
-    let limit = limit_arg(a, MAX_ROWS)?;
-    let (list, more) = since(g, r, &kinds, after, limit)?;
+    // One of the call's rows is the end row.
+    let limit = limit_arg(a, MAX_ROWS)?.min(MAX_ROWS - 1);
+    let columns = vec![
+        "revision".into(),
+        "kind".into(),
+        "id".into(),
+        "change".into(),
+    ];
+    let (answer, why) = answer_text(g, r, &kinds, after, limit)?;
+    let (list, next, watermark, oldest) = match answer {
+        Answer::Cannot { reason, oldest } => {
+            let mut out = QueryResult::table(columns, Vec::new());
+            out.message = why;
+            slices::finish(&mut out, &End::cannot(reason, oldest));
+            return Ok(out);
+        }
+        Answer::Changes {
+            entries,
+            next,
+            watermark,
+            oldest,
+        } => (entries, next, watermark, oldest),
+    };
     let rows = list
         .iter()
         .map(|e| {
@@ -1144,27 +1398,44 @@ fn since_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         })
         .collect();
     let mut msg = format!("{} changes after revision {r}", list.len());
-    match (more, list.last()) {
-        (true, Some(last)) => msg.push_str(&format!(
+    match (next, list.last()) {
+        (Some(_), Some(last)) => msg.push_str(&format!(
             "; more: CALL changes.since again with the same revision and after: '{}'",
             last.cursor()
         )),
-        _ => msg.push_str(&format!(", complete up to revision {}", g.log_end())),
+        _ => msg.push_str(&format!(", complete up to revision {watermark}")),
     }
-    let mut out = QueryResult::table(
-        vec![
-            "revision".into(),
-            "kind".into(),
-            "id".into(),
-            "change".into(),
-        ],
-        rows,
-    );
+    let mut out = QueryResult::table(columns, rows);
     out.message = Some(msg);
+    let end = End {
+        oldest: Some(oldest),
+        watermark: Some(watermark),
+        ..End::more(next.map(|n| Value::Text(n.text())))
+    };
+    slices::finish(&mut out, &end);
     Ok(out)
 }
 
 fn status_proc(g: &mut Graph) -> Result<QueryResult> {
+    if let Some(Refusal::Cannot(Reason::NotInstalled, _, why)) = refusal(g, 0, View::Committed) {
+        // Installed by the open transaction: nothing committed to report.
+        let mut out = QueryResult::table(
+            ["oldest", "why", "entries", "bytes", "cap", "revision"]
+                .iter()
+                .map(|c| c.to_string())
+                .collect(),
+            vec![vec![
+                Value::Null,
+                Value::Text(Reason::NotInstalled.name().into()),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(cap_config(g) as i64),
+                Value::Int(g.revision() as i64),
+            ]],
+        );
+        out.message = Some(why);
+        return Ok(out);
+    }
     let s = status(g).ok_or_else(|| {
         Error::Msg("the change journal's state does not decode; CALL check.run(checks: [\"derived\"]) reports it".into())
     })?;

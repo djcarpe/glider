@@ -179,6 +179,91 @@ change, which would make the pair unique across copies. That changes what
 replication does after a restore and is a decision for the owner, not for
 this slice.
 
+## Positions handed out, and the shape of answers in slices (*built*)
+
+*Built (G18). Shown by `tests/watermarks.rs`; the contract is in
+`docs/EXTENSIONS.md`, "Answers in slices".*
+
+Two faults found when the first language binding was built on `changes`,
+`check` and `structure`: `changes.since` handed out a watermark taken from
+the end of the log, which inside an open transaction is ahead of the
+committed revision, so after a rollback and later commits a caller asking
+from it was given an answer that left out committed changes, with no
+error (`a_watermark_taken_inside_a_rolled_back_transaction_misses_no_committed_change`
+failed before, 22 of 41 committed changes missed, and passes now); and
+where the next slice starts, whether an answer is complete, the journal's
+floor and its watermark were only in the prose of a message, while "cannot
+answer" was an error that aborted a binding's transaction.
+
+What is true now:
+
+- **A position handed to a caller is never past the committed revision.**
+  `changes.since` (and `changes::answer`, `since`, `status`, `oldest`,
+  `answers`) read the committed state of the journal
+  (`Graph::ext_get_committed`, `ext_scan_after_committed`: the extension
+  tree at the root the last commit left, whose pages an open transaction
+  never writes in place and frees only when it commits; no extra cost, and
+  the same read outside a transaction). Inside an open transaction with
+  pending writes they answer about committed changes only, as if it were
+  not open: a pending change is not listed, the watermark is the committed
+  revision, and a revision past it is answered `ahead` whatever the end of
+  the log. Reading the committed state is what makes this exact: a pending
+  write replaces an id's committed entry in the open view, and a list that
+  merely left out pending entries would leave out that id's committed
+  change too.
+- **A watermark is its answer's first slice's.** The end row's `next`
+  carries it (`kind:id:watermark`) and the last slice reports the least of
+  it and the committed revision: a change committed between two slices to
+  an id the cursor has passed is then listed by the next question from the
+  watermark, where before a caller taking the last slice's revision lost
+  it (`the_watermark_of_an_answer_in_slices_is_its_first_slices`). The
+  `kind:id` cursor the message gives is still read, with the watermark of
+  the slice that reads it, as before.
+- **Every other place, with a transaction open and pending, then rolled
+  back, then overtaken by later commits**
+  (`no_position_handed_out_is_past_the_committed_revision_through_a_rollback`):
+
+  | place | what it hands out or compares | now |
+  |---|---|---|
+  | `changes.since`, `changes::since`, `changes::answer` | a watermark; rows' positions | committed state, bounded by the revision (changed) |
+  | `changes.status`, `changes::status`, `changes::oldest` | the floor (`oldest`), `revision` | committed state (changed); `revision` was already the committed one. The floor is a bound, not a watermark: set inside a transaction, it lies below the revision that transaction committed at, so every committed revision at or above it can be asked about |
+  | `changes::answers` | yes or no for a revision | committed state, as `since` (changed) |
+  | `changes::changed`, `changed_any`, `entry` | yes or no, no position | the open view, bounded by the log's end, unchanged: they compare positions recorded inside the database (a kept colouring's), which roll back with the transaction that wrote them, and must see that transaction's own writes |
+  | `changes.release`, `changes.cap` | the floor in their message | unchanged: writes, which roll back with the floor they set; a floor too high only makes a caller ask later |
+  | kept colourings: `structure.stored`, `read`, `classes(colors:)`; kept dictionaries: `structure.dictionaries`, `plan(dictionary:)` | the revision a record was computed at | the record's position, or the committed revision when it was kept by the open transaction (changed, `shown_at`); a record kept and committed by one transaction says the position inside it where it was made, below the revision it committed at, from which `since` lists exactly what it does not reflect |
+  | their freshness (`is_fresh`) | yes or no | unchanged: by `changed_any` or the extension's own stretch of log, in the open view; stale while the open transaction has changed a node, fresh again after its rollback, stale once later commits change one |
+  | `check.run` (`derived`, the journal's check) | nothing positional; compares entries and the floor with the log's end | unchanged: the open transaction's entries are not faults, and a rollback takes them away |
+
+- **One shape for answers in slices, as data.** `changes.since`,
+  `check.run` and every slice-taking procedure of `structure` (`colors`,
+  `classes`, `read`, `templates`, `paths`, `plan`) end their table with a
+  `slice` column and one end row holding a JSON object: `answered`,
+  `complete`, `next`, `reason`, `oldest`, `watermark`
+  (`src/ext/slices.rs`; `every_procedure_answering_in_slices_ends_with_the_end_row_and_its_slices_make_the_whole`
+  follows `next` from the data alone and gets one whole call's rows).
+  Decided here: one column holding a JSON object rather than a column per
+  field, because a data row pays for every column it carries (a null
+  counts 64 bytes against the statement's byte cap, and a slice of 10,000
+  rows of `since` is half the cap already); the end row counts against the
+  10,000 rows a call returns, so the procedures give 9,999 of their own
+  (`check.run` 9,990 findings, room for a summary per check).
+- **"Cannot answer" is data.** `changes.since` returns no rows and an end
+  row with `answered: false`, the reason (`not_installed`, `installed`,
+  `released`, `cap`, `cleared`, `reset`, `ahead`, `restarting`) and the
+  floor where there is one; it does not fail the statement, so a block
+  survives it (`cannot_answer_is_data_with_a_reason_and_never_an_empty_answer`).
+  A journal that does not decode is still an error (a fault, which
+  `check.run` names), as is a bad argument. No other procedure here has a
+  question it may be unable to answer: `fresh: "require"` on a stale kept
+  record stays an error, because D4 makes it one at the caller's request.
+- **The message's wording is unchanged, and no longer the contract.** The
+  binding in use reads it; it can move to the data. One difference it will
+  see: a refusal that was an error is now a result whose message is the
+  error's text.
+- **Cost.** The committed read is the same tree walk at another root; the
+  end row is one row and one null a data row. `since` and `check.run` do
+  no more work (measured below).
+
 ## Budgets for procedures
 
 Today the statement budget (`max_millis`, `max_steps`) is checked only while
@@ -425,7 +510,9 @@ What is true now, and what this slice decided where the plan was open:
   block the engine rolled back itself (`Error::Full` past `max_memory`)
   leave none: the journal's keyspace is byte-identical afterwards.
 - **The floor.** `since(R)` answers when R is at or above the journal's
-  floor and is otherwise an error naming why and the floor ("...; it
+  floor and otherwise answers "cannot answer" as data (G18: the reason and
+  the floor in the end row; before, an error), with the message naming why
+  and the floor ("...; it
   answers for revision F and later. Rebuild what was derived from a scan of
   the graph, then ask CALL changes.since(revision: F) or later"). The
   floor is raised by: installation (to `log_end()` at install, so a
@@ -504,7 +591,9 @@ What is true now, and what this slice decided where the plan was open:
   its hooks: after crash recovery and `from_replica` the keyspace is
   byte-identical to the source's and a witness extension's list of hook
   calls is unchanged.
-- **For other extensions** (`glider::ext::changes`): `answers(g, R)`,
+- **For other extensions** (`glider::ext::changes`): `answer(g, R, kinds,
+  after, limit) -> Answer` (G18: the answer, its next slice, watermark and
+  floor, or why it cannot answer, as a value), `answers(g, R)`,
   `oldest(g)`, `changed(g, R, kind, ids) -> Option<Vec<bool>>`,
   `changed_any(g, R, kind) -> Option<bool>` (a scan of the kind's
   entries until one is newer than R), `entry(g, kind, id)`, `since(g, R,
@@ -519,8 +608,9 @@ What is true now, and what this slice decided where the plan was open:
   faults), and, over a walk from the start in one slice, more entries
   than the cap. A `put` at or below the floor is not consulted and not
   checked.
-- **Bounds (D6).** `since` returns at most 10,000 rows a call, continued
-  with `after:` (the message gives it); `release` and `cap` forget 4,096
+- **Bounds (D6).** `since` returns at most 9,999 rows and the end row a
+  call, continued with `after:` (the end row's `next`; the message gives
+  the `kind:id` form); `release` and `cap` forget 4,096
   entries a write. Every loop passes through `step(n)` in
   `src/ext/changes.rs`, the one place G2 is to count. A write reads the
   state (one lookup) and writes one record; deleting or recreating a node
@@ -1140,3 +1230,4 @@ tests, and adds its section to `docs/EXTENSIONS.md` and its numbers to
 | G15 | `context`: scope, weighted and vector seeds, identity | G2, G10 |
 | G16 | `context`: compact form, dictionaries, expansion, version | G8, G15 |
 | G17 | an approximate vector index, if G14 calls for one | G14 |
+| G18 | committed watermarks; one shape, as data, for answers in slices (*built*) | G5, G6, G8 |

@@ -34,7 +34,7 @@ fn gen(seed: u64, nodes: u64, faults: bool) -> (Graph, Vec<Json>) {
 
 fn run(g: &mut Graph, args: &str) -> QueryResult {
     query::execute(g, "CREATE EXTENSION IF NOT EXISTS check").unwrap();
-    query::execute(g, &format!("CALL check.run({args})")).unwrap()
+    glider_bench::own_rows(query::execute(g, &format!("CALL check.run({args})")).unwrap())
 }
 
 #[test]
