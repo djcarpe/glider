@@ -1610,8 +1610,6 @@ fn vector(run: &mut Run) -> Result<(), String> {
     Ok(())
 }
 
-/// Records a call on the file tier above 500,000 nodes.
-const EMBED_FILE_LIMIT: u64 = 250_000;
 /// Dimensions of the stand-in text vectors, and of the structural ones.
 const EMBED_TEXT_DIMS: usize = 128;
 const EMBED_DIMS: usize = 64;
@@ -1630,38 +1628,97 @@ const UNDER: &[&str] = &[
     "HAS_INSTRUCTION",
 ];
 
-/// A full or sliced `embed` call carried to its end: (last result, ms,
-/// calls, rss before, rss added, log bytes).
-fn embed_call(run: &mut Run, src: &str) -> Result<(QueryResult, f64, u64, u64, u64, u64), String> {
-    let (before, _) = rss_mb();
+/// What an `embed` call carried to its end cost.
+struct Cost {
+    r: QueryResult,
+    ms: f64,
+    calls: u64,
+    rss_before: u64,
+    rss_added: u64,
+    /// The revision moved: log bytes, which is also what a replica is sent.
+    log: u64,
+    /// The database's bytes before and after (the file tier checkpointed
+    /// both times, so the log is folded in).
+    db_before: u64,
+    db_after: u64,
+    /// The largest the run's working directory was between two calls.
+    scratch_peak: u64,
+}
+
+fn dir_bytes(p: &Path) -> u64 {
+    let mut n = 0;
+    let mut stack = vec![p.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                match e.metadata() {
+                    Ok(m) if m.is_dir() => stack.push(e.path()),
+                    // Bytes actually held: the row files are sparse.
+                    Ok(m) => n += disk_bytes(&m),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    n
+}
+
+#[cfg(unix)]
+fn disk_bytes(m: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    m.blocks() * 512
+}
+
+#[cfg(not(unix))]
+fn disk_bytes(m: &std::fs::Metadata) -> u64 {
+    m.len()
+}
+
+fn scratch_dir(g: &Graph) -> PathBuf {
+    if g.path().is_some() {
+        g.temp_dir().join("embed")
+    } else {
+        std::env::temp_dir().join(format!("glider-embed-{}", std::process::id()))
+    }
+}
+
+/// An `embed` call repeated until it is done.
+fn embed_call(run: &mut Run, src: &str) -> Result<Cost, String> {
+    if run.tier == "file" {
+        run.g.checkpoint().map_err(|e| e.to_string())?;
+    }
+    let db_before = run.g.file_len();
+    let (rss_before, _) = rss_mb();
     reset_peak();
     let rev = run.g.revision();
     let t = Instant::now();
     let mut calls = 0;
-    // A file database of a million nodes would hold a whole run's state in
-    // one transaction: there, every run goes in pieces.
-    let src = if run.tier == "file" && run.g.node_count() > 500_000 && !src.contains("limit:") {
-        format!("{}, limit: {EMBED_FILE_LIMIT})", src.trim_end_matches(')'))
-    } else {
-        src.to_string()
-    };
+    let mut scratch_peak = 0;
     let r = loop {
-        let (r, _) = run.run(&src, &[])?;
+        let (r, _) = run.run(src, &[])?;
         calls += 1;
         if cell(&r, 0, "done") == Value::Bool(true) {
             break r;
         }
+        scratch_peak = scratch_peak.max(dir_bytes(&scratch_dir(&run.g)));
     };
     let ms = t.elapsed().as_secs_f64() * 1e3;
     let (_, peak) = rss_mb();
-    Ok((
+    let log = run.g.revision() - rev;
+    if run.tier == "file" {
+        run.g.checkpoint().map_err(|e| e.to_string())?;
+    }
+    Ok(Cost {
         r,
         ms,
         calls,
-        before,
-        peak.saturating_sub(before),
-        run.g.revision() - rev,
-    ))
+        rss_before,
+        rss_added: peak.saturating_sub(rss_before),
+        log,
+        db_before,
+        db_after: run.g.file_len(),
+        scratch_peak,
+    })
 }
 
 fn embed_vectors(g: &Graph, name: &str) -> std::collections::BTreeMap<Vec<u8>, Vec<u32>> {
@@ -1732,22 +1789,25 @@ fn embed_updates(
 ) -> Result<(), String> {
     for (proc_, space, call) in calls {
         let up = format!("{}, update: true)", call.trim_end_matches(')'));
-        let (r, ms, calls_n, before, added, log) = embed_call(run, &up)?;
+        let c = embed_call(run, &up)?;
+        let r = &c.r;
         let mut o = Obj::new()
             .s("round", round)
             .s("procedure", proc_)
             .s("space", space)
-            .s("mode", &cell(&r, 0, "mode").to_string())
-            .i("ms", ms as i64)
+            .s("mode", &cell(r, 0, "mode").to_string())
+            .i("ms", c.ms as i64)
             .i("full_ms", full_ms[*space] as i64)
-            .u("calls", calls_n)
-            .u("rss_before_mb", before)
-            .u("rss_added_mb", added)
-            .u("log_bytes", log)
-            .i("affected", num(&cell(&r, 0, "affected")))
-            .i("recomputed", num(&cell(&r, 0, "recomputed")))
-            .i("written", num(&cell(&r, 0, "written")))
-            .i("removed", num(&cell(&r, 0, "removed")));
+            .u("calls", c.calls)
+            .u("rss_before_mb", c.rss_before)
+            .u("rss_added_mb", c.rss_added)
+            .u("log_bytes", c.log)
+            .u("db_bytes_before", c.db_before)
+            .u("db_bytes_after", c.db_after)
+            .i("affected", num(&cell(r, 0, "affected")))
+            .i("recomputed", num(&cell(r, 0, "recomputed")))
+            .i("written", num(&cell(r, 0, "written")))
+            .i("removed", num(&cell(r, 0, "removed")));
         if n <= 150_000 {
             let reference = call.replacen(&format!("space: '{space}'"), "space: 'reference'", 1);
             embed_call(run, &reference)?;
@@ -1840,8 +1900,8 @@ fn embed(run: &mut Run) -> Result<(), String> {
     ];
     let mut full_ms = std::collections::BTreeMap::new();
     for (proc_, space, call) in &calls {
-        let (_, ms, calls_n, before, added, log) = embed_call(run, call)?;
-        full_ms.insert(space.to_string(), ms);
+        let c = embed_call(run, call)?;
+        full_ms.insert(space.to_string(), c.ms);
         let vectors = space_field(run, space, "vectors")?;
         let bytes = space_field(run, space, "bytes")?;
         run.emit(
@@ -1850,18 +1910,20 @@ fn embed(run: &mut Run) -> Result<(), String> {
                 .s("procedure", proc_)
                 .s("space", space)
                 .s("mode", "full")
-                .i("ms", ms as i64)
-                .u("calls", calls_n)
-                .u("rss_before_mb", before)
-                .u("rss_added_mb", added)
-                .u("log_bytes", log)
+                .i("ms", c.ms as i64)
+                .u("calls", c.calls)
+                .u("rss_before_mb", c.rss_before)
+                .u("rss_added_mb", c.rss_added)
+                .u("log_bytes", c.log)
+                .u("db_bytes_before", c.db_before)
+                .u("db_bytes_after", c.db_after)
                 .i("vectors", vectors)
                 .i("bytes", bytes),
         );
     }
     // fastrp in slices.
     let sliced = format!("CALL embed.fastrp(space: 'shape_s', dims: {EMBED_DIMS}, iterations: 4, types: {design}, dir: 'out', seed: 1, limit: 100000)");
-    let (_, ms, calls_n, before, added, log) = embed_call(run, &sliced)?;
+    let c = embed_call(run, &sliced)?;
     let same = embed_vectors(&run.g, "shape_s") == embed_vectors(&run.g, "shape");
     run.emit(
         "embed.run",
@@ -1869,11 +1931,14 @@ fn embed(run: &mut Run) -> Result<(), String> {
             .s("procedure", "fastrp")
             .s("space", "shape_s")
             .s("mode", "full, slices of 100000")
-            .i("ms", ms as i64)
-            .u("calls", calls_n)
-            .u("rss_before_mb", before)
-            .u("rss_added_mb", added)
-            .u("log_bytes", log)
+            .i("ms", c.ms as i64)
+            .u("calls", c.calls)
+            .u("rss_before_mb", c.rss_before)
+            .u("rss_added_mb", c.rss_added)
+            .u("log_bytes", c.log)
+            .u("db_bytes_before", c.db_before)
+            .u("db_bytes_after", c.db_after)
+            .u("scratch_peak_bytes", c.scratch_peak)
             .b("same_as_one_call", same),
     );
     run.run("CALL vector.drop(space: 'shape_s')", &[])?;

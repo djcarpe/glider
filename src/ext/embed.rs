@@ -18,38 +18,41 @@
 //! A vector is derived data (docs/DERIVED.md, D1): two nodes whose vectors
 //! lie close together are candidates for a person or a rule to look at,
 //! never the same thing. Nothing here writes the graph: the procedures
-//! write vector spaces, and their own bookkeeping in this extension's
+//! write vector spaces, and two kinds of small record in this extension's
 //! keyspace.
 //!
 //! **What a run is.** Every procedure is a sequence of *phases*, each a
 //! walk over node ids, edge ids or records in ascending order. Everything
 //! a run needs between two records it handles (the iterates of `fastrp`
-//! and `propagate`, the nodes within reach of a change, a partial sum) is
-//! kept in this keyspace, never in memory, so a call can stop after any
-//! record (`limit:`), the next call carries on, and one call without a
-//! limit is the same walk without the stops. Between two calls the run
-//! checks that nothing it reads has changed ([`quiet`]); if something has,
-//! the call is refused and says the run must start again.
+//! and `propagate`, the nodes within reach of a change, a partial sum, the
+//! run's own cursor) is scratch, kept beside the database by [`scratch`]:
+//! not logged, not replicated, not checkpointed, not moving the revision.
+//! So a call can stop after any record (`limit:`), the next call carries
+//! on, and one call without a limit is the same walk without the stops.
+//! Between two calls the run checks that nothing it reads has changed
+//! ([`quiet`]) and that its scratch is this graph object's; if not, the
+//! call is refused and says the run must start again. A call writes its
+//! scratch before its run record, and every write is one a redone call
+//! makes again the same way, so a call that fails costs nothing but work.
 //!
-//! **Keyspace `embed`.**
+//! **Keyspace `embed`: only what must survive.**
 //!
 //! | key | value |
 //! |---|---|
-//! | `n` | the next run number |
-//! | `r<space>` | a run in progress ([`Run`]) |
-//! | `d<space>` | the last finished run: the space's number and creation, and the position its result reflects |
-//! | `w<run><slot><id>` | a row of a layered run: slot 0 and 1 the iterates by parity, 2 the weighted sum |
-//! | `a<run><id>`, `s<run><id>`, `e<run><id>` | sets of a run: nodes within reach of a change (and how far), nodes a layer needs, edges to recompute |
-//! | `k<run><key>`, `t<run><key>` | pool: keys written by this run, keys it touched |
-//! | `m<space><id>`, `M<space><len><key><id>` | pool: the group a node was counted in, and each group's members |
+//! | `r<space>` | which run is in progress (its scratch token): written when it starts, removed when it ends |
+//! | `d<space>` | the last finished run: the space's number and creation, and the position its result reflects, where updates start from |
+//! | `m<space><id>`, `M<space><len><key><id>` | pool by property (and radius with `identity:`): the group a node was counted in, and each group's members, which an update needs to take a node out of its old group |
 //!
-//! None of it is configuration, so `CLEAR` wipes it (and a run in progress
-//! starts again). Every loop over nodes, edges or records passes through
-//! [`step`], the one place the statement budget (G2) is to be counted.
+//! None of it is configuration, so `CLEAR` wipes it. Every loop over
+//! nodes, edges or records passes through [`step`], the one place the
+//! statement budget (G2) is to be counted.
 
 mod edges;
 mod layered;
 mod pool;
+mod scratch;
+
+use scratch::Scratch;
 
 use std::collections::BTreeSet;
 
@@ -535,10 +538,9 @@ fn definition(
 
 // ------------------------------------------------------------- the run
 
-/// A run in progress, kept as `r<space>` between calls.
+/// A run in progress, kept in its scratch between calls.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Run {
-    num: u32,
     procedure: u8,
     /// The space's definition as JSON: a call continues a run only with
     /// the same arguments.
@@ -560,12 +562,13 @@ struct Run {
     calls: u64,
     /// Why a full run was made when an update was asked for.
     why: String,
-    /// The position just past this record: nothing was written after it
-    /// when the log still ends there (or one commit marker later).
+    /// The log's end when the call that wrote this record finished:
+    /// nothing was written since when the log still ends there (or one
+    /// commit marker later).
     end: u64,
 }
 
-const RUN_VERSION: u8 = 1;
+const RUN_VERSION: u8 = 2;
 
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(&(b.len() as u32).to_be_bytes());
@@ -600,7 +603,6 @@ impl<'a> Rd<'a> {
 impl Run {
     fn encode(&self) -> Vec<u8> {
         let mut out = vec![RUN_VERSION];
-        out.extend_from_slice(&self.num.to_be_bytes());
         out.push(self.procedure);
         out.push(self.update as u8);
         out.extend_from_slice(&self.base.to_be_bytes());
@@ -630,7 +632,6 @@ impl Run {
             return None;
         }
         let mut run = Run {
-            num: r.u32()?,
             procedure: r.u8()?,
             update: r.u8()? == 1,
             base: r.u64()?,
@@ -679,28 +680,6 @@ fn done_key(name: &str) -> Vec<u8> {
     let mut k = b"d".to_vec();
     k.extend_from_slice(name.as_bytes());
     k
-}
-
-fn load_run(g: &Graph, name: &str) -> Option<Option<Run>> {
-    g.ext_get(NS, &run_key(name)).map(|b| Run::decode(&b))
-}
-
-/// Write the run record as its own log record, knowing where it ends.
-fn save_run(g: &mut Graph, name: &str, run: &mut Run) -> Result<()> {
-    let key = run_key(name);
-    run.end = 0;
-    let len = run.encode().len();
-    let mut full = NS.as_bytes().to_vec();
-    full.push(0);
-    full.extend_from_slice(&key);
-    let op = crate::store::Op::ExtWrite {
-        puts: vec![(full, vec![0u8; len])],
-        dels: Vec::new(),
-    };
-    run.end = g.log_end() + crate::storage::log::FRAME_BYTES + op.encode_record().len() as u64;
-    let v = run.encode();
-    debug_assert_eq!(v.len(), len);
-    g.ext_write(NS, vec![(key, v)], Vec::new())
 }
 
 /// What the last finished run of a space left: the space it wrote (number
@@ -951,12 +930,11 @@ fn node_batch(g: &Graph, from: u64, n: usize) -> Vec<u64> {
     ids
 }
 
-/// The run-scoped record families, removed when a run ends.
-const RUN_TAGS: &[u8] = b"aeksw t";
-
 /// What one call works with.
 struct Cx {
     target: Space,
+    /// The run's working state, beside the database.
+    scr: Scratch,
     src: Option<Space>,
     out: Out,
     /// Records this call may still handle.
@@ -978,7 +956,7 @@ impl Cx {
     }
 }
 
-/// The phase every run ends with: its records removed, a batch a step.
+/// A finished run's phase.
 const CLEANUP: u8 = 250;
 
 // Phases (a run's `phase`); each is a walk in ascending order.
@@ -1013,35 +991,6 @@ const P_EDGES: u8 = 20;
 /// Edges: the edges at nodes whose source vector changed.
 const P_AT: u8 = 21;
 
-/// Remove the run's records, a batch at a time within the call's limit;
-/// true when nothing is left.
-fn cleanup(g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool> {
-    cx.out.flush_ext(g)?;
-    while (run.level as usize) < RUN_TAGS.len() {
-        let tag = RUN_TAGS[run.level as usize];
-        if tag == b' ' {
-            run.level += 1;
-            continue;
-        }
-        let prefix = key(tag, run.num, &[]);
-        let batch = scan(g, &prefix, None, SCAN);
-        if batch.is_empty() {
-            run.level += 1;
-            continue;
-        }
-        let mut dels = Vec::with_capacity(batch.len());
-        for (k, _) in batch {
-            if !cx.take()? {
-                g.ext_write(NS, Vec::new(), dels)?;
-                return Ok(false);
-            }
-            dels.push(k);
-        }
-        g.ext_write(NS, Vec::new(), dels)?;
-    }
-    Ok(true)
-}
-
 /// The procedures' common shape: what a job says about itself, and how it
 /// moves its run along.
 trait Job {
@@ -1055,12 +1004,6 @@ trait Job {
     /// Move the run along until its limit or its last phase; true when it
     /// has reached `CLEANUP`.
     fn advance(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool>;
-}
-
-fn next_run_number(g: &Graph) -> u32 {
-    g.ext_get(NS, b"n")
-        .filter(|b| b.len() == 4)
-        .map_or(0, |b| u32::from_be_bytes(b[..].try_into().unwrap()))
 }
 
 fn require_vector(g: &Graph) -> Result<()> {
@@ -1145,102 +1088,113 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
     };
 
     let existing = vector::space(g, &name);
-    let mut run = match load_run(g, &name) {
-        Some(None) => {
-            return Err(Error::Msg(format!(
-                "the run record of space '{name}' does not decode; CALL embed.cancel(space: '{name}') removes it"
-            )))
-        }
-        Some(Some(r)) if restart => {
-            cancel_run(g, &r)?;
-            None
-        }
-        Some(Some(r)) => {
-            if r.procedure != job.procedure() || r.config != config {
+    let must_restart = |why: String| {
+        Error::Msg(format!(
+            "{why}, so the run on space '{name}' must start again: repeat the call with restart: true"
+        ))
+    };
+    // The database holds only which run is in progress (its token); the
+    // run itself, its cursor and its working state are beside it.
+    let marker = g
+        .ext_get(NS, &run_key(&name))
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let mut carried: Option<(Run, Scratch)> = None;
+    match marker {
+        Some(token) if restart => Scratch::remove(g, &token),
+        Some(token) => {
+            let mut scr = Scratch::open(g, &token).map_err(|why| {
+                must_restart(format!("a run was in progress on space '{name}' and {why}"))
+            })?;
+            let run = match scr.run_get()?.and_then(|b| Run::decode(&b)) {
+                Some(r) => r,
+                None => {
+                    Scratch::remove(g, &token);
+                    return Err(must_restart(format!(
+                        "the run on space '{name}' has no readable record"
+                    )));
+                }
+            };
+            if run.procedure != job.procedure() || run.config != config {
                 return Err(Error::Msg(format!(
                     "a run of embed.{} with other arguments is in progress on space '{name}'; repeat the call with its arguments to carry it on, or pass restart: true to start this one",
-                    procedure_name(r.procedure)
+                    procedure_name(run.procedure)
                 )));
             }
-            if let Some(why) = quiet(g, &r, job.source(), existing.as_ref()) {
-                return Err(Error::Msg(format!(
-                    "{why}, so the run on space '{name}' must start again: repeat the call with restart: true"
-                )));
+            if let Some(why) = quiet(g, &run, job.source(), existing.as_ref()) {
+                Scratch::remove(g, &token);
+                return Err(must_restart(why));
             }
-            Some(r)
+            carried = Some((run, scr));
         }
-        None => None,
-    };
-
-    let mut target;
-    if run.is_some() {
-        target = existing.clone().ok_or_else(|| {
-            Error::Msg(format!(
-                "space '{name}' is gone; repeat the call with restart: true"
-            ))
-        })?;
-    } else {
-        // A new run: an update when asked for and answerable.
-        let mut fresh = Run {
-            num: next_run_number(g),
-            procedure: job.procedure(),
-            config: config.clone(),
-            ..Run::default()
-        };
-        if fresh.num == u32::MAX {
-            return Err(Error::Msg(
-                "this database has used every run number there is; DROP EXTENSION embed and CREATE EXTENSION embed start again".into(),
-            ));
-        }
-        if update {
-            match existing
-                .as_ref()
-                .filter(|e| e.config == def.config && e.algorithm == def.algorithm)
-                .ok_or_else(|| format!("space '{name}' does not exist with these arguments"))
-                .and_then(|e| update_base(g, &name, Some(e), job.source()))
-            {
-                Ok(base) => {
-                    fresh.update = true;
-                    fresh.base = base;
-                }
-                Err(why) if otherwise => fresh.why = format!("{why}; a full run was made"),
-                Err(why) => {
-                    return Err(Error::Msg(format!(
-                        "cannot bring space '{name}' up to date from what changed: {why}. Pass otherwise: 'full' to make a full run instead, or run it without update: true"
-                    )))
-                }
-            }
-        }
-        let (made, _) = vector::create(g, def.clone())?;
-        target = made;
-        vector::unmark(g, &target)?;
-        g.ext_write(
-            NS,
-            vec![(b"n".to_vec(), (fresh.num + 1).to_be_bytes().to_vec())],
-            Vec::new(),
-        )?;
-        fresh.phase = job.first(fresh.update);
-        run = Some(fresh);
+        None => {}
     }
-    let mut run = run.unwrap();
-    target = vector::space(g, &name).unwrap_or(target);
+
+    let (mut run, scr, target) = match carried {
+        Some((run, scr)) => {
+            let target = existing.clone().ok_or_else(|| {
+                Error::Msg(format!(
+                    "space '{name}' is gone; repeat the call with restart: true"
+                ))
+            })?;
+            (run, scr, target)
+        }
+        None => {
+            // A new run: an update when asked for and answerable.
+            let mut fresh = Run {
+                procedure: job.procedure(),
+                config: config.clone(),
+                ..Run::default()
+            };
+            if update {
+                match existing
+                    .as_ref()
+                    .filter(|e| e.config == def.config && e.algorithm == def.algorithm)
+                    .ok_or_else(|| format!("space '{name}' does not exist with these arguments"))
+                    .and_then(|e| update_base(g, &name, Some(e), job.source()))
+                {
+                    Ok(base) => {
+                        fresh.update = true;
+                        fresh.base = base;
+                    }
+                    Err(why) if otherwise => fresh.why = format!("{why}; a full run was made"),
+                    Err(why) => {
+                        return Err(Error::Msg(format!(
+                            "cannot bring space '{name}' up to date from what changed: {why}. Pass otherwise: 'full' to make a full run instead, or run it without update: true"
+                        )))
+                    }
+                }
+            }
+            let (made, _) = vector::create(g, def.clone())?;
+            let referenced: BTreeSet<String> = markers(g).into_iter().map(|(_, t)| t).collect();
+            let scr = Scratch::create(g, &referenced)?;
+            g.ext_write(
+                NS,
+                vec![(run_key(&name), scr.token.clone().into_bytes())],
+                Vec::new(),
+            )?;
+            fresh.phase = job.first(fresh.update);
+            (fresh, scr, made)
+        }
+    };
+    // Until it is done the space is not known to be current.
+    vector::unmark(g, &target)?;
+    let target = vector::space(g, &name).unwrap_or(target);
     run.calls += 1;
     let mut cx = Cx {
         target,
+        scr,
         src: job.source().cloned(),
         out: Out::new(),
         left: limit,
         handled: 0,
     };
     let mut done = false;
-    if run.phase != CLEANUP && job.advance(g, &mut run, &mut cx)? {
+    if job.advance(g, &mut run, &mut cx)? {
         run.next(CLEANUP);
+        done = true;
     }
     let target = cx.target.clone();
     cx.out.flush(g, &target)?;
-    if run.phase == CLEANUP && cleanup(g, &mut run, &mut cx)? {
-        done = true;
-    }
     run.steps += cx.handled;
     let stopped = (!done).then(|| {
         let at = if run.cursor.len() == 8 {
@@ -1266,8 +1220,12 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
             )],
             vec![run_key(&name)],
         )?;
+        Scratch::remove(g, &cx.scr.token);
     } else {
-        save_run(g, &name, &mut run)?;
+        // The run record goes last, so a call that fails leaves the last
+        // good one: what it wrote beside it is redone by the next call.
+        run.end = g.log_end();
+        cx.scr.flush(&run.encode())?;
     }
     let mode = if run.update { "update" } else { "full" };
     let row = vec![
@@ -1329,30 +1287,28 @@ fn procedure_name(p: u8) -> &'static str {
 }
 
 /// Remove a run's records and its run record, in this call.
-fn cancel_run(g: &mut Graph, run: &Run) -> Result<()> {
-    for &tag in RUN_TAGS {
-        if tag == b' ' {
-            continue;
-        }
-        let prefix = key(tag, run.num, &[]);
-        loop {
-            let batch = scan(g, &prefix, None, FLUSH);
-            if batch.is_empty() {
-                break;
-            }
-            step(batch.len() as u64)?;
-            g.ext_write(NS, Vec::new(), batch.into_iter().map(|(k, _)| k).collect())?;
-        }
-    }
-    Ok(())
+/// The tokens of the runs this database says are in progress.
+fn markers(g: &Graph) -> Vec<(String, String)> {
+    scan(g, b"r", None, usize::MAX)
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                String::from_utf8_lossy(&k[1..]).into_owned(),
+                String::from_utf8_lossy(&v).into_owned(),
+            )
+        })
+        .collect()
 }
 
 fn runs_proc(g: &Graph) -> Result<QueryResult> {
     let mut rows = Vec::new();
-    for (k, v) in scan(g, b"r", None, usize::MAX) {
-        let name = String::from_utf8_lossy(&k[1..]).into_owned();
-        match Run::decode(&v) {
-            Some(r) => rows.push(vec![
+    for (name, token) in markers(g) {
+        let run = Scratch::open(g, &token)
+            .ok()
+            .and_then(|mut s| s.run_get().ok().flatten())
+            .and_then(|b| Run::decode(&b));
+        rows.push(match run {
+            Some(r) => vec![
                 Value::Text(name),
                 Value::Text(procedure_name(r.procedure).into()),
                 Value::Text(if r.update { "update" } else { "full" }.into()),
@@ -1360,8 +1316,9 @@ fn runs_proc(g: &Graph) -> Result<QueryResult> {
                 Value::Int(r.level as i64),
                 Value::Int(r.steps as i64),
                 Value::Int(r.calls as i64),
-            ]),
-            None => rows.push(vec![
+                Value::Bool(true),
+            ],
+            None => vec![
                 Value::Text(name),
                 Value::Null,
                 Value::Null,
@@ -1369,8 +1326,9 @@ fn runs_proc(g: &Graph) -> Result<QueryResult> {
                 Value::Null,
                 Value::Null,
                 Value::Null,
-            ]),
-        }
+                Value::Bool(false),
+            ],
+        });
     }
     Ok(QueryResult::table(
         [
@@ -1381,6 +1339,7 @@ fn runs_proc(g: &Graph) -> Result<QueryResult> {
             "level",
             "handled",
             "calls",
+            "can_carry_on",
         ]
         .iter()
         .map(|c| c.to_string())
@@ -1391,14 +1350,12 @@ fn runs_proc(g: &Graph) -> Result<QueryResult> {
 
 fn cancel_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let name = target_name(a)?;
-    let Some(r) = g.ext_get(NS, &run_key(&name)) else {
+    let Some(t) = g.ext_get(NS, &run_key(&name)) else {
         return Ok(QueryResult::message(format!(
             "no run in progress on space '{name}'"
         )));
     };
-    if let Some(run) = Run::decode(&r) {
-        cancel_run(g, &run)?;
-    }
+    Scratch::remove(g, &String::from_utf8_lossy(&t));
     g.ext_write(NS, Vec::new(), vec![run_key(&name)])?;
     let mut q = QueryResult::message(format!(
         "the run on space '{name}' is forgotten; what it had written to the space stays, and the space is not recorded complete"
@@ -1450,7 +1407,7 @@ fn collect(g: &mut Graph, run: &mut Run, cx: &mut Cx, kinds: &[Kind], tag: u8) -
             if !cx.take()? {
                 return Ok(false);
             }
-            if mark_new(g, cx, tag, run.num, e.id, 0)? {
+            if mark_new(cx, tag, e.id, 0)? {
                 run.affected += 1;
             }
             let kb = Kind::ALL.iter().position(|k| *k == e.kind).unwrap() as u8;
@@ -1483,7 +1440,7 @@ fn collect_source(g: &mut Graph, run: &mut Run, cx: &mut Cx, tag: u8) -> Result<
             }
             if rev > run.base {
                 if let Ok(b) = <[u8; 8]>::try_from(tb.as_slice()) {
-                    if mark_new(g, cx, tag, run.num, u64::from_be_bytes(b), 0)? {
+                    if mark_new(cx, tag, u64::from_be_bytes(b), 0)? {
                         run.affected += 1;
                     }
                 }
@@ -1494,13 +1451,17 @@ fn collect_source(g: &mut Graph, run: &mut Run, cx: &mut Cx, tag: u8) -> Result<
 }
 
 /// Mark `id` in a set with `dist` unless it is there already.
-fn mark_new(g: &mut Graph, cx: &mut Cx, tag: u8, num: u32, id: u64, dist: u8) -> Result<bool> {
-    let k = key(tag, num, &id.to_be_bytes());
-    if cx.out.pend.contains(&k) || g.ext_get(NS, &k).is_some() {
+fn mark_new(cx: &mut Cx, tag: u8, id: u64, dist: u8) -> Result<bool> {
+    if cx.scr.set_get(tag, id)?.is_some() {
         return Ok(false);
     }
-    cx.out.put(g, k, vec![dist])?;
+    cx.scr.set_put(tag, id, dist)?;
     Ok(true)
+}
+
+/// The id a set walk stopped after.
+fn set_cursor(run: &Run) -> Option<u64> {
+    (run.cursor.len() == 8).then(|| run.cursor_u64())
 }
 
 /// One level of a breadth-first walk over a stored set: every member at
@@ -1514,32 +1475,29 @@ fn widen(
     tag: u8,
     back: bool,
 ) -> Result<bool> {
-    let prefix = key(tag, run.num, &[]);
     let want = run.level - 1;
     loop {
-        let after = (!run.cursor.is_empty()).then(|| key(tag, run.num, &run.cursor));
-        let batch = scan(g, &prefix, after.as_deref(), SCAN);
+        let batch = cx.scr.set_scan(tag, set_cursor(run), SCAN)?;
         if batch.is_empty() {
             return Ok(true);
         }
-        for (k, v) in batch {
+        for (id, d) in batch {
             if !cx.take()? {
                 return Ok(false);
             }
-            let id = u64::from_be_bytes(k[5..13].try_into().unwrap());
-            if v.first() == Some(&want) {
+            if d == want {
                 let mut nb = BTreeSet::new();
                 follow.each(g, id, back, |a| {
                     nb.insert(a.other);
                 });
                 step(nb.len() as u64)?;
                 for o in nb {
-                    if mark_new(g, cx, tag, run.num, o, run.level)? && tag == b'a' {
+                    if mark_new(cx, tag, o, run.level)? && tag == b'a' {
                         run.affected += 1;
                     }
                 }
             }
-            run.cursor = k[5..].to_vec();
+            run.cursor = id.to_be_bytes().to_vec();
         }
     }
 }

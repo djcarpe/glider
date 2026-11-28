@@ -284,13 +284,6 @@ pub(super) fn propagate(g: &Graph, a: &Args) -> Result<Layered> {
     })
 }
 
-fn row_key(num: u32, slot: u8, id: u64) -> Vec<u8> {
-    let mut rest = [0u8; 9];
-    rest[0] = slot;
-    rest[1..].copy_from_slice(&id.to_be_bytes());
-    key(b'w', num, &rest)
-}
-
 /// What one call needs beside the job: the edges followed, the nodes
 /// selected, the weight of each edge type.
 struct Ctx {
@@ -383,25 +376,30 @@ impl Layered {
         Some(r)
     }
 
-    /// A node's iterate at layer `k` (1..), as stored by the layer that
-    /// wrote it; zero rows are stored too, so an absent row is a fault.
-    fn row(&self, g: &Graph, num: u32, k: u8, id: u64, out: &mut [f64]) -> Result<()> {
-        let b = g.ext_get(NS, &row_key(num, k % 2, id));
-        match b {
-            Some(b) if unpack32(&b, out) => Ok(()),
-            _ => Err(Error::Msg(format!(
-                "the run has no layer {k} row for node {id}; CALL embed.cancel and run it again"
-            ))),
-        }
+    /// Slots of the working state: the iterates of layers by parity
+    /// (0, 1) and the weighted sums by parity (2, 3), so that a call that
+    /// fails and is redone reads what the layer before wrote.
+    fn iterate_slot(k: u8) -> u8 {
+        k % 2
+    }
+    fn sum_slot(k: u8) -> u8 {
+        2 + k % 2
     }
 
     /// The layer below's value at `u`, for layer `k`.
-    fn below(&self, g: &Graph, cx: &Ctx, num: u32, k: u8, u: u64) -> Result<Option<Vec<f64>>> {
+    fn below(
+        &self,
+        g: &Graph,
+        scr: &mut Scratch,
+        cx: &Ctx,
+        k: u8,
+        u: u64,
+    ) -> Result<Option<Vec<f64>>> {
         if k == 1 {
             return Ok(self.layer0(g, cx, u));
         }
         let mut v = vec![0.0; self.def.dims];
-        self.row(g, num, k - 1, u, &mut v)?;
+        scr.row_get(Self::iterate_slot(k - 1), u, &mut v)?;
         Ok((!is_zero(&v)).then_some(v))
     }
 
@@ -432,7 +430,7 @@ impl Layered {
         let mut sum = vec![0.0f64; d];
         let mut wsum = 0.0f64;
         for &(u, t) in &nb {
-            let Some(v) = self.below(g, c, run.num, k, u)? else {
+            let Some(v) = self.below(g, &mut cx.scr, c, k, u)? else {
                 continue;
             };
             let w = if self.fastrp() {
@@ -480,7 +478,7 @@ impl Layered {
             }
         } else {
             let mut a = vec![0.0; d];
-            self.row_acc(g, run.num, id, &mut a)?;
+            cx.scr.row_get(Self::sum_slot(k - 1), id, &mut a)?;
             a
         };
         let wk = if self.fastrp() {
@@ -495,8 +493,8 @@ impl Layered {
             }
         }
         if k < self.k {
-            cx.out.put(g, row_key(run.num, k % 2, id), pack32(&h))?;
-            cx.out.put(g, row_key(run.num, 2, id), pack32(&acc))?;
+            cx.scr.row_put(Self::iterate_slot(k), id, &h)?;
+            cx.scr.row_put(Self::sum_slot(k), id, &acc)?;
             return Ok(());
         }
         // The last layer: the vector.
@@ -516,9 +514,7 @@ impl Layered {
         let target = cx.target.clone();
         match vector.filter(|_| c.select.picks(g, id)) {
             Some(v) => {
-                let changed_here = run.update
-                    && g.ext_get(NS, &key(b'a', run.num, &id.to_be_bytes()))
-                        .is_some_and(|m| m.first() == Some(&0));
+                let changed_here = run.update && cx.scr.set_get(b'a', id)? == Some(0);
                 if run.update && !changed_here && same_as_stored(g, &target, &t, &v) {
                     return Ok(());
                 }
@@ -533,15 +529,6 @@ impl Layered {
             }
         }
         Ok(())
-    }
-
-    fn row_acc(&self, g: &Graph, num: u32, id: u64, out: &mut [f64]) -> Result<()> {
-        match g.ext_get(NS, &row_key(num, 2, id)) {
-            Some(b) if unpack32(&b, out) => Ok(()),
-            _ => Err(Error::Msg(format!(
-                "the run has no partial sum for node {id}; CALL embed.cancel and run it again"
-            ))),
-        }
     }
 
     /// One layer over every node (a full run) or over the nodes the layer
@@ -569,44 +556,38 @@ impl Layered {
             }
         }
         // An update: the nodes within `self.k - k` hops of the reach set.
-        let prefix = key(b's', run.num, &[]);
         let most = self.k - k;
         loop {
-            let after = (!run.cursor.is_empty()).then(|| key(b's', run.num, &run.cursor));
-            let batch = scan(g, &prefix, after.as_deref(), SCAN);
+            let batch = cx.scr.set_scan(b's', set_cursor(run), SCAN)?;
             if batch.is_empty() {
                 return Ok(true);
             }
-            for (key_, v) in batch {
+            for (id, d) in batch {
                 if !cx.take()? {
                     return Ok(false);
                 }
-                let id = u64::from_be_bytes(key_[5..13].try_into().unwrap());
-                if v.first().is_some_and(|d| *d <= most) && g.node_shared(id).is_some() {
+                if d <= most && g.node_shared(id).is_some() {
                     self.node(g, run, cx, c, k, id)?;
                 }
-                run.cursor = key_[5..].to_vec();
+                run.cursor = id.to_be_bytes().to_vec();
             }
         }
     }
 
     /// Copy the reach set into the set the layers need, at distance 0.
     fn seed(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool> {
-        let prefix = key(b'a', run.num, &[]);
+        let _ = g;
         loop {
-            let after = (!run.cursor.is_empty()).then(|| key(b'a', run.num, &run.cursor));
-            let batch = scan(g, &prefix, after.as_deref(), SCAN);
+            let batch = cx.scr.set_scan(b'a', set_cursor(run), SCAN)?;
             if batch.is_empty() {
                 return Ok(true);
             }
-            for (k, _) in batch {
+            for (id, _) in batch {
                 if !cx.take()? {
                     return Ok(false);
                 }
-                let mut s = k.clone();
-                s[0] = b's';
-                cx.out.put(g, s, vec![0])?;
-                run.cursor = k[5..].to_vec();
+                cx.scr.set_put(b's', id, 0)?;
+                run.cursor = id.to_be_bytes().to_vec();
             }
         }
     }

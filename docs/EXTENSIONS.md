@@ -979,8 +979,15 @@ where it `stopped_at`, the records it `handled`, and the totals so far.
 With `limit:` a call handles at most that many records (nodes, edges,
 journal entries, set members) and returns; repeat the same call until
 `done` is true, letting other statements through between calls. What a
-run needs between two records is kept in the extension's keyspace, not
-in memory, so pieces give exactly the bytes of one call. If a node or an
+run needs between two records is scratch, kept in files beside the
+database (`<db>-tmp/embed/`, or the system temp directory for a graph in
+memory; in memory where there is no filesystem): it is not logged, not
+replicated, not checkpointed into the database and does not move the
+revision, and pieces give exactly the bytes of one call. A full run costs
+the database and the log what putting its vectors costs. If the database
+is reopened, recovered after a crash, restored or replicated while a run
+is in progress, the run's scratch is not the copy's, and the next call
+says the run must start again. If a node or an
 edge changes between two calls, or the source or target space is written
 by something else, the next call is refused ("must start again") and
 writes nothing; repeat it with `restart: true`. While a run is under way
@@ -1005,10 +1012,12 @@ with `otherwise: "full"` makes a full run and says why in `why`.
   joined to a hub (a catalogue tool used by thousands of work elements)
   reaches everything the hub reaches. An update is then about as dear as
   a full run (`bench/KNOWLEDGE.md`, "Embeddings").
-- A run's state is the size of its result or more while it runs (for
-  `fastrp` and `propagate`, two iterates and a sum a node), in the
-  keyspace and the log; a file database in one call holds all of it in
-  one transaction. Use `limit:` on large graphs.
+- A run's scratch is about four rows a node beside the database while it
+  runs (for `fastrp` and `propagate`: two iterates and two sums), removed
+  when it ends; it needs disk where the database's spill files go.
+- `embed.propagate` is unproven: on the benchmark, with a stand-in text
+  vector, blending with neighbours did not help and hurt at larger sizes;
+  measure it with real text embeddings before relying on it.
 - Every node change is taken as a change, even a property the vectors do
   not depend on (the journal does not say which property changed), and
   an edge change as a change at both its ends, whichever direction is

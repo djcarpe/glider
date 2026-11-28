@@ -853,7 +853,7 @@ fn a_run_in_pieces_gives_exactly_what_one_call_gives() {
     // The run's records are gone when it is done.
     let mut left = 0;
     g.ext_scan("embed", b"", &mut |k, _| {
-        if !matches!(k[0], b'd' | b'n' | b'm' | b'M') {
+        if !matches!(k[0], b'd' | b'm' | b'M') {
             left += 1;
         }
         true
@@ -1257,3 +1257,235 @@ fn the_fixture_statements_give_the_pinned_vectors_through_json() {
 }
 
 const FIXTURE: u64 = 0xf93f_4a2d_7a97_7473;
+
+fn scratch_dirs(path: &Path) -> Vec<String> {
+    let mut d = path.as_os_str().to_os_string();
+    d.push("-tmp");
+    let dir = PathBuf::from(d).join("embed");
+    let mut out: Vec<String> = std::fs::read_dir(&dir)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+#[test]
+fn a_runs_working_state_is_not_logged_and_lives_beside_the_database() {
+    let path = temp("scratch");
+    let mut g = Graph::open(&path, Sync::Off).unwrap();
+    let mut r = Rng(17);
+    random_graph(&mut g, &mut r, 400, 1200);
+    setup(&mut g);
+    g.checkpoint().unwrap();
+    let (rev0, len0) = (g.revision(), g.file_len());
+    let call = "CALL embed.fastrp(space: 'f', dims: 32, iterations: 4, limit: 300)";
+    let first = q(&mut g, call);
+    assert_eq!(col(&first, "done"), Value::Bool(false));
+    // Mid-run: one record in the database names the run; its working
+    // state is a directory beside the database.
+    let mut keys = Vec::new();
+    g.ext_scan("embed", b"", &mut |k, _| {
+        keys.push(k[0]);
+        true
+    });
+    assert_eq!(keys, vec![b'r']);
+    let dirs = scratch_dirs(&path);
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    assert!(dirs[0].starts_with("run-"));
+    // Layers in progress do not move the revision.
+    let rev1 = g.revision();
+    q(&mut g, call);
+    assert_eq!(
+        g.revision(),
+        rev1,
+        "a call that writes no vector logs nothing"
+    );
+    run_all(&mut g, call, None);
+    assert!(scratch_dirs(&path).is_empty());
+    g.checkpoint().unwrap();
+    let s = vector::space(&g, "f").unwrap();
+    let bytes = vector::stats(&g, &s).bytes;
+    let logged = g.revision() - rev0;
+    let grown = g.file_len().saturating_sub(len0);
+    eprintln!("vectors {bytes} bytes, log {logged}, file grew {grown}");
+    // The log carries the vectors once (with their records' framing), not
+    // the iterates: before, a run logged about seven times the vectors.
+    assert!(logged < bytes * 3 / 2, "{logged} against {bytes}");
+    assert!(grown < bytes * 3, "{grown} against {bytes}");
+    drop(g);
+    cleanup(&path);
+}
+
+#[test]
+fn scratch_goes_when_a_run_is_refused_cancelled_or_restarted() {
+    let path = temp("scratch-go");
+    let mut g = Graph::open(&path, Sync::Off).unwrap();
+    let mut r = Rng(18);
+    random_graph(&mut g, &mut r, 200, 500);
+    setup(&mut g);
+    let call = "CALL embed.fastrp(space: 'f', dims: 8, iterations: 3, limit: 50)";
+    q(&mut g, call);
+    assert_eq!(scratch_dirs(&path).len(), 1);
+    let restart = format!("{}, restart: true)", call.trim_end_matches(')'));
+    q(&mut g, &restart);
+    assert_eq!(scratch_dirs(&path).len(), 1, "the old run's state is gone");
+    g.set_node_prop(g.node_ids()[0], "k", Value::Int(9))
+        .unwrap();
+    let e = err(&mut g, call);
+    assert!(e.contains("must start again"), "{e}");
+    assert!(scratch_dirs(&path).is_empty());
+    q(&mut g, &restart);
+    q(&mut g, "CALL embed.cancel(space: 'f')");
+    assert!(scratch_dirs(&path).is_empty());
+    // A run whose first call was rolled back leaves a directory nothing
+    // names; the next run removes it.
+    for s in ["BEGIN", call, "ROLLBACK"] {
+        q(&mut g, s);
+    }
+    assert_eq!(scratch_dirs(&path).len(), 1);
+    run_all(&mut g, call, None);
+    assert!(scratch_dirs(&path).is_empty());
+    drop(g);
+    cleanup(&path);
+}
+
+#[test]
+fn after_a_crash_mid_run_the_run_says_it_must_start_again() {
+    let path = temp("crash");
+    {
+        let mut g = Graph::open(&path, Sync::Always).unwrap();
+        g.set_checkpoint_bytes(u64::MAX);
+        let mut r = Rng(19);
+        random_graph(&mut g, &mut r, 300, 700);
+        setup(&mut g);
+        let call = "CALL embed.fastrp(space: 'f', dims: 16, iterations: 3, limit: 400)";
+        // Into the last layer, so the space already holds some vectors.
+        for _ in 0..2 {
+            let r = q(&mut g, call);
+            assert_eq!(col(&r, "done"), Value::Bool(false));
+        }
+        assert!(vector::stats(&g, &vector::space(&g, "f").unwrap()).count > 0);
+        std::mem::forget(g);
+    }
+    // Reopened (as a new process would): the run's state is not this
+    // graph object's.
+    let mut g = Graph::open_forced(&path, Sync::Always).unwrap();
+    let call = "CALL embed.fastrp(space: 'f', dims: 16, iterations: 3, limit: 400)";
+    let e = err(&mut g, call);
+    assert!(e.contains("must start again"), "{e}");
+    // The space is not said to be current meanwhile.
+    let sp = q(&mut g, "CALL vector.spaces()");
+    let ci = sp.columns.iter().position(|c| c == "current").unwrap();
+    assert_ne!(sp.rows[0][ci], Value::from("yes"));
+    let runs = q(&mut g, "CALL embed.runs()");
+    assert_eq!(col(&runs, "can_carry_on"), Value::Bool(false));
+    let restart = format!("{}, restart: true)", call.trim_end_matches(')'));
+    q(&mut g, &restart);
+    // The dead process's directory is gone; only the new run's is there.
+    assert_eq!(scratch_dirs(&path).len(), 1);
+    run_all(&mut g, call, None);
+    q(
+        &mut g,
+        "CALL embed.fastrp(space: 'g', dims: 16, iterations: 3)",
+    );
+    assert_eq!(vectors(&g, "f"), vectors(&g, "g"));
+    drop(g);
+    cleanup(&path);
+}
+
+#[test]
+fn a_replica_taken_mid_run_says_the_run_must_start_again() {
+    let mut g = Graph::memory_with_page_size(1024, u64::MAX);
+    g.enable_log(glider::storage::log::DEFAULT_LOG_CAP).unwrap();
+    q(&mut g, "CREATE (:Before)");
+    let snap = g.snapshot().unwrap();
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    snap.write_image(1 << 20, &mut |_, b| {
+        parts.push(b);
+        Ok(())
+    })
+    .unwrap();
+    let from = snap.lsn();
+    drop(snap);
+    let mut r = Rng(20);
+    random_graph(&mut g, &mut r, 200, 500);
+    setup(&mut g);
+    let call = "CALL embed.fastrp(space: 'f', dims: 8, iterations: 2, limit: 150)";
+    q(&mut g, call);
+    q(&mut g, call);
+    let (_, end) = g.log_span().unwrap();
+    let log = g.log_range(from, end).unwrap();
+    let refs: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
+    let (mut m, _) = Graph::from_replica(&refs, &[(from, &log)], u64::MAX, 1 << 20).unwrap();
+    let e = err(&mut m, call);
+    assert!(e.contains("must start again"), "{e}");
+    // The source carries on; the replica starts again; both end alike.
+    run_all(&mut g, call, None);
+    let restart = format!("{}, restart: true)", call.trim_end_matches(')'));
+    q(&mut m, &restart);
+    run_all(&mut m, call, None);
+    assert_eq!(vectors(&g, "f"), vectors(&m, "f"));
+    // An image of the source mid-run says the same.
+    q(&mut g, &restart);
+    let snap = g.snapshot().unwrap();
+    let mut image: Vec<u8> = Vec::new();
+    snap.write_image(1 << 20, &mut |_, b| {
+        image.extend_from_slice(&b);
+        Ok(())
+    })
+    .unwrap();
+    drop(snap);
+    let mut c = Graph::from_bytes(&image).unwrap();
+    let e = err(&mut c, call);
+    assert!(e.contains("must start again"), "{e}");
+}
+
+/// A full run grows the database and the log as putting the same number of
+/// vectors with `vector::put` does, and no more: the run's working state
+/// is not in the database.
+#[test]
+fn a_full_run_costs_the_database_what_putting_its_vectors_costs() {
+    let make = || {
+        let mut g = Graph::memory();
+        let mut r = Rng(17);
+        random_graph(&mut g, &mut r, 3000, 6000);
+        setup(&mut g);
+        g
+    };
+    let mut g = make();
+    let (l0, r0) = (g.file_len(), g.revision());
+    q(
+        &mut g,
+        "CALL embed.fastrp(space: 'f', dims: 64, iterations: 3)",
+    );
+    let (grew, logged) = (g.file_len() - l0, g.revision() - r0);
+    let mut h = make();
+    q(&mut h, "CALL vector.create(space: 'x', dims: 64)");
+    let sx = vector::space(&h, "x").unwrap();
+    let (l0, r0) = (h.file_len(), h.revision());
+    let ids = h.node_ids();
+    h.begin().unwrap();
+    for c in ids.chunks(1000) {
+        let items: Vec<vector::Item> = c
+            .iter()
+            .map(|&i| vector::Item {
+                target: Target::Id(i),
+                vector: vec![0.5; 64],
+                hash: None,
+            })
+            .collect();
+        vector::put(&mut h, &sx, &items).unwrap();
+    }
+    h.commit().unwrap();
+    let (pgrew, plogged) = (h.file_len() - l0, h.revision() - r0);
+    eprintln!("run: grew {grew}, logged {logged}; plain puts: grew {pgrew}, logged {plogged}");
+    assert!(grew <= pgrew + pgrew / 20, "{grew} against {pgrew}");
+    assert!(
+        logged <= plogged + plogged / 20,
+        "{logged} against {plogged}"
+    );
+}

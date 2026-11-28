@@ -129,10 +129,6 @@ fn group_prefix(sid: u32, k: &[u8]) -> Vec<u8> {
     key(b'M', sid, &rest)
 }
 
-fn marker(tag: u8, num: u32, k: &[u8]) -> Vec<u8> {
-    key(tag, num, k)
-}
-
 /// The running mean of a group, kept in `run.acc` between calls: how many
 /// members had a vector, then the sums.
 fn acc_load(run: &Run, d: usize) -> (u64, Vec<f64>) {
@@ -190,7 +186,7 @@ impl Pool {
             }
             return Ok(());
         }
-        cx.out.put(g, marker(b'k', run.num, k), Vec::new())?;
+        cx.scr.key_put(b'k', k)?;
         run.written += 1;
         cx.out.vector(g, &target, t, mean)
     }
@@ -242,8 +238,7 @@ impl Pool {
             unreachable!()
         };
         let kb = k.as_bytes();
-        let mk = marker(b'k', run.num, kb);
-        if cx.out.pend.contains(&mk) || g.ext_get(NS, &mk).is_some() {
+        if cx.scr.key_has(b'k', kb)? {
             return Err(Error::Msg(format!(
                 "two centres have the key '{k}': identity: must name a property no two centres share"
             )));
@@ -323,26 +318,23 @@ impl Pool {
         f: &Follow,
         sel: &Select,
     ) -> Result<bool> {
-        let prefix = key(b'a', run.num, &[]);
         let sid = cx.target.sid;
         loop {
-            let after = (!run.cursor.is_empty()).then(|| key(b'a', run.num, &run.cursor));
-            let batch = scan(g, &prefix, after.as_deref(), SCAN);
+            let batch = cx.scr.set_scan(b'a', set_cursor(run), SCAN)?;
             if batch.is_empty() {
                 return Ok(true);
             }
-            for (km, _) in batch {
+            for (id, _) in batch {
                 if !cx.take()? {
                     return Ok(false);
                 }
-                let id = u64::from_be_bytes(km[5..13].try_into().unwrap());
                 let old = if self.identity.is_empty() {
                     Some(format!("{}:{id}", self.prefix).into_bytes())
                 } else {
                     g.ext_get(NS, &member_key(sid, id))
                 };
                 if let Some(o) = &old {
-                    cx.out.put(g, marker(b't', run.num, o), Vec::new())?;
+                    cx.scr.key_put(b't', o)?;
                 }
                 match self.centre_key(g, sel, id) {
                     Some(k) => self.centre(g, run, cx, f, id, &k)?,
@@ -352,7 +344,7 @@ impl Pool {
                         }
                     }
                 }
-                run.cursor = km[5..].to_vec();
+                run.cursor = id.to_be_bytes().to_vec();
             }
         }
     }
@@ -402,58 +394,47 @@ impl Pool {
                     return Ok(false);
                 }
                 if let Some(k) = self.group_of(g, sel, id) {
-                    self.join(g, run, cx, sid, id, k.as_bytes())?;
+                    self.join(g, cx, sid, id, k.as_bytes())?;
                 }
                 run.cursor = id.to_be_bytes().to_vec();
             }
         }
     }
 
-    fn join(
-        &self,
-        g: &mut Graph,
-        run: &mut Run,
-        cx: &mut Cx,
-        sid: u32,
-        id: u64,
-        k: &[u8],
-    ) -> Result<()> {
+    fn join(&self, g: &mut Graph, cx: &mut Cx, sid: u32, id: u64, k: &[u8]) -> Result<()> {
         cx.out.put(g, member_key(sid, id), k.to_vec())?;
         let mut mk = group_prefix(sid, k);
         mk.extend_from_slice(&id.to_be_bytes());
         cx.out.put(g, mk, Vec::new())?;
-        cx.out.put(g, marker(b't', run.num, k), Vec::new())
+        cx.scr.key_put(b't', k)
     }
 
     /// Update, property: move each changed node to the group it is in now.
     fn regroup(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx, sel: &Select) -> Result<bool> {
-        let prefix = key(b'a', run.num, &[]);
         let sid = cx.target.sid;
         loop {
-            let after = (!run.cursor.is_empty()).then(|| key(b'a', run.num, &run.cursor));
-            let batch = scan(g, &prefix, after.as_deref(), SCAN);
+            let batch = cx.scr.set_scan(b'a', set_cursor(run), SCAN)?;
             if batch.is_empty() {
                 return Ok(true);
             }
-            for (km, _) in batch {
+            for (id, _) in batch {
                 if !cx.take()? {
                     return Ok(false);
                 }
-                let id = u64::from_be_bytes(km[5..13].try_into().unwrap());
                 if let Some(old) = g.ext_get(NS, &member_key(sid, id)) {
                     let mut mk = group_prefix(sid, &old);
                     mk.extend_from_slice(&id.to_be_bytes());
                     cx.out.del(g, mk)?;
                     cx.out.del(g, member_key(sid, id))?;
-                    cx.out.put(g, marker(b't', run.num, &old), Vec::new())?;
+                    cx.scr.key_put(b't', &old)?;
                 }
                 // Deletes go out before puts in one record: flush so a node
                 // that stays in its group is put back after its removal.
                 cx.out.flush_ext(g)?;
                 if let Some(k) = self.group_of(g, sel, id) {
-                    self.join(g, run, cx, sid, id, k.as_bytes())?;
+                    self.join(g, cx, sid, id, k.as_bytes())?;
                 }
-                run.cursor = km[5..].to_vec();
+                run.cursor = id.to_be_bytes().to_vec();
             }
         }
     }
@@ -465,15 +446,18 @@ impl Pool {
     fn groups(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool> {
         let d = self.def.dims;
         let sid = cx.target.sid;
-        let tprefix = key(b't', run.num, &[]);
         loop {
             if run.cursor.is_empty() || run.level == 1 {
-                let after = (!run.cursor.is_empty()).then(|| key(b't', run.num, &run.cursor));
-                let Some((tk, _)) = scan(g, &tprefix, after.as_deref(), 1).into_iter().next()
+                let after = (!run.cursor.is_empty()).then(|| run.cursor.clone());
+                let Some(tk) = cx
+                    .scr
+                    .key_scan(b't', after.as_deref(), 1)?
+                    .into_iter()
+                    .next()
                 else {
                     return Ok(true);
                 };
-                run.cursor = tk[5..].to_vec();
+                run.cursor = tk;
                 run.level = 0;
                 run.acc.clear();
             }
@@ -552,11 +536,8 @@ impl Pool {
         let target = cx.target.clone();
         loop {
             let batch: Vec<Vec<u8>> = if run.update {
-                let after = (!run.cursor.is_empty()).then(|| key(b't', run.num, &run.cursor));
-                scan(g, &key(b't', run.num, &[]), after.as_deref(), SCAN)
-                    .into_iter()
-                    .map(|(k, _)| k[5..].to_vec())
-                    .collect()
+                let after = (!run.cursor.is_empty()).then(|| run.cursor.clone());
+                cx.scr.key_scan(b't', after.as_deref(), SCAN)?
             } else {
                 let after = (!run.cursor.is_empty()).then(|| run.cursor.clone());
                 vector::metas_after(g, &target, after.as_deref(), SCAN)
@@ -571,7 +552,7 @@ impl Pool {
                 if !cx.take()? {
                     return Ok(false);
                 }
-                let written = g.ext_get(NS, &marker(b'k', run.num, &k)).is_some();
+                let written = cx.scr.key_has(b'k', &k)?;
                 let t = Target::Key(String::from_utf8_lossy(&k).into_owned());
                 if !written && vector::has(g, &target, &t) {
                     run.removed += 1;
@@ -629,7 +610,9 @@ impl Job for Pool {
                             run.level = 1;
                         }
                         By::Property(_) => run.next(P_REGROUP),
-                        By::Graph if run.affected > 0 => run.next(P_GRAPH),
+                        By::Graph if !cx.scr.set_scan(b'a', None, 1)?.is_empty() => {
+                            run.next(P_GRAPH)
+                        }
                         By::Graph => return Ok(true),
                     }
                 }

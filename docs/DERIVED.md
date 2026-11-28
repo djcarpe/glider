@@ -1313,42 +1313,84 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   `sqrt` and conversions).
 - **A run, in pieces (D6, point 4).** Every procedure is a sequence of
   phases, each a walk in ascending order over node ids, edge ids or
-  records. Everything a run needs between two records is kept in the
-  extension's keyspace (`w<run><slot><id>`: the layered procedures' two
-  iterates and their partial sum, one 32-bit row each per node; `a`, `s`,
-  `e`: the sets an update works over; `k`, `t`: pool keys written and
-  touched; `r<space>`: the run itself, with its phase, cursor and a pool's
-  partial sum), never in memory beyond a batch, so per-node state for a
-  million nodes at any width lives in the store. `limit:` caps the
-  records one call handles; the call returns one row (`done`, `phase`,
-  `stopped_at`, `handled`, the totals) and repeating it carries the run
-  on. One call without a limit is the same walk without the stops, so the
-  slices' result is the whole run's, byte for byte
-  (`a_run_in_pieces_gives_exactly_what_one_call_gives`, every procedure in
-  slices of 1, 2, 7 and 50). The cursor is data in named columns; G18
-  settles the one shape for the branch. The run record is written last
-  in each call as its own log record knowing where it ends (as
-  `vector.complete` does), so the next call sees at once whether anything
-  at all was written since; if something was, the change journal must say
-  that no node, edge or adjacency changed and the source and target spaces
-  must not have been written by anyone else, or the call is refused ("...
-  must start again: repeat the call with restart: true") and writes
-  nothing
+  records. `limit:` caps the records one call handles; the call returns
+  one row (`done`, `phase`, `stopped_at`, `handled`, the totals) and
+  repeating it carries the run on. One call without a limit is the same
+  walk without the stops, so the slices' result is the whole run's, byte
+  for byte (`a_run_in_pieces_gives_exactly_what_one_call_gives`, every
+  procedure in slices of 1, 2, 7 and 50). The cursor is data in named
+  columns; G18 settles the one shape for the branch. Between two calls
+  the run sees at once whether anything at all was written since its last
+  call ended (the log ends where it did, or one commit marker later); if
+  something was, the change journal must say that no node, edge or
+  adjacency changed and the source and target spaces must not have been
+  written by anyone else, or the call is refused ("... must start again:
+  repeat the call with restart: true") and writes nothing
   (`between_pieces_other_statements_run_and_a_change_makes_the_run_start_again`).
   A run inside a block rolls back with it. While a run is under way the
   target space's completeness record is removed, so searches say
   `unknown`; a run never records a space complete; `vector.complete` does,
   after.
-- **Decided here: the state is in the keyspace, not spilled.** Spilling
-  state (`ooc::StateVec`) dies with the statement, and a run in pieces
-  must carry its state across statements, so it lives in the store; one
-  call uses the same path. The cost is log and keyspace while a run is
-  under way: about two rows a node a layer (measured below), removed by
-  the run's last phase. Nothing is written to the graph (D1, point 6:
+- **A run's working state is scratch, beside the database (review of
+  G11).** Everything a run needs between two records (the layered
+  procedures' iterates and weighted sums, one 32-bit row per node in four
+  slots, two by parity each so a redone call reads what the layer before
+  wrote; the sets an update works over, a byte per id; the keys a pool
+  wrote and touched; the run's own record with its phase, cursor and a
+  pool's partial sum) is kept in files of its own (`src/ext/embed/scratch.rs`):
+  `<db>-tmp/embed/run-<token>/` beside a database file, where the
+  engine's spill files go, or `glider-embed-<pid>/run-<token>/` in the
+  system temp directory for a graph in memory; where there is no
+  filesystem (WebAssembly) in memory, refused past `algorithm_memory()`.
+  Rows and sets are read and written in place through a page cache within
+  half of `algorithm_memory()`. None of it is logged, replicated,
+  checkpointed into the database file or moves the revision: a call that
+  writes no vector moves nothing (`a_runs_working_state_is_not_logged_and_lives_beside_the_database`),
+  and a full run grows the database and the log as putting the same
+  number of vectors with `vector::put` in one transaction does, within 5%
+  (`a_full_run_costs_the_database_what_putting_its_vectors_costs`; the log
+  carries the vectors once, about 1.02 times their bytes). Each call writes
+  its scratch first and its run record last, and every scratch write is
+  one a redone call makes the same way, so a call that fails or is rolled
+  back costs nothing but work; a rolled-back call that had written vectors
+  leaves the log behind the run's record, and the next call says the run
+  must start again. The scratch is removed when a run finishes, is
+  refused, restarted or cancelled; a new run removes leftovers (under a
+  database file every directory not live for this graph object or not
+  named by the database; in the system temp directory this process's
+  directories that are not live, never another process's).
+- **Losing scratch loses only work.** The token of a run in progress is
+  live, in the process, for the graph object that started it
+  (`Graph::telemetry_id`). The database names the run (`r<space>`), so a
+  reopened file, a crash and recovery, a restore, an image or a replica
+  finds a run whose scratch is not its own, and the call says it must
+  start again (`after_a_crash_mid_run_the_run_says_it_must_start_again`:
+  a file database forgotten mid-run, the log replayed at open;
+  `a_replica_taken_mid_run_says_the_run_must_start_again`: a replica of
+  base and log and an image, both mid-run; the source carries on, and its
+  scratch is not touched by the copy's restart). A space is never left
+  part old and part new while saying it is done: its completeness record
+  is gone until `vector.complete` runs after a finished run.
+- **What stays in the keyspace, and why.** `r<space>`: the token of the
+  run in progress, written when a run starts and removed when it ends
+  (two small records a run, so that a copy of the database knows a run
+  was cut short); `d<space>`: the last finished run (the space's number
+  and creation and the position its result reflects), where updates
+  start from; `m`/`M`: for `pool` by property (and by radius with
+  `identity:`), which group each node was counted in and each group's
+  members, so that an update can take a moved node out of its old group
+  (about 40 bytes a member; nothing for the other procedures); and the
+  vectors themselves, in the `vector` keyspace. Nothing is written to the
+  graph (D1, point 6:
   `nothing_is_written_but_vector_spaces_and_deleted_nodes_take_their_vectors`
   compares the exported graph before and after every procedure, full and
-  update); the extension's own bookkeeping is the only thing written
-  beside vector spaces.
+  update).
+- **The first version** kept the working state in the keyspace. It was
+  transactional for no reason: a run logged about seven times its
+  vectors (2.09 GB for 311 MB of vectors at 1M), shipped them to
+  replicas, and the 1M database file grew from 0.66 GB to 8.3 GB over the
+  measurement. The review asked for the change above; its numbers are in
+  `bench/KNOWLEDGE.md`.
 - **Bringing a space up to date (point 3).** `update: true` starts from
   the position the space's last finished run reflects (`d<space>`, kept
   by the run's last call). For `fastrp` and `propagate` the reach set is
@@ -1404,9 +1446,22 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   tool changes only its source's vector, but every user of the tool is
   within reach and recomputed (measured below: 425,000 nodes for 100
   such edges at 1M, of which 881 vectors changed). A downstream space
-  then sees the rewritten nodes as changed source vectors. Keeping the
-  old ends of removed edges in the journal would let reach follow the
-  direction; that is the journal's to decide.
+  then sees the rewritten nodes as changed source vectors.
+- **Known limit: an update after a change at a hub costs a full run.**
+  After 100 edges to shared tools the nodes within reach are most of the
+  graph (425,029 of 1,023,660 at 1M) and an update costs a full run,
+  although only 881 vectors changed. Two remedies are follow-ups, not
+  built: the journal keeping a removed edge's ends (so that reach can
+  follow the direction a procedure follows), and recomputing a hop only
+  where the hop before actually changed (so that reach stops where the
+  bits stop changing).
+- **Known limit: `embed.propagate` is unproven.** Blending text vectors
+  with their neighbours' did not help the benchmark's questions with the
+  stand-in text vector and hurt from 100k nodes on, and the stand-in is
+  itself weaker than text search. Whether propagation helps is to be
+  settled with real text embeddings by the application's benchmark; until
+  then it is a procedure that works as specified and has not been shown
+  to be worth using.
 - **The vector slice's review (point 7).** `vector.confirm` refuses an id
   given twice, before anything is written
   (`confirm_refuses_an_id_given_twice`). Also added to `vector` for this

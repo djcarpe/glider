@@ -1,0 +1,584 @@
+//! A run's working state: beside the database, never in it.
+//!
+//! What a run needs between two records it handles (the iterates and
+//! partial sums of `fastrp` and `propagate`, the sets an update works
+//! over, the keys a pool wrote, the run's own cursor) is scratch: losing it
+//! loses work and nothing else. So it is not logged, not replicated, not
+//! checkpointed into the database file and does not move the revision. It
+//! lives in a directory of its own, `run-<token>`, under `<db>-tmp/embed/`
+//! for a database file (the directory the engine's spill files use) or
+//! under `glider-embed-<pid>/` in the system temp directory for a graph in
+//! memory; where there is no filesystem (WebAssembly) it is held in memory
+//! and refused past `algorithm_memory()`.
+//!
+//! **Files.** Rows (`w0`..`w3`) are fixed-size records at `id * len`; sets
+//! (`a`, `s`, `e`) one byte per id (0: absent, d + 1: present at distance
+//! d), so both are read and written in place and walked in id order; key
+//! sets (`k`, `t`) and the run record are small files read whole. Reads and
+//! writes go through a page cache bounded by half of `algorithm_memory()`;
+//! dirty pages are written back when the cache is full and at the end of
+//! every call. Nothing is synced: a run never outlives the graph object
+//! that started it.
+//!
+//! **Who may read it.** A token is live while the graph object that made
+//! it is: the process keeps a map from live tokens to the graph's
+//! process-unique id ([`Graph::telemetry_id`]). Another graph object (a
+//! reopened file, a replica, a restored copy, a new process after a crash)
+//! finds the run's token in the database but not live for it, and the run
+//! must start again. Leftover directories are removed when a run starts:
+//! under a database file every directory not live for this graph; in the
+//! system temp directory every one of this process's directories that is
+//! not live (other processes' are never read).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use crate::graph::{Error, Graph, Result};
+
+const PAGE: usize = 1 << 16;
+/// The largest id the scratch files hold (an offset must fit).
+const MAX_ID: u64 = 1 << 40;
+
+fn live() -> &'static Mutex<BTreeMap<String, u64>> {
+    static LIVE: std::sync::OnceLock<Mutex<BTreeMap<String, u64>>> = std::sync::OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn mem() -> &'static Mutex<HashMap<String, MemRun>> {
+    static MEM: std::sync::OnceLock<Mutex<HashMap<String, MemRun>>> = std::sync::OnceLock::new();
+    MEM.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Default)]
+struct MemRun {
+    cells: BTreeMap<(u8, u64), Vec<u8>>,
+    keys: BTreeMap<u8, BTreeSet<Vec<u8>>>,
+    run: Option<Vec<u8>>,
+    bytes: u64,
+}
+
+fn io(e: std::io::Error) -> Error {
+    Error::Io(e)
+}
+
+fn base(g: &Graph) -> PathBuf {
+    if g.path().is_some() {
+        g.temp_dir().join("embed")
+    } else {
+        crate::ooc::system_temp_dir().join(format!("glider-embed-{}", crate::ooc::pid()))
+    }
+}
+
+fn check_id(id: u64) -> Result<()> {
+    if id >= MAX_ID {
+        return Err(Error::Msg(format!(
+            "id {id} is past what embed's working files hold (2^40); such ids are not supported"
+        )));
+    }
+    Ok(())
+}
+
+/// A file read and written through a page cache (CLOCK replacement).
+struct Paged {
+    file: std::fs::File,
+    len: u64,
+    index: HashMap<u64, usize>,
+    pages: Vec<(u64, Vec<u8>, bool, bool)>,
+    hand: usize,
+    cap: usize,
+}
+
+impl Paged {
+    fn open(path: &PathBuf, cap: usize) -> Result<Paged> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(io)?;
+        let len = file.metadata().map_err(io)?.len();
+        Ok(Paged {
+            file,
+            len,
+            index: HashMap::new(),
+            pages: Vec::new(),
+            hand: 0,
+            cap: cap.max(4),
+        })
+    }
+
+    fn page(&mut self, no: u64) -> Result<usize> {
+        if let Some(&i) = self.index.get(&no) {
+            self.pages[i].3 = true;
+            return Ok(i);
+        }
+        let mut data = vec![0u8; PAGE];
+        let at = no * PAGE as u64;
+        if at < self.len {
+            self.file.seek(SeekFrom::Start(at)).map_err(io)?;
+            let want = ((self.len - at) as usize).min(PAGE);
+            self.file.read_exact(&mut data[..want]).map_err(io)?;
+        }
+        let i = if self.pages.len() < self.cap {
+            self.pages.push((no, data, false, true));
+            self.pages.len() - 1
+        } else {
+            loop {
+                let h = self.hand;
+                self.hand = (self.hand + 1) % self.pages.len();
+                if self.pages[h].3 {
+                    self.pages[h].3 = false;
+                    continue;
+                }
+                self.write_back(h)?;
+                self.index.remove(&self.pages[h].0);
+                self.pages[h] = (no, data, false, true);
+                break h;
+            }
+        };
+        self.index.insert(no, i);
+        Ok(i)
+    }
+
+    fn write_back(&mut self, i: usize) -> Result<()> {
+        if !self.pages[i].2 {
+            return Ok(());
+        }
+        let at = self.pages[i].0 * PAGE as u64;
+        self.file.seek(SeekFrom::Start(at)).map_err(io)?;
+        self.file.write_all(&self.pages[i].1).map_err(io)?;
+        self.pages[i].2 = false;
+        self.len = self.len.max(at + PAGE as u64);
+        Ok(())
+    }
+
+    fn read(&mut self, mut off: u64, out: &mut [u8]) -> Result<()> {
+        let mut done = 0;
+        while done < out.len() {
+            let i = self.page(off / PAGE as u64)?;
+            let o = (off % PAGE as u64) as usize;
+            let n = (PAGE - o).min(out.len() - done);
+            out[done..done + n].copy_from_slice(&self.pages[i].1[o..o + n]);
+            done += n;
+            off += n as u64;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, mut off: u64, data: &[u8]) -> Result<()> {
+        let mut done = 0;
+        while done < data.len() {
+            let i = self.page(off / PAGE as u64)?;
+            let o = (off % PAGE as u64) as usize;
+            let n = (PAGE - o).min(data.len() - done);
+            self.pages[i].1[o..o + n].copy_from_slice(&data[done..done + n]);
+            self.pages[i].2 = true;
+            done += n;
+            off += n as u64;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        for i in 0..self.pages.len() {
+            self.write_back(i)?;
+        }
+        Ok(())
+    }
+}
+
+enum Store {
+    Dir {
+        dir: PathBuf,
+        files: BTreeMap<u8, Paged>,
+        keys: BTreeMap<u8, (BTreeSet<Vec<u8>>, bool)>,
+        cap: usize,
+    },
+    Mem {
+        cap: u64,
+    },
+}
+
+/// One run's working state, open for one call.
+pub(super) struct Scratch {
+    pub token: String,
+    store: Store,
+}
+
+fn read_keys(path: &PathBuf) -> Result<BTreeSet<Vec<u8>>> {
+    let mut out = BTreeSet::new();
+    let b = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(io(e)),
+    };
+    let mut at = 0;
+    while at + 4 <= b.len() {
+        let n = u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        let Some(k) = b.get(at..at + n) else { break };
+        out.insert(k.to_vec());
+        at += n;
+    }
+    Ok(out)
+}
+
+impl Scratch {
+    /// A new run's state, with a new token live for this graph; leftovers
+    /// of runs that are not live are removed first.
+    pub fn create(g: &Graph, referenced: &BTreeSet<String>) -> Result<Scratch> {
+        Scratch::leftovers(g, referenced);
+        let mut r = [0u8; 8];
+        crate::telemetry::random_bytes(&mut r);
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let token = format!(
+            "{:x}-{:x}-{:x}-{:016x}",
+            crate::ooc::pid(),
+            g.telemetry_id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            u64::from_le_bytes(r)
+        );
+        let dir = base(g).join(format!("run-{token}"));
+        let store = match std::fs::create_dir_all(&dir) {
+            Ok(()) => Store::Dir {
+                dir,
+                files: BTreeMap::new(),
+                keys: BTreeMap::new(),
+                cap: Scratch::cap_pages(g),
+            },
+            Err(_) => {
+                mem()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(token.clone(), MemRun::default());
+                Store::Mem {
+                    cap: g.algorithm_memory(),
+                }
+            }
+        };
+        live()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.clone(), g.telemetry_id());
+        Ok(Scratch { token, store })
+    }
+
+    fn cap_pages(g: &Graph) -> usize {
+        // Half the algorithm memory, shared by the files a run opens.
+        ((g.algorithm_memory() / 2) as usize / PAGE / 8).max(16)
+    }
+
+    /// The state of a run whose token the database holds, when it is live
+    /// for this graph; otherwise why it is not.
+    pub fn open(g: &Graph, token: &str) -> std::result::Result<Scratch, String> {
+        let owner = live()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(token)
+            .copied();
+        if owner != Some(g.telemetry_id()) {
+            return Err(
+                "its working state belongs to a graph object that is gone (the database was reopened, restored, copied or replicated, or the process restarted)".into(),
+            );
+        }
+        if mem()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(token)
+        {
+            return Ok(Scratch {
+                token: token.into(),
+                store: Store::Mem {
+                    cap: g.algorithm_memory(),
+                },
+            });
+        }
+        let dir = base(g).join(format!("run-{token}"));
+        if !dir.is_dir() {
+            return Err("its working state is gone".into());
+        }
+        Ok(Scratch {
+            token: token.into(),
+            store: Store::Dir {
+                dir,
+                files: BTreeMap::new(),
+                keys: BTreeMap::new(),
+                cap: Scratch::cap_pages(g),
+            },
+        })
+    }
+
+    /// Remove a run's state, unless it is live for another graph object
+    /// (a replica or a copy names the run of the graph it came from, whose
+    /// state is that graph's to keep).
+    pub fn remove(g: &Graph, token: &str) {
+        {
+            let mut lv = live().lock().unwrap_or_else(|e| e.into_inner());
+            match lv.get(token) {
+                Some(&owner) if owner != g.telemetry_id() => return,
+                _ => {
+                    lv.remove(token);
+                }
+            }
+        }
+        mem()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
+        let _ = std::fs::remove_dir_all(base(g).join(format!("run-{token}")));
+    }
+
+    /// Remove the directories of runs that cannot be carried on: not live
+    /// (for this graph, under a database file; at all, in the shared
+    /// system temp directory), or live for this graph and no longer named
+    /// by the database (a run whose first call was rolled back).
+    fn leftovers(g: &Graph, referenced: &BTreeSet<String>) {
+        let Ok(list) = std::fs::read_dir(base(g)) else {
+            return;
+        };
+        let lv = live().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mine = g.path().is_some();
+        for e in list.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(token) = name.strip_prefix("run-") else {
+                continue;
+            };
+            let keep = match lv.get(token) {
+                Some(&owner) if owner == g.telemetry_id() => referenced.contains(token),
+                Some(_) => !mine,
+                None => false,
+            };
+            if !keep {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
+    fn file(&mut self, tag: u8) -> Result<&mut Paged> {
+        let Store::Dir {
+            dir, files, cap, ..
+        } = &mut self.store
+        else {
+            unreachable!("files of a memory run")
+        };
+        if let std::collections::btree_map::Entry::Vacant(e) = files.entry(tag) {
+            e.insert(Paged::open(&dir.join(format!("{}", tag as char)), *cap)?);
+        }
+        Ok(files.get_mut(&tag).unwrap())
+    }
+
+    fn mem_do<T>(&self, f: impl FnOnce(&mut MemRun) -> T) -> Result<T> {
+        let mut m = mem().lock().unwrap_or_else(|e| e.into_inner());
+        let run = m.get_mut(&self.token).ok_or_else(|| {
+            Error::Msg(
+                "this run's working state is gone; repeat the call with restart: true".into(),
+            )
+        })?;
+        Ok(f(run))
+    }
+
+    fn mem_put(&self, tag: u8, id: u64, v: Vec<u8>) -> Result<()> {
+        let Store::Mem { cap } = self.store else {
+            unreachable!()
+        };
+        let over = self.mem_do(|m| {
+            let n = v.len() as u64 + 32;
+            if m.cells.insert((tag, id), v).is_none() {
+                m.bytes += n;
+            }
+            m.bytes > cap
+        })?;
+        if over {
+            return Err(Error::Msg(format!(
+                "this run's working state needs more than the algorithm memory ({cap} bytes), and there is no filesystem to keep it in; give a smaller graph, fewer dimensions or more memory"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Row `id` of slot `slot` (`out.len()` 32-bit floats); zeros when it
+    /// was never written.
+    pub fn row_get(&mut self, slot: u8, id: u64, out: &mut [f64]) -> Result<()> {
+        check_id(id)?;
+        let len = out.len() * 4;
+        let mut b = vec![0u8; len];
+        match self.store {
+            Store::Dir { .. } => self.file(b'0' + slot)?.read(id * len as u64, &mut b)?,
+            Store::Mem { .. } => {
+                if let Some(v) = self.mem_do(|m| m.cells.get(&(b'0' + slot, id)).cloned())? {
+                    b = v;
+                }
+            }
+        }
+        super::unpack32(&b, out);
+        Ok(())
+    }
+
+    pub fn row_put(&mut self, slot: u8, id: u64, v: &[f64]) -> Result<()> {
+        check_id(id)?;
+        let b = super::pack32(v);
+        match self.store {
+            Store::Dir { .. } => self.file(b'0' + slot)?.write(id * b.len() as u64, &b),
+            Store::Mem { .. } => self.mem_put(b'0' + slot, id, b),
+        }
+    }
+
+    /// The distance of `id` in set `tag`, if it is there.
+    pub fn set_get(&mut self, tag: u8, id: u64) -> Result<Option<u8>> {
+        check_id(id)?;
+        let mut b = [0u8];
+        match self.store {
+            Store::Dir { .. } => self.file(tag)?.read(id, &mut b)?,
+            Store::Mem { .. } => {
+                if let Some(v) = self.mem_do(|m| m.cells.get(&(tag, id)).cloned())? {
+                    b[0] = v[0];
+                }
+            }
+        }
+        Ok(b[0].checked_sub(1))
+    }
+
+    pub fn set_put(&mut self, tag: u8, id: u64, dist: u8) -> Result<()> {
+        check_id(id)?;
+        let v = dist.saturating_add(1);
+        match self.store {
+            Store::Dir { .. } => self.file(tag)?.write(id, &[v]),
+            Store::Mem { .. } => self.mem_put(tag, id, vec![v]),
+        }
+    }
+
+    /// Up to `n` members of set `tag` after `after`, ascending, with their
+    /// distances.
+    pub fn set_scan(&mut self, tag: u8, after: Option<u64>, n: usize) -> Result<Vec<(u64, u8)>> {
+        let start = after.map_or(0, |a| a + 1);
+        let mut out = Vec::new();
+        match self.store {
+            Store::Dir { .. } => {
+                let f = self.file(tag)?;
+                let end = f.len.max(
+                    f.index
+                        .keys()
+                        .map(|p| (p + 1) * PAGE as u64)
+                        .max()
+                        .unwrap_or(0),
+                );
+                let mut at = start;
+                let mut buf = vec![0u8; PAGE];
+                while at < end && out.len() < n {
+                    let take = ((end - at) as usize).min(PAGE - (at % PAGE as u64) as usize);
+                    f.read(at, &mut buf[..take])?;
+                    for (i, &b) in buf[..take].iter().enumerate() {
+                        if b != 0 {
+                            out.push((at + i as u64, b - 1));
+                            if out.len() == n {
+                                break;
+                            }
+                        }
+                    }
+                    at += take as u64;
+                }
+            }
+            Store::Mem { .. } => {
+                out = self.mem_do(|m| {
+                    m.cells
+                        .range((tag, start)..(tag + 1, 0))
+                        .take(n)
+                        .map(|(&(_, id), v)| (id, v[0] - 1))
+                        .collect()
+                })?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn keys(&mut self, tag: u8) -> Result<&mut (BTreeSet<Vec<u8>>, bool)> {
+        let Store::Dir { dir, keys, .. } = &mut self.store else {
+            unreachable!()
+        };
+        if let std::collections::btree_map::Entry::Vacant(e) = keys.entry(tag) {
+            e.insert((read_keys(&dir.join(format!("{}", tag as char)))?, false));
+        }
+        Ok(keys.get_mut(&tag).unwrap())
+    }
+
+    pub fn key_has(&mut self, tag: u8, k: &[u8]) -> Result<bool> {
+        match self.store {
+            Store::Dir { .. } => Ok(self.keys(tag)?.0.contains(k)),
+            Store::Mem { .. } => self.mem_do(|m| m.keys.get(&tag).is_some_and(|s| s.contains(k))),
+        }
+    }
+
+    pub fn key_put(&mut self, tag: u8, k: &[u8]) -> Result<()> {
+        match self.store {
+            Store::Dir { .. } => {
+                let e = self.keys(tag)?;
+                if e.0.insert(k.to_vec()) {
+                    e.1 = true;
+                }
+                Ok(())
+            }
+            Store::Mem { .. } => self.mem_do(|m| {
+                m.keys.entry(tag).or_default().insert(k.to_vec());
+            }),
+        }
+    }
+
+    /// Up to `n` keys of `tag` after `after`, ascending.
+    pub fn key_scan(&mut self, tag: u8, after: Option<&[u8]>, n: usize) -> Result<Vec<Vec<u8>>> {
+        let pick = |s: &BTreeSet<Vec<u8>>| -> Vec<Vec<u8>> {
+            match after {
+                None => s.iter().take(n).cloned().collect(),
+                Some(a) => s
+                    .range::<[u8], _>((std::ops::Bound::Excluded(a), std::ops::Bound::Unbounded))
+                    .take(n)
+                    .cloned()
+                    .collect(),
+            }
+        };
+        match self.store {
+            Store::Dir { .. } => Ok(pick(&self.keys(tag)?.0)),
+            Store::Mem { .. } => self.mem_do(|m| m.keys.get(&tag).map(pick).unwrap_or_default()),
+        }
+    }
+
+    pub fn run_get(&mut self) -> Result<Option<Vec<u8>>> {
+        match &self.store {
+            Store::Dir { dir, .. } => match std::fs::read(dir.join("run")) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(io(e)),
+            },
+            Store::Mem { .. } => self.mem_do(|m| m.run.clone()),
+        }
+    }
+
+    /// Write back everything this call changed, and the run record last.
+    pub fn flush(&mut self, run: &[u8]) -> Result<()> {
+        match &mut self.store {
+            Store::Dir {
+                dir, files, keys, ..
+            } => {
+                for f in files.values_mut() {
+                    f.flush()?;
+                }
+                for (tag, (set, dirty)) in keys.iter_mut() {
+                    if !*dirty {
+                        continue;
+                    }
+                    let mut b = Vec::new();
+                    for k in set.iter() {
+                        b.extend_from_slice(&(k.len() as u32).to_be_bytes());
+                        b.extend_from_slice(k);
+                    }
+                    std::fs::write(dir.join(format!("{}", *tag as char)), b).map_err(io)?;
+                    *dirty = false;
+                }
+                std::fs::write(dir.join("run"), run).map_err(io)
+            }
+            Store::Mem { .. } => self.mem_do(|m| m.run = Some(run.to_vec())),
+        }
+    }
+}

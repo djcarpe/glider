@@ -83,10 +83,6 @@ pub(super) fn edges(g: &Graph, a: &Args) -> Result<Edges> {
     })
 }
 
-fn edge_mark(num: u32, id: u64) -> Vec<u8> {
-    key(b'e', num, &id.to_be_bytes())
-}
-
 impl Edges {
     /// Compute edge `id`'s vector and put it, or remove the one it has.
     fn edge(
@@ -170,18 +166,15 @@ impl Edges {
 
     /// The edges at every node whose source vector changed, into the set.
     fn at(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx, follow: &Follow) -> Result<bool> {
-        let prefix = key(b'a', run.num, &[]);
         loop {
-            let after = (!run.cursor.is_empty()).then(|| key(b'a', run.num, &run.cursor));
-            let batch = scan(g, &prefix, after.as_deref(), SCAN);
+            let batch = cx.scr.set_scan(b'a', set_cursor(run), SCAN)?;
             if batch.is_empty() {
                 return Ok(true);
             }
-            for (k, _) in batch {
+            for (id, _) in batch {
                 if !cx.take()? {
                     return Ok(false);
                 }
-                let id = u64::from_be_bytes(k[5..13].try_into().unwrap());
                 let mut es = Vec::new();
                 g.for_each_adj(id, Dir::Both, None, |a| {
                     if follow.ok(a.etype) {
@@ -190,32 +183,26 @@ impl Edges {
                 });
                 step(es.len() as u64)?;
                 for e in es {
-                    let m = edge_mark(run.num, e);
-                    if !cx.out.pend.contains(&m) && g.ext_get(NS, &m).is_none() {
-                        cx.out.put(g, m, Vec::new())?;
-                    }
+                    mark_new(cx, b'e', e, 0)?;
                 }
-                run.cursor = k[5..].to_vec();
+                run.cursor = id.to_be_bytes().to_vec();
             }
         }
     }
 
     fn marked(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx, follow: &Follow) -> Result<bool> {
-        let prefix = key(b'e', run.num, &[]);
         loop {
-            let after = (!run.cursor.is_empty()).then(|| key(b'e', run.num, &run.cursor));
-            let batch = scan(g, &prefix, after.as_deref(), SCAN);
+            let batch = cx.scr.set_scan(b'e', set_cursor(run), SCAN)?;
             if batch.is_empty() {
                 return Ok(true);
             }
-            for (k, _) in batch {
+            for (id, _) in batch {
                 if !cx.take()? {
                     return Ok(false);
                 }
-                let id = u64::from_be_bytes(k[5..13].try_into().unwrap());
                 run.affected += 1;
                 self.edge(g, run, cx, follow, id)?;
-                run.cursor = k[5..].to_vec();
+                run.cursor = id.to_be_bytes().to_vec();
             }
         }
     }
