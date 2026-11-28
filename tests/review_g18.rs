@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use glider::ext::changes::{self, After, Answer, Kind};
 use glider::ext::slices::{self, End};
 use glider::graph::Graph;
 use glider::query::{self, QueryResult};
@@ -308,5 +309,149 @@ fn release_inside_an_open_transaction_names_a_position_that_is_no_revision() {
     assert!(
         p <= r0,
         "release handed out {p}, past the committed revision {r0}"
+    );
+}
+
+// Third pass: the reviewer's tests of M1 (adapted: a bare cursor is now
+// unrepresentable, which the test checks before continuing), L1 and L2.
+
+fn ids_vec(g: &mut Graph) -> Vec<u64> {
+    ids(g).into_iter().collect()
+}
+
+/// The Rust API: `answer` with an `After` without a watermark (as
+/// `After::parse("node:3")` gives) hands back the slice's revision as the
+/// watermark of a complete answer, the shape of finding A.
+#[test]
+fn the_rust_answer_with_a_cursor_without_watermark_claims_the_slices_revision() {
+    let mut g = Graph::memory();
+    q(&mut g, "CREATE EXTENSION changes");
+    for i in 0..10 {
+        q(&mut g, &format!("CREATE (:N {{i: {i}}})"));
+    }
+    let s0 = changes::oldest(&g).unwrap().0;
+    let all = ids_vec(&mut g);
+    let a1 = changes::answer(&g, s0, &[Kind::Node], None, 3).unwrap();
+    let Answer::Changes {
+        next: Some(n),
+        watermark: w1,
+        ..
+    } = a1
+    else {
+        panic!()
+    };
+    q(
+        &mut g,
+        &format!("MATCH (n) WHERE id(n) = {} SET n.c = 1", all[0]),
+    );
+    // Adapted: a cursor without its first slice's watermark cannot be
+    // made (the fields are private and parse refuses a bare kind:id), so
+    // the only continuation is from the cursor answer gave.
+    assert!(After::parse(&format!("{}:{}", n.kind().name(), n.id())).is_none());
+    assert!(After::parse(&format!("{}:{}:{}", n.kind().name(), n.id(), w1)).is_none());
+    let bare = n;
+    let a2 = changes::answer(&g, s0, &[Kind::Node], Some(bare), 100).unwrap();
+    let Answer::Changes {
+        next,
+        watermark: w2,
+        ..
+    } = a2
+    else {
+        panic!()
+    };
+    println!(
+        "first slice watermark {w1}; continued from a bare cursor: watermark {w2}, next {next:?}"
+    );
+    assert_eq!(
+        w2, w1,
+        "a continuation claims completeness up to {w2}, past the first slice's {w1}"
+    );
+}
+
+/// The cursor carries neither `revision:` nor `kinds:`. Continued with a
+/// lower `revision:` than its answer began with, it is answered complete;
+/// the slices before it listed nothing between the two revisions for ids
+/// already passed.
+#[test]
+fn a_cursor_continued_with_a_lower_revision_is_answered_as_complete() {
+    let mut g = Graph::memory();
+    q(&mut g, "CREATE EXTENSION changes");
+    let s0 = g.revision();
+    for i in 0..10 {
+        q(&mut g, &format!("CREATE (:N {{i: {i}}})"));
+    }
+    let s1 = g.revision();
+    let all = ids_vec(&mut g);
+    for &id in &all[5..] {
+        q(&mut g, &format!("MATCH (n) WHERE id(n) = {id} SET n.x = 1"));
+    }
+    let (rows1, end1) = split(&q(
+        &mut g,
+        &format!("CALL changes.since(revision: {s1}, kinds: ['node'], limit: 2)"),
+    ));
+    let next = match end1.next.unwrap() {
+        Value::Text(s) => s,
+        o => panic!("{o:?}"),
+    };
+    let r2 = query::execute(
+        &mut g,
+        &format!("CALL changes.since(revision: {s0}, kinds: ['node'], after: '{next}')"),
+    );
+    match r2 {
+        Err(e) => println!("refused: {e}"),
+        Ok(r2) => {
+            let (rows2, end2) = split(&r2);
+            let got: BTreeSet<u64> = listed(&rows1, "node")
+                .union(&listed(&rows2, "node"))
+                .copied()
+                .collect();
+            let want: BTreeSet<u64> = all.iter().copied().collect();
+            println!("since({s0}) continued from a since({s1}) cursor: lists {} of {} changed nodes, end {end2:?}", got.len(), want.len());
+            assert!(
+                !end2.answered() || got == want,
+                "missing {:?}",
+                want.difference(&got).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// The release clamp leaves the floor at the open view's, which a cap in
+/// the same transaction may have put at one of its positions: the release
+/// message then names that position as a revision.
+#[test]
+fn release_after_a_cap_in_the_same_transaction_names_a_position_of_it() {
+    let mut g = Graph::memory();
+    q(&mut g, "CREATE EXTENSION changes");
+    for i in 0..10 {
+        q(&mut g, &format!("CREATE (:N {{i: {i}}})"));
+    }
+    let r0 = g.revision();
+    g.begin().unwrap();
+    for i in 0..200 {
+        q(&mut g, &format!("CREATE (:P {{i: {i}}})"));
+    }
+    let cap = q(&mut g, "CALL changes.cap(entries: 64)");
+    let rel = q(&mut g, "CALL changes.release(below: 1000000000)");
+    let m = rel.message.clone().unwrap();
+    // Adapted: a floor of the open transaction is said in words, so the
+    // number, when there is one, is at most the committed revision.
+    let p: u64 = m
+        .split("answers for revision ")
+        .nth(1)
+        .and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0);
+    println!(
+        "committed {r0}, log end {}; cap: {:?}; release: {m}",
+        g.log_end(),
+        cap.message
+    );
+    g.rollback().unwrap();
+    let st = q(&mut g, "CALL changes.status()");
+    println!("after rollback status {:?}", st.rows);
+    assert!(
+        p <= r0,
+        "release named {p}, past the committed revision {r0}"
     );
 }

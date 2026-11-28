@@ -168,11 +168,21 @@ same in words, but its wording is not, and may change.
   from the revision `STATS` reports once the journal answers again).
 - **What a cursor is good for.** Pass `next` back as it was given, with
   the same other arguments, to the database that gave it.
+  - A cursor is good only for the question it was issued for. The
+    journal's names its revision and kinds; the others
+    (`<position>@<digest>`, a whole-number position written `#n`) carry a
+    digest of every argument but `after:` and `limit:`. Continued with
+    other arguments, either is refused as an error. An `after:` you build
+    yourself for `check.run`, `structure` or `vector` (a bare id or
+    number) is a position you chose and is taken as it is, unchecked; the
+    journal takes no position it did not give.
   - A cursor is good only on the database that issued it, at or past the
     revision it carries. `changes.since` checks both: a database behind
     the cursor's watermark answers `ahead`; a database of another
     lineage, or one without a lineage given a cursor that names one,
-    refuses it as an error.
+    refuses it as an error. In Rust, `changes::After` can only come from
+    `changes::answer` or `After::parse` of such a text: every one carries
+    its first slice's watermark.
   - Two databases without a lineage (memory graphs without a log, images
     loaded with `from_bytes`) cannot be told apart: a cursor from one,
     continued on another that is past its watermark, is not caught.
@@ -381,7 +391,7 @@ graph holds now) or `drop` (it is gone). An id appears once per kind, with
 its latest change; old values are not kept. Rows come by kind (node,
 edge, adjacency), then id; at most 9,999 and the end row a call (`limit:`
 lowers it). The end row's `next` is the `after:` to continue with
-(`kind:id:watermark:lineage`, the same cursor the message gives; pass it
+(`kind:id:watermark:question:lineage`, the same cursor the message gives; pass it
 back unchanged, to the same database: see "What a cursor is good for"; a
 bare `kind:id` is refused as an error), and
 its `watermark` is the committed revision the whole answer is complete up

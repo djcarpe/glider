@@ -860,55 +860,96 @@ pub fn changed_any(g: &Graph, since: u64, kind: Kind) -> Option<bool> {
     (!past).then_some(found)
 }
 
-/// Where a slice of `since` ended: the last (kind, id) it listed, the
-/// watermark of the first slice of the answer, which the answer as a whole
-/// is complete up to, and the lineage ([`Graph::generation`]) of the
-/// database that issued it. Written `kind:id:watermark:lineage` (the
-/// lineage as 32 hex digits, left out when the database has none: a memory
-/// graph without a log, an image loaded with `from_bytes`); the message
-/// gives it too. `kind:id:watermark` is read; a bare `kind:id` parses, but
-/// `CALL changes.since` refuses it (it would take the watermark of the
-/// slice reading it), and only the Rust [`since`] continues from one.
+/// Where a slice of `since` ended, and what the answer it continues is:
+/// the last (kind, id) listed, the watermark of the answer's first slice
+/// (which the answer as a whole is complete up to), a digest of the
+/// question (the revision asked about and the kinds), and the lineage
+/// ([`Graph::generation`]) of the database that issued it. Written
+/// `kind:id:watermark:question:lineage` (question as 16 hex digits, the
+/// lineage as 32, left out when the database has none: a memory graph
+/// without a log, an image loaded with `from_bytes`); the message and the
+/// end row's `next` give the same text.
 ///
-/// A cursor is honoured only by a database at or past its watermark (one
-/// behind it answers `ahead`: it is an earlier state, or another line, and
-/// the slices before may hold changes it never had) and of its lineage
-/// (another lineage, or a database without one given a cursor that names
-/// one, is misuse, an error: no revision of that database can continue an
-/// answer begun on another). A watermark below the revision
-/// asked about is misuse too: no slice ever gives one.
+/// Every cursor has its first slice's watermark: only [`answer`] makes
+/// one, the fields are private, and [`After::parse`] refuses a text
+/// without one (a bare `kind:id`, which would take the watermark of the
+/// slice reading it). It is honoured only by a database at or past its
+/// watermark (one behind it answers `ahead`: an earlier state, or another
+/// line, which may not have had what the slices before listed), for the
+/// question it was issued for, and by its lineage; a different question,
+/// another lineage, a database without one given a cursor that names one,
+/// or a watermark below the revision asked about is misuse, an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct After {
-    pub kind: Kind,
-    pub id: u64,
-    pub watermark: Option<u64>,
-    pub lineage: Option<[u8; 16]>,
+    kind: Kind,
+    id: u64,
+    watermark: u64,
+    question: u64,
+    lineage: Option<[u8; 16]>,
+}
+
+/// A digest of a question of `since`: the revision asked about and the
+/// kinds (none: all of them). The same on every tier and toolchain.
+fn question(since: u64, kinds: &[Kind]) -> u64 {
+    let mut mask = 0u8;
+    for k in if kinds.is_empty() {
+        &Kind::ALL[..]
+    } else {
+        kinds
+    } {
+        mask |= 1 << k.byte();
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in since.to_be_bytes().into_iter().chain([mask]) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 impl After {
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    /// The watermark of the answer's first slice.
+    pub fn watermark(&self) -> u64 {
+        self.watermark
+    }
+    pub fn lineage(&self) -> Option<[u8; 16]> {
+        self.lineage
+    }
+
     pub fn text(&self) -> String {
-        let mut t = format!("{}:{}", self.kind.name(), self.id);
-        if let Some(w) = self.watermark {
-            t.push_str(&format!(":{w}"));
-            if let Some(l) = self.lineage.filter(|l| *l != [0; 16]) {
-                t.push(':');
-                t.push_str(&hex(&l));
-            }
+        let mut t = format!(
+            "{}:{}:{}:{:016x}",
+            self.kind.name(),
+            self.id,
+            self.watermark,
+            self.question
+        );
+        if let Some(l) = self.lineage.filter(|l| *l != [0; 16]) {
+            t.push(':');
+            t.push_str(&hex(&l));
         }
         t
     }
 
+    /// A cursor from its text; None for anything [`After::text`] does not
+    /// write, a bare `kind:id` among them.
     pub fn parse(s: &str) -> Option<After> {
+        let hexed = |h: &str, n: usize| h.len() == n && h.bytes().all(|b| b.is_ascii_hexdigit());
         let mut parts = s.split(':');
         let kind = parts.next().and_then(Kind::parse)?;
         let id = parts.next()?.parse().ok()?;
-        let watermark = match parts.next() {
-            None => None,
-            Some(w) => Some(w.parse().ok()?),
-        };
+        let watermark = parts.next()?.parse().ok()?;
+        let q = parts.next().filter(|q| hexed(q, 16))?;
+        let question = u64::from_str_radix(q, 16).ok()?;
         let lineage = match parts.next() {
             None => None,
-            Some(h) if h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(h) if hexed(h, 32) => {
                 let mut l = [0u8; 16];
                 for (i, b) in l.iter_mut().enumerate() {
                     *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()?;
@@ -924,9 +965,18 @@ impl After {
             kind,
             id,
             watermark,
+            question,
             lineage,
         })
     }
+}
+
+/// Where a slice starts: after a cursor of [`answer`], or (the Rust
+/// [`since`], which gives no watermark) after a (kind, id).
+#[derive(Clone, Copy)]
+enum Start {
+    Cursor(After),
+    Key(Kind, u64),
 }
 
 /// An answer of `since`, as [`answer`] gives it.
@@ -963,7 +1013,7 @@ pub fn answer(
     after: Option<After>,
     limit: usize,
 ) -> Result<Answer> {
-    answer_text(g, since, kinds, after, limit).map(|(a, _)| a)
+    answer_text(g, since, kinds, after.map(Start::Cursor), limit).map(|(a, _)| a)
 }
 
 /// [`answer`], with the message that says why when it cannot.
@@ -971,7 +1021,7 @@ fn answer_text(
     g: &Graph,
     since: u64,
     kinds: &[Kind],
-    after: Option<After>,
+    after: Option<Start>,
     limit: usize,
 ) -> Result<(Answer, Option<String>)> {
     match refusal(g, since, View::Committed) {
@@ -984,25 +1034,32 @@ fn answer_text(
     let now = g.revision();
     let oldest = View::Committed.state(g).map(|s| s.floor).unwrap_or(0);
     let lineage = g.generation();
-    if let Some(a) = after {
-        if let Some(w) = a.watermark {
-            if w < since {
-                return Err(Error::Msg(format!(
-                    "after: '{}' carries a watermark below revision {since}, which no slice gives; pass back the cursor as it was given",
-                    a.text()
-                )));
-            }
-            if w > now {
-                return Ok((
-                    Answer::Cannot {
-                        reason: Reason::Ahead,
-                        oldest: Some(oldest),
-                    },
-                    Some(format!(
-                        "the change journal cannot continue this answer: its first slice was taken at revision {w} and this database is at {now}, an earlier state or another line of history, which may not have had what those slices listed. Ask this database from the start, without after:"
-                    )),
-                ));
-            }
+    let asked = question(since, kinds);
+    let mut watermark = now;
+    if let Some(Start::Cursor(a)) = after {
+        let w = a.watermark;
+        if a.question != asked {
+            return Err(Error::Msg(format!(
+                "after: '{}' continues another question (another revision: or kinds:); pass it back with the arguments of the call that gave it, or ask from the start without after:",
+                a.text()
+            )));
+        }
+        if w < since {
+            return Err(Error::Msg(format!(
+                "after: '{}' carries a watermark below revision {since}, which no slice gives; pass back the cursor as it was given",
+                a.text()
+            )));
+        }
+        if w > now {
+            return Ok((
+                Answer::Cannot {
+                    reason: Reason::Ahead,
+                    oldest: Some(oldest),
+                },
+                Some(format!(
+                    "the change journal cannot continue this answer: its first slice was taken at revision {w} and this database is at {now}, an earlier state or another line of history, which may not have had what those slices listed. Ask this database from the start, without after:"
+                )),
+            ));
         }
         // A cursor that names a lineage came from a database that has
         // one: this one must be it.
@@ -1016,9 +1073,12 @@ fn answer_text(
                 )));
             }
         }
+        watermark = w;
     }
-    let watermark = after.and_then(|a| a.watermark).unwrap_or(now);
-    let start = after.map(|a| entry_key(a.kind, a.id));
+    let start = after.map(|a| match a {
+        Start::Cursor(a) => entry_key(a.kind, a.id),
+        Start::Key(k, id) => entry_key(k, id),
+    });
     let mut out = Vec::new();
     let mut more = false;
     let mut bad = false;
@@ -1065,7 +1125,8 @@ fn answer_text(
         (true, Some(last)) => Some(After {
             kind: last.kind,
             id: last.id,
-            watermark: Some(watermark),
+            watermark,
+            question: asked,
             lineage: Some(lineage),
         }),
         _ => None,
@@ -1093,12 +1154,7 @@ pub fn since(
     after: Option<(Kind, u64)>,
     limit: usize,
 ) -> Result<(Vec<Entry>, bool)> {
-    let after = after.map(|(kind, id)| After {
-        kind,
-        id,
-        watermark: None,
-        lineage: None,
-    });
+    let after = after.map(|(kind, id)| Start::Key(kind, id));
     match answer_text(g, since, kinds, after, limit)? {
         (Answer::Changes { entries, next, .. }, _) => Ok((entries, next.is_some())),
         (Answer::Cannot { .. }, why) => Err(Error::Msg(why.unwrap_or_default())),
@@ -1458,20 +1514,20 @@ fn after_arg(a: &Args) -> Result<Option<After>> {
     let Some(s) = a.str("after") else {
         return Ok(None);
     };
-    let a = After::parse(&s).ok_or_else(|| {
-        Error::Msg(format!(
+    match After::parse(&s) {
+        Some(a) => Ok(Some(a)),
+        // A cursor without its watermark would take the watermark of the
+        // slice reading it, and a change committed between slices to an id
+        // already passed would be left out of an answer called complete.
+        None if s.split(':').count() <= 3 && s.split(':').next().and_then(Kind::parse).is_some() => {
+            Err(Error::Msg(format!(
+                "after: '{s}' lacks the watermark of the answer's first slice; pass back the cursor the previous call gave (in its message or its end row's next), as it was given"
+            )))
+        }
+        None => Err(Error::Msg(format!(
             "after: '{s}' is not a position; pass back the cursor the previous call gave, as it was given"
-        ))
-    })?;
-    // A cursor without its watermark would take the watermark of the slice
-    // reading it, and a change committed between slices to an id already
-    // passed would be left out of an answer called complete.
-    if a.watermark.is_none() {
-        return Err(Error::Msg(format!(
-            "after: '{s}' lacks the watermark of the answer's first slice; pass back the cursor the previous call gave (in its message or its end row's next), as it was given"
-        )));
+        ))),
     }
-    Ok(Some(a))
 }
 
 fn since_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
@@ -1486,7 +1542,7 @@ fn since_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         "id".into(),
         "change".into(),
     ];
-    let (answer, why) = answer_text(g, r, &kinds, after, limit)?;
+    let (answer, why) = answer_text(g, r, &kinds, after.map(Start::Cursor), limit)?;
     let (list, next, watermark, oldest) = match answer {
         Answer::Cannot { reason, oldest } => {
             return Ok(slices::cannot(&End::cannot(reason, oldest), why));
@@ -1613,16 +1669,20 @@ fn release_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     }
     let gone = forget_below(g, s.floor, limit)?;
     let left = gone == limit && forget_below_count(g, s.floor) > 0;
+    // The floor in words when it is a position of the open transaction (a
+    // cap earlier in it may have put it there): never a number a rollback
+    // takes back.
+    let answers = if s.floor <= g.revision() {
+        format!("the journal answers for revision {} and later", s.floor)
+    } else {
+        "the journal answers for the revisions this transaction commits at and later".to_string()
+    };
     let mut out = QueryResult::message(if left {
         format!(
-            "released {gone} entries; the journal answers for revision {} and later; more: CALL changes.release(below: {below}) again to forget the rest",
-            s.floor
+            "released {gone} entries; {answers}; more: CALL changes.release(below: {below}) again to forget the rest"
         )
     } else {
-        format!(
-            "released {gone} entries; the journal answers for revision {} and later",
-            s.floor
-        )
+        format!("released {gone} entries; {answers}")
     });
     out.touched = gone as usize;
     Ok(out)

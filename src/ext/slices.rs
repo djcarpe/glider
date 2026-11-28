@@ -27,6 +27,7 @@
 //! still an error. The message beside the table says the same in words;
 //! its wording is not part of the contract.
 
+use super::Args;
 use crate::query::QueryResult;
 use crate::value::{write_json_string, Value};
 
@@ -242,6 +243,114 @@ pub fn split(r: &QueryResult) -> Option<(Vec<Vec<Value>>, End)> {
         own.push(row[..at].to_vec());
     }
     Some((own, End::parse(json)?))
+}
+
+// ------------------------------------------------- cursors for a question
+
+/// A digest of a call's question: the procedure and every argument but
+/// `after:` and `limit:` (which say where and how much, not what), by
+/// name, values as JSON. The same on every tier and toolchain.
+pub fn digest(procedure: &str, a: &Args) -> u64 {
+    let mut args: Vec<(&String, &Value)> =
+        a.0.iter()
+            .filter(|(k, _)| k != "after" && k != "limit")
+            .map(|(k, v)| (k, v))
+            .collect();
+    args.sort_by(|x, y| x.0.cmp(y.0));
+    let mut text = procedure.to_string();
+    for (k, v) in args {
+        text.push('\0');
+        text.push_str(k);
+        text.push('=');
+        v.write_json(&mut text);
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// The cursor a call hands out for its next slice: the position `next`
+/// (what the procedure's `after:` takes) and the digest of its question,
+/// as text: `<position>@<digest>`, a whole number written `#<n>`.
+pub fn seal(procedure: &str, a: &Args, next: &Value) -> Value {
+    let pos = match next {
+        Value::Int(n) => format!("#{n}"),
+        Value::Text(t) => t.clone(),
+        v => v.to_string(),
+    };
+    Value::Text(format!("{pos}@{:016x}", digest(procedure, a)))
+}
+
+/// The arguments a procedure runs with, `after:` unsealed. A cursor
+/// [`seal`] made is honoured only for the question it was issued for:
+/// asked with other arguments it is misuse, an error. An `after:` that is
+/// not such a cursor is a position the caller chose and is taken as it
+/// is (these procedures' positions are in one database's records; see
+/// docs/EXTENSIONS.md, "What a cursor is good for").
+pub fn unseal(procedure: &str, a: &Args) -> crate::graph::Result<Args> {
+    let Some(Value::Text(t)) = a.get("after") else {
+        return Ok(a.clone());
+    };
+    let Some((pos, d)) = t.rsplit_once('@') else {
+        return Ok(a.clone());
+    };
+    if d.len() != 16 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(a.clone());
+    }
+    if u64::from_str_radix(d, 16).ok() != Some(digest(procedure, a)) {
+        return Err(crate::graph::Error::Msg(format!(
+            "after: '{t}' continues another question (other arguments than the call that gave it); pass it back with the same arguments, or ask from the start without after:"
+        )));
+    }
+    let value = match pos.strip_prefix('#').and_then(|n| n.parse::<i64>().ok()) {
+        Some(n) => Value::Int(n),
+        None => Value::Text(pos.to_string()),
+    };
+    let mut out = a.clone();
+    for (k, v) in out.0.iter_mut() {
+        if k == "after" {
+            *v = value.clone();
+        }
+    }
+    Ok(out)
+}
+
+/// Seal the next slice's position in a result's end row and in its
+/// message (where the message names it after `after: `), so that what a
+/// caller is handed, by either, continues only this question.
+pub fn seal_result(r: &mut QueryResult, procedure: &str, a: &Args) {
+    let Some((_, end)) = split(r) else { return };
+    let Some(next) = end.next.clone() else { return };
+    let token = seal(procedure, a, &next);
+    let Value::Text(tok) = &token else { return };
+    let raw = match &next {
+        Value::Text(t) => t.clone(),
+        v => v.to_string(),
+    };
+    if let Some(m) = r.message.as_mut() {
+        // The quoting the message used, or single quotes for a number,
+        // which the cursor no longer is.
+        for (pat, q) in [
+            (format!("after: \"{raw}\""), '"'),
+            (format!("after: '{raw}'"), '\''),
+            (format!("after: {raw}"), '\''),
+        ] {
+            if let Some(at) = m.find(&pat) {
+                m.replace_range(at..at + pat.len(), &format!("after: {q}{tok}{q}"));
+                break;
+            }
+        }
+    }
+    let sealed = End {
+        next: Some(token),
+        ..end
+    };
+    if let Some(last) = r.rows.last_mut().and_then(|row| row.last_mut()) {
+        *last = Value::Text(sealed.json());
+    }
 }
 
 #[cfg(test)]

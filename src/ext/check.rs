@@ -114,7 +114,11 @@ impl Extension for Check {
     }
     fn call(&self, g: &mut Graph, procedure: &str, a: &Args) -> Result<QueryResult> {
         match procedure {
-            "run" => run(g, a),
+            "run" => {
+                let mut r = run(g, &slices::unseal("check.run", a)?)?;
+                slices::seal_result(&mut r, "check.run", a);
+                Ok(r)
+            }
             _ => unreachable!("dispatch checks the procedure list"),
         }
     }

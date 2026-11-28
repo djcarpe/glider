@@ -1149,3 +1149,92 @@ fn questions_through_a_failing_hook_and_a_field_opened_transaction() {
     assert!(kept.iter().all(|id| listed.contains(id)), "{listed:?}");
     assert_eq!(end.watermark, Some(g.revision()));
 }
+
+/// A cursor is honoured only for the question it was issued for: the
+/// journal's carries its revision and kinds, and the cursors `check.run`,
+/// `structure` and `vector` hand out (end row and message alike) carry a
+/// digest of their other arguments. Continued with different arguments,
+/// each is refused as misuse; with the same ones, it carries on.
+#[test]
+fn a_cursor_is_honoured_only_for_the_question_it_was_issued_for() {
+    let mut g = plant();
+    q(&mut g, "CREATE EXTENSION vector");
+    q(
+        &mut g,
+        "CALL vector.create(space: 's', dims: 2, of: 'node', labels: ['Loc'])",
+    );
+    q(
+        &mut g,
+        "CALL vector.create(space: 't', dims: 2, of: 'node')",
+    );
+    q(
+        &mut g,
+        "CALL vector.create(space: 'u', dims: 2, of: 'node')",
+    );
+    q(&mut g, "CALL structure.colors(depth: 2, store: 'k')");
+    let floor = changes::oldest(&g).unwrap().0;
+    let cases: Vec<(&str, String, String)> = vec![
+        (
+            "changes.since",
+            format!("revision: {floor}"),
+            format!("revision: {floor}, kinds: ['node']"),
+        ),
+        (
+            "changes.since",
+            format!("revision: {floor}"),
+            format!("revision: {}", floor + 1),
+        ),
+        (
+            "check.run",
+            "checks: ['endpoints', 'orphans']".into(),
+            "checks: ['endpoints', 'orphans'], labels: ['Loc']".into(),
+        ),
+        ("structure.colors", "depth: 3".into(), "depth: 2".into()),
+        (
+            "structure.classes",
+            "by: 'neighbours', min_size: 1".into(),
+            "by: 'neighbours', min_size: 2".into(),
+        ),
+        (
+            "structure.templates",
+            "types: ['HAS'], min_nodes: 2, instances: '*'".into(),
+            "types: ['HAS'], min_nodes: 3, instances: '*'".into(),
+        ),
+        (
+            "structure.paths",
+            "types: ['HAS']".into(),
+            "types: ['HAS', 'NEXT']".into(),
+        ),
+        ("vector.stale", "space: 's'".into(), "space: 't'".into()),
+        ("vector.spaces", "".into(), "counts: true".into()),
+    ];
+    for (call, args, other) in &cases {
+        let limit = if *call == "check.run" { 3 } else { 1 };
+        let sep = if args.is_empty() { "" } else { ", " };
+        let r = q(&mut g, &format!("CALL {call}({args}{sep}limit: {limit})"));
+        let (_, end) = split(&r);
+        let next = end
+            .next
+            .clone()
+            .unwrap_or_else(|| panic!("{call}: more follow"));
+        // The message hands out the same cursor.
+        let token = match &next {
+            Value::Text(t) => t.clone(),
+            v => panic!("{call}: {v:?}"),
+        };
+        assert!(r.message.unwrap().contains(&token), "{call}");
+        let osep = if other.is_empty() { "" } else { ", " };
+        let e = query::execute(
+            &mut g,
+            &format!("CALL {call}({other}{osep}after: {})", lit(&next)),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{call}: continued with ({other})"));
+        assert!(e.to_string().contains("another question"), "{call}: {e}");
+        let (_, e) = split(&q(
+            &mut g,
+            &format!("CALL {call}({args}{sep}after: {})", lit(&next)),
+        ));
+        assert!(e.answered(), "{call}");
+    }
+}

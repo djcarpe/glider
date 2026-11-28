@@ -341,6 +341,34 @@ What is true now:
   sliced procedures' message cursors are their end rows' `next` and read
   no "now".
 
+  Third pass (M1, L1, L2). The Rust `changes::answer` took an `After`
+  without a watermark (`After::parse("node:3")`) and answered complete up
+  to the continuing slice's revision: finding A through the API. `After`
+  now always carries its first slice's watermark: its fields are private,
+  only `answer` makes one, and `parse` refuses a text without one; the
+  Rust `since`, which hands out no watermark, keeps its own (kind, id)
+  start. Every public item of `changes.rs` and `slices.rs` was asked the
+  same question: `since` hands out no watermark, `End` and `split` read
+  and write end rows and continue nothing. A cursor now carries the
+  question it continues: the journal's a digest of its revision and kinds
+  (`kind:id:watermark:question:lineage`), the cursors of `check.run`,
+  `structure` and `vector` (`stale`, `spaces`) a digest of every argument
+  but `after:` and `limit:` (`<position>@<digest>`, sealed in the end row
+  and the message by `slices::seal_result`, checked by `slices::unseal`);
+  continued with other arguments, either is misuse, an error (L1). A
+  hand-built position for those procedures (a bare id or number, as the
+  partial summary row of `check.run` still gives) is taken unchecked, as
+  before: it is a position the caller chose, not a cursor. `release` says
+  a floor of the open transaction (left there by a `cap` in it) in words
+  (L2); no message of these extensions prints a number read from the open
+  view. Shown by the reviewer's
+  `the_rust_answer_with_a_cursor_without_watermark_claims_the_slices_revision`
+  (adapted: the bare cursor is checked to be unrepresentable),
+  `a_cursor_continued_with_a_lower_revision_is_answered_as_complete` and
+  `release_after_a_cap_in_the_same_transaction_names_a_position_of_it`
+  (adapted to a floor said in words), all three failing before, and
+  `a_cursor_is_honoured_only_for_the_question_it_was_issued_for`.
+
   **What a cursor is good for** (also in `docs/EXTENSIONS.md`, where a
   caller reads it). Only the database that issued it, at or past the
   revision it carries; `changes.since` checks both. The limits, by

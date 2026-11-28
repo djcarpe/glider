@@ -179,6 +179,14 @@ impl Extension for Structure {
         PROCEDURES
     }
     fn call(&self, g: &mut Graph, procedure: &str, a: &Args) -> Result<QueryResult> {
+        let asked = a;
+        let unsealed;
+        let a = if SLICED.contains(&procedure) {
+            unsealed = slices::unseal(procedure, asked)?;
+            &unsealed
+        } else {
+            asked
+        };
         let memory = (g.algorithm_memory() / 2).max(64 << 10);
         let dir = g.temp_dir();
         let r = ooc::with_budget(memory, dir, || match procedure {
@@ -201,8 +209,11 @@ impl Extension for Structure {
         // (docs/EXTENSIONS.md, "Answers in slices"); one that said nothing
         // of a next slice has given the whole answer.
         let mut r = r?;
-        if SLICED.contains(&procedure) && !r.columns.iter().any(|c| c == slices::COLUMN) {
-            slices::finish(&mut r, &End::complete());
+        if SLICED.contains(&procedure) {
+            if !r.columns.iter().any(|c| c == slices::COLUMN) {
+                slices::finish(&mut r, &End::complete());
+            }
+            slices::seal_result(&mut r, procedure, asked);
         }
         Ok(r)
     }

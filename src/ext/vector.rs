@@ -2502,14 +2502,21 @@ impl Extension for Vector {
         match procedure {
             "create" => create_proc(g, a),
             "drop" => drop_proc(g, a),
-            "spaces" => spaces_proc(g, a),
             "put" => put_proc(g, a),
             "get" => get_proc(g, a, true),
             "hashes" => get_proc(g, a, false),
             "delete" => delete_proc(g, a),
             "search" => search_proc(g, a),
             "similar" => similar_proc(g, a),
-            "stale" => stale_proc(g, a),
+            "stale" | "spaces" => {
+                let mut r = if procedure == "stale" {
+                    stale_proc(g, &slices::unseal("vector.stale", a)?)?
+                } else {
+                    spaces_proc(g, &slices::unseal("vector.spaces", a)?)?
+                };
+                slices::seal_result(&mut r, &format!("vector.{procedure}"), a);
+                Ok(r)
+            }
             "complete" => complete_proc(g, a),
             "confirm" => confirm_proc(g, a),
             _ => unreachable!("dispatch checks the procedure list"),
