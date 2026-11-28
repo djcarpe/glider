@@ -769,8 +769,7 @@ the memory database's own pages for the 1,023,660 vectors it now holds
 (the same growth as putting them, above); what the run itself holds is
 its scratch page cache, at most half of `algorithm_memory()` (128 MiB),
 and a batch of 1,000 vectors being put. `propagate` (128 dimensions)
-added 1,072 MB, of which 1,118 MB of growth is its vectors' pages (the
-cache's pages are reused once the batch is written). On the file tier
+added 1,072 MB while the database grew 1,118 MB for its vectors. On the file tier
 the process's resident size did not grow measurably during any run.
 
 **Built alike: stations' nearest stations.** For every station (at most
