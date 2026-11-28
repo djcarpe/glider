@@ -580,6 +580,31 @@ run as a statement by a procedure on the database its statement runs on,
 and `Graph::begin`, `commit` and `rollback` called on it, are refused with
 an error that says so: they would split the statement, which commits or
 rolls back as a whole when it ends. On another database they run as usual.
+The same holds for everything else that commits on its own (found by
+reading every path to `commit_txn`): `COMPACT` as a statement and
+`Graph::compact()`, the JSON Lines importers in memory and from a file,
+the legacy import and batches are refused while a statement runs on the
+graph, in every kind of transaction, saying that they would make part of
+the statement durable before it ends; and a procedure that turns
+`autocommit` back on commits nothing before its statement ends.
+`CLEAR` is a write inside the statement and goes with it; `checkpoint()`
+only flushes while a transaction is open. Inside the caller's
+transaction, any failure of a statement after it had written (not only a
+budget stop or a failed inner statement) is rolled back by the engine
+under the rule of the transaction's kind, so that the caller's COMMIT can
+never commit half of it (`tests/no_split.rs`; the base kept such halves).
+
+**Answers in slices, and committed views.** The sliced procedures count
+their steps like any other and end with the end row; a budget stop is an
+error, never an answer, so it cannot be confused with "cannot answer"
+(`answered: false`), which is data and costs an open block nothing. The
+journal's readers that read the committed view count and stop the same way,
+and a stop inside one leaves the block, its pending writes and the journal
+as they were. `vector`'s `step` counts through the meter (now also per
+vector a put or a delete looks at), and the templates code's scans of the
+whole graph and of one node's edges look at the meter every 4,096 entries
+(`tests/sliced_budget.rs`). These procedures take no `tier:`: they build no
+projection, so the same call takes the same steps whatever the tier.
 
 **What `max_steps` does not bound.** Building the in-memory projection
 counts only its nodes, so that both tiers count the same steps: a

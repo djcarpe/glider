@@ -300,7 +300,10 @@ handled. This is per database: a statement a procedure runs on another
 database is that database's own, committed or rolled back there, and its
 failure is reported to the procedure only (the caller's budget still bounds
 it). A procedure may not run `BEGIN`, `COMMIT` or `ROLLBACK`, or call
-`begin`, `commit` or `rollback`, on the database it was called on. A procedure that panics leaves the
+`begin`, `commit` or `rollback`, on the database it was called on, nor
+anything else that commits on its own there (`COMPACT`, `compact()`, the
+JSON Lines and legacy importers, batches): each is refused with an error
+that says why. A procedure that panics leaves the
 thread's budgets as they were. A procedure that carries on after
 a stop, or returns normally from one, still fails: the statement ends with
 the budget's error whatever the procedure returned, and rolls back, so a
