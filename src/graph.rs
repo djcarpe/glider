@@ -1411,6 +1411,47 @@ impl Graph {
     /// id order (a scan instead of a lookup per node) and leaving it in the
     /// read cache for whatever the caller does next. Returns how many ids
     /// were visited and the last one, or None when `f` stopped.
+    /// [`Graph::scan_nodes`], looking at the running statement's meter
+    /// every [`crate::meter::SCAN`] nodes and ending once it is stopped:
+    /// for a procedure's scan of the whole graph that counts afterwards.
+    pub(crate) fn scan_nodes_polled(
+        &self,
+        label: Option<u32>,
+        from: u64,
+        limit: usize,
+        f: &mut dyn FnMut(u64) -> bool,
+    ) -> Option<(usize, u64)> {
+        let mut n = 0usize;
+        self.scan_nodes(label, from, limit, &mut |id| {
+            n += 1;
+            if n % crate::meter::SCAN == 0 && crate::meter::poll() {
+                return false;
+            }
+            f(id)
+        })
+    }
+
+    /// [`Graph::for_each_adj`], looking at the running statement's meter
+    /// every [`crate::meter::SCAN`] entries and ending once it is stopped,
+    /// so that a hub's list is not read whole between two looks.
+    pub(crate) fn for_each_adj_polled(
+        &self,
+        id: u64,
+        dir: Dir,
+        etype: Option<u32>,
+        mut f: impl FnMut(Adj),
+    ) {
+        let mut n = 0usize;
+        self.for_each_adj_while(id, dir, etype, |a| {
+            n += 1;
+            if n % crate::meter::SCAN == 0 && crate::meter::poll() {
+                return false;
+            }
+            f(a);
+            true
+        });
+    }
+
     pub fn scan_nodes(
         &self,
         label: Option<u32>,
@@ -2090,6 +2131,15 @@ impl Graph {
     /// that are durable. In a transaction opened by assigning `autocommit`
     /// these operations commit what is pending, as they always did.
     pub(crate) fn refuse_in_block(&self, what: &str) -> Result<()> {
+        // Run by a procedure while a statement runs on this database, it
+        // would make part of that statement durable before it ends.
+        if self.statement_depth > 0 {
+            return Err(Error::Msg(format!(
+                "{what} commits on its own, so it cannot run inside a statement on the \
+                 same database: it would make part of that statement durable before the \
+                 statement ends; run it on its own, outside any statement"
+            )));
+        }
         if self.block && !self.autocommit {
             return Err(Error::Msg(format!(
                 "{what} commits on its own, so it cannot run inside a transaction block; \
@@ -2228,7 +2278,9 @@ impl Graph {
     }
 
     fn maybe_commit(&mut self) -> Result<()> {
-        if self.autocommit {
+        // Inside a statement nothing commits before it ends, even if a
+        // procedure turned `autocommit` back on.
+        if self.autocommit && self.statement_depth == 0 {
             self.commit_txn()
         } else {
             Ok(())

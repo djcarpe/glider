@@ -1897,24 +1897,23 @@ fn atomically<R>(g: &mut Graph, f: impl FnOnce(&mut Graph) -> Result<R>) -> Resu
         return r;
     }
     let inner = g.inner_failed.take();
-    let failed_inside = inner.is_some();
     let r = match inner {
         Some(why) => Err(Error::Msg(format!(
             "statement failed as a whole: a statement it ran, {why}"
         ))),
         None => r,
     };
-    // Failed after writing inside the caller's transaction, by its budget
-    // or by a statement it ran: the engine rolls the transaction back, as
+    // Failed after writing inside the caller's transaction, by its budget,
+    // by a statement it ran, or otherwise: the engine rolls the transaction back, as
     // for any failure there (Graph::abandon). A block (BEGIN, Graph::begin)
     // is then spent; a transaction opened by assigning `autocommit`
     // carries on in a new one.
+    // So does any failure after the statement had written: a statement is
+    // all or nothing in every kind of transaction, and its half must not be
+    // committable by the caller's COMMIT.
     if !auto && g.uncommitted() != before {
         if let Err(e) = r {
-            if crate::meter::stopped() || failed_inside {
-                return Err(g.abandon(e));
-            }
-            return Err(e);
+            return Err(g.abandon(e));
         }
     }
     if !auto || g.uncommitted() == 0 {
