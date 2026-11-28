@@ -32,6 +32,7 @@
 //! | `!d<name>` | a space's definition ([`Space`]) |
 //! | `c<space>` | its count, bytes and the revision it last changed at ([`Stats`]) |
 //! | `w<space>` | the positions of its last put and its last removal the journal does not see ([`Touched`]) |
+//! | `x<space><target>` | a tombstone: the position a target's vector was removed at by [`delete`] (not by its node's or edge's delete), until it is given one again or is deleted |
 //! | `v<space><target>` | the vector: `dims` little-endian 32-bit floats, nothing else |
 //! | `m<space><target>` | the revision it was written at (8 bytes), then the source hash, if any |
 //!
@@ -873,6 +874,8 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
     let rev = g.log_end();
     let mut st = stats(g, s);
     let mut puts = Vec::new();
+    // A target given a vector again has no tombstone.
+    let mut tombs = Vec::new();
     let mut done = Put::default();
     for (tb, packed, hash) in plan {
         let mk = rec_key(b'm', s.sid, &tb);
@@ -895,6 +898,7 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
                     (rec_bytes(vk.len(), packed.len()) + rec_bytes(mk.len(), meta.len())) as u64;
             }
         }
+        tombs.push(rec_key(b'x', s.sid, &tb));
         puts.push((vk, packed));
         puts.push((mk, meta));
         done.written += 1;
@@ -909,26 +913,28 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
         ..touched(g, s)
     };
     puts.push((touched_key(s.sid), t.encode()));
-    g.ext_write(NS, puts, Vec::new())?;
+    let tombs = tombs
+        .into_iter()
+        .filter(|k| g.ext_get(NS, k).is_some())
+        .collect();
+    g.ext_write(NS, puts, tombs)?;
     Ok(done)
 }
 
-/// Remove the vectors of `targets` that exist; returns how many. Recorded
-/// as a removal the change journal does not see ([`touched`]).
+/// Remove the vectors of `targets` that exist; returns how many. Each
+/// removal leaves a tombstone (`x<space><target>`: the position it was
+/// removed at), so that whatever is derived from the space can find what
+/// it lost ([`removed_after`]), and moves [`touched`]'s `removed`. A
+/// tombstone goes when the target is given a vector again, or when its
+/// node or edge is deleted.
 pub fn delete(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
     delete_inner(g, s, targets, true)
-}
-
-/// Remove vectors whose removal the change journal already explains (their
-/// node lost a label, was deleted): as [`delete`], without recording a
-/// removal in [`touched`].
-pub fn delete_seen(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
-    delete_inner(g, s, targets, false)
 }
 
 fn delete_inner(g: &mut Graph, s: &Space, targets: &[Target], note: bool) -> Result<u64> {
     let mut st = stats(g, s);
     let mut dels = Vec::new();
+    let mut tbs = Vec::new();
     let mut n = 0;
     for t in targets {
         let tb = t.bytes();
@@ -943,6 +949,7 @@ fn delete_inner(g: &mut Graph, s: &Space, targets: &[Target], note: bool) -> Res
         );
         dels.push(mk);
         dels.push(vk);
+        tbs.push(tb);
         n += 1;
     }
     if n > 0 {
@@ -957,10 +964,33 @@ fn delete_inner(g: &mut Graph, s: &Space, targets: &[Target], note: bool) -> Res
                 ..touched(g, s)
             };
             puts.push((touched_key(s.sid), t.encode()));
+            for tb in &tbs {
+                puts.push((rec_key(b'x', s.sid, tb), st.changed.to_be_bytes().to_vec()));
+            }
         }
         g.ext_write(NS, puts, dels)?;
     }
     Ok(n)
+}
+
+/// Up to `limit` tombstones of a space after the target `after` (its
+/// bytes), in target order: each target that lost its vector, and the
+/// position it lost it at ([`delete`]).
+pub fn removed_after(
+    g: &Graph,
+    s: &Space,
+    after: Option<&[u8]>,
+    limit: usize,
+) -> Vec<(Vec<u8>, u64)> {
+    let prefix = rec_key(b'x', s.sid, &[]);
+    let from = after.map(|a| rec_key(b'x', s.sid, a));
+    let mut out = Vec::new();
+    g.ext_scan_after(NS, &prefix, from.as_deref(), &mut |k, v| {
+        let rev = <[u8; 8]>::try_from(v).map_or(u64::MAX, u64::from_be_bytes);
+        out.push((k[5..].to_vec(), rev));
+        out.len() < limit
+    });
+    out
 }
 
 /// Where a space was last changed in ways the change journal does not
@@ -1865,7 +1895,7 @@ fn drop_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let name = name_arg(a)?;
     let s = space_or_err(g, &name)?;
     let mut n = 0u64;
-    for tag in *b"mv" {
+    for tag in *b"mvx" {
         loop {
             let mut dels = Vec::new();
             g.ext_scan(NS, &rec_key(tag, s.sid, &[]), &mut |k, _| {
@@ -2615,7 +2645,12 @@ fn stale_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
 /// Remove the vectors a deleted node or edge had, in every space about it.
 fn forget(g: &mut Graph, of: Of, id: u64) -> Result<()> {
     for s in spaces(g).into_iter().filter(|s| s.of == of) {
-        delete_seen(g, &s, &[Target::Id(id)])?;
+        // The journal records the delete: no tombstone, and none is kept.
+        delete_inner(g, &s, &[Target::Id(id)], false)?;
+        let tk = rec_key(b'x', s.sid, &id.to_be_bytes());
+        if g.ext_get(NS, &tk).is_some() {
+            g.ext_write(NS, Vec::new(), vec![tk])?;
+        }
     }
     Ok(())
 }
@@ -2847,6 +2882,17 @@ fn check_record(
                     "future",
                     format!("space {}", s.name),
                     format!("established complete at a position past the log's end at {end}"),
+                );
+            }
+        }
+        b'x' if s.of == Of::Key || tb.len() == 8 => {
+            if v.len() != 8 {
+                bad(probe, "a tombstone that does not decode");
+            } else if u64::from_be_bytes(v.try_into().unwrap()) > end {
+                probe.found(
+                    "future",
+                    handle(),
+                    format!("removed at a position past the log's end at {end}"),
                 );
             }
         }

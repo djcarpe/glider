@@ -1274,7 +1274,7 @@ pub fn lock_path(db: &Path) -> PathBuf {
 }
 
 /// True only when we can *prove* the process is gone. Unknown means alive.
-fn process_is_gone(pid: u32) -> bool {
+pub(crate) fn process_is_gone(pid: u32) -> bool {
     if pid == std::process::id() {
         return false;
     }

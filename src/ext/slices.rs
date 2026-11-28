@@ -59,11 +59,12 @@ pub enum Reason {
     /// history): the journal is forgetting what it holds and answers
     /// nothing until it starts again.
     Restarting,
-    /// A run in pieces (`embed`) cannot be carried on from this cursor:
-    /// the graph or its sources changed since its last call, its working
-    /// state is gone (the database was reopened, recovered, restored or
-    /// copied), or another run replaced it. Start it again.
-    Restart,
+    /// What the cursor continues is gone: for `embed`, the run it
+    /// continues cannot be carried on (another run replaced it or it
+    /// ended, the graph or its sources changed since its last call, its
+    /// last call failed, or its working state is not this database
+    /// object's). Ask again from the start, without `after:`.
+    Replaced,
 }
 
 impl Reason {
@@ -76,7 +77,7 @@ impl Reason {
         Reason::Reset,
         Reason::Ahead,
         Reason::Restarting,
-        Reason::Restart,
+        Reason::Replaced,
     ];
 
     pub fn name(self) -> &'static str {
@@ -89,7 +90,7 @@ impl Reason {
             Reason::Reset => "reset",
             Reason::Ahead => "ahead",
             Reason::Restarting => "restarting",
-            Reason::Restart => "restart",
+            Reason::Replaced => "replaced",
         }
     }
 

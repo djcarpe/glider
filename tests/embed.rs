@@ -171,7 +171,7 @@ fn done(r: &QueryResult) -> bool {
 /// Whether the result says the run must start again, as data.
 fn start_again(r: &QueryResult) -> bool {
     let e = end(r);
-    e.reason == Some(slices::Reason::Restart) && r.columns == vec!["slice"]
+    e.reason == Some(slices::Reason::Replaced) && r.columns == vec!["slice"]
 }
 
 /// The call that carries a run on from a result: the same call with the
@@ -827,11 +827,14 @@ fn when_the_journal_cannot_answer_an_update_says_so_and_refuses_or_runs_whole() 
         &mut g,
         &format!("CALL vector.delete(space: 'src', ids: [{some}])"),
     );
-    let e = err(
+    // A vector removed from the source leaves a tombstone the update
+    // finds: it is a full run's bytes.
+    q(
         &mut g,
         &format!("{}, update: true)", p.trim_end_matches(')')),
     );
-    assert!(e.contains("removed from the source space"), "{e}");
+    q(&mut g, &p.replace("'pr'", "'pr_full'"));
+    assert_eq!(vectors(&g, "pr"), vectors(&g, "pr_full"));
     // Someone else wrote the target space.
     q(&mut g, p);
     let s = vector::space(&g, "pr").unwrap();
@@ -1345,7 +1348,7 @@ fn a_runs_working_state_is_not_logged_and_lives_beside_the_database() {
         keys.push(k[0]);
         true
     });
-    assert_eq!(keys, vec![b'r']);
+    assert_eq!(keys, vec![b'p', b'r']);
     let dirs = scratch_dirs(&path);
     assert_eq!(dirs.len(), 1, "{dirs:?}");
     assert!(dirs[0].starts_with("run-"));

@@ -25,10 +25,13 @@
 //! process-unique id ([`Graph::telemetry_id`]). Another graph object (a
 //! reopened file, a replica, a restored copy, a new process after a crash)
 //! finds the run's token in the database but not live for it, and the run
-//! must start again. Leftover directories are removed when a run starts:
+//! must start again. A graph object's runs' scratch is removed when it is
+//! dropped (`Graph`'s `Drop` calls [`graph_dropped`]), and the process's
+//! directory with it when empty. Leftovers are removed when a run starts:
 //! under a database file every directory not live for this graph; in the
-//! system temp directory every one of this process's directories that is
-//! not live (other processes' are never read).
+//! system temp directory this process's directories that are not live,
+//! and the `run-*` directories of other processes the platform proves
+//! gone (Linux only; see [`dead_processes`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -50,6 +53,98 @@ fn mem() -> &'static Mutex<HashMap<String, MemRun>> {
     static MEM: std::sync::OnceLock<Mutex<HashMap<String, MemRun>>> = std::sync::OnceLock::new();
     MEM.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+thread_local! {
+    /// Tests only: fail the n-th write of this thread from now (1: the
+    /// next), counting every write a run makes, beside the database and
+    /// in it.
+    static FAIL_AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    static PAGES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Hold at most `n` pages of each scratch file in memory on this thread
+/// (`None`: what the budget allows), so that tests reach write-backs in
+/// the middle of a call. For tests.
+#[doc(hidden)]
+pub fn scratch_pages(n: Option<usize>) {
+    PAGES.with(|p| p.set(n));
+}
+
+/// Make the `n`-th write of an embed run on this thread from now fail
+/// (`None`: none). For tests: every write passes through [`fail_point`].
+#[doc(hidden)]
+pub fn fail_write_after(n: Option<u64>) {
+    FAIL_AFTER.with(|f| f.set(n));
+}
+
+/// Writes of embed runs counted on this thread so far. For tests.
+#[doc(hidden)]
+pub fn writes_counted() -> u64 {
+    WRITES.with(|w| w.get())
+}
+
+/// Every write a run makes, to its scratch or to the database, passes
+/// here first.
+pub(crate) fn fail_point() -> Result<()> {
+    WRITES.with(|w| w.set(w.get() + 1));
+    let fail = FAIL_AFTER.with(|f| match f.get() {
+        Some(1) => {
+            f.set(None);
+            true
+        }
+        Some(n) => {
+            f.set(Some(n - 1));
+            false
+        }
+        None => false,
+    });
+    if fail {
+        return Err(Error::Msg("a write failed (a test's failure point)".into()));
+    }
+    Ok(())
+}
+
+/// The graph object `id` is going: remove the scratch of its runs, which
+/// nothing can carry on after it.
+pub(crate) fn graph_dropped(id: u64) {
+    let tokens: Vec<String> = {
+        let mut lv = live().lock().unwrap_or_else(|e| e.into_inner());
+        let mine: Vec<String> = lv
+            .iter()
+            .filter(|(_, &o)| o == id)
+            .map(|(t, _)| t.clone())
+            .collect();
+        for t in &mine {
+            lv.remove(t);
+        }
+        mine
+    };
+    if tokens.is_empty() {
+        return;
+    }
+    let mut m = mem().lock().unwrap_or_else(|e| e.into_inner());
+    for t in &tokens {
+        m.remove(t);
+    }
+    drop(m);
+    let mut dirs = DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    for t in &tokens {
+        if let Some(d) = dirs.remove(t) {
+            let _ = std::fs::remove_dir_all(&d);
+            if let Some(parent) = d.parent() {
+                // Empty only: never anything that is not a run's.
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
+/// Where each live run's directory is, to remove it with its graph.
+static DIRS: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
 
 #[derive(Default)]
 struct MemRun {
@@ -106,7 +201,7 @@ impl Paged {
             index: HashMap::new(),
             pages: Vec::new(),
             hand: 0,
-            cap: cap.max(4),
+            cap: cap.max(1),
         })
     }
 
@@ -249,12 +344,17 @@ impl Scratch {
             .insert(token.clone(), g.telemetry_id());
         let dir = base(g).join(format!("run-{token}"));
         let store = match std::fs::create_dir_all(&dir) {
-            Ok(()) => Store::Dir {
-                dir,
-                files: BTreeMap::new(),
-                keys: BTreeMap::new(),
-                cap: Scratch::cap_pages(g),
-            },
+            Ok(()) => {
+                DIRS.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(token.clone(), dir.clone());
+                Store::Dir {
+                    dir,
+                    files: BTreeMap::new(),
+                    keys: BTreeMap::new(),
+                    cap: Scratch::cap_pages(g),
+                }
+            }
             Err(_) => {
                 mem()
                     .lock()
@@ -269,6 +369,9 @@ impl Scratch {
     }
 
     fn cap_pages(g: &Graph) -> usize {
+        if let Some(n) = PAGES.with(|p| p.get()) {
+            return n.max(1);
+        }
         // Half the algorithm memory, shared by the files a run opens.
         ((g.algorithm_memory() / 2) as usize / PAGE / 8).max(16)
     }
@@ -330,7 +433,12 @@ impl Scratch {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(token);
-        let _ = std::fs::remove_dir_all(base(g).join(format!("run-{token}")));
+        DIRS.lock().unwrap_or_else(|e| e.into_inner()).remove(token);
+        let b = base(g);
+        let _ = std::fs::remove_dir_all(b.join(format!("run-{token}")));
+        // The run directory's parent goes too once it is empty (and only
+        // then: `remove_dir` removes nothing else).
+        let _ = std::fs::remove_dir(&b);
     }
 
     /// Remove the directories of runs that cannot be carried on: not live
@@ -338,6 +446,9 @@ impl Scratch {
     /// system temp directory), or live for this graph and no longer named
     /// by the database (a run whose first call was rolled back).
     fn leftovers(g: &Graph, referenced: &BTreeSet<String>) {
+        if g.path().is_none() {
+            dead_processes();
+        }
         let Ok(list) = std::fs::read_dir(base(g)) else {
             return;
         };
@@ -362,6 +473,15 @@ impl Scratch {
         }
     }
 
+    /// Write the run record alone (before a call writes anything else).
+    pub fn save_run(&mut self, run: &[u8]) -> Result<()> {
+        fail_point()?;
+        match &self.store {
+            Store::Dir { dir, .. } => std::fs::write(dir.join("run"), run).map_err(io),
+            Store::Mem { .. } => self.mem_do(|m| m.run = Some(run.to_vec())),
+        }
+    }
+
     fn file(&mut self, tag: u8) -> Result<&mut Paged> {
         let Store::Dir {
             dir, files, cap, ..
@@ -379,7 +499,7 @@ impl Scratch {
         let mut m = mem().lock().unwrap_or_else(|e| e.into_inner());
         let run = m.get_mut(&self.token).ok_or_else(|| {
             Error::Msg(
-                "this run's working state is gone; repeat the call with restart: true".into(),
+                "this run's working state is gone; call again without after: to start the run again".into(),
             )
         })?;
         Ok(f(run))
@@ -424,6 +544,7 @@ impl Scratch {
 
     pub fn row_put(&mut self, slot: u8, id: u64, v: &[f64]) -> Result<()> {
         check_id(id)?;
+        fail_point()?;
         let b = super::pack32(v);
         match self.store {
             Store::Dir { .. } => self.file(b'0' + slot)?.write(id * b.len() as u64, &b),
@@ -448,6 +569,7 @@ impl Scratch {
 
     pub fn set_put(&mut self, tag: u8, id: u64, dist: u8) -> Result<()> {
         check_id(id)?;
+        fail_point()?;
         let v = dist.saturating_add(1);
         match self.store {
             Store::Dir { .. } => self.file(tag)?.write(id, &[v]),
@@ -517,6 +639,7 @@ impl Scratch {
     }
 
     pub fn key_put(&mut self, tag: u8, k: &[u8]) -> Result<()> {
+        fail_point()?;
         match self.store {
             Store::Dir { .. } => {
                 let e = self.keys(tag)?;
@@ -562,6 +685,7 @@ impl Scratch {
 
     /// Write back everything this call changed, and the run record last.
     pub fn flush(&mut self, run: &[u8]) -> Result<()> {
+        fail_point()?;
         match &mut self.store {
             Store::Dir {
                 dir, files, keys, ..
@@ -585,5 +709,37 @@ impl Scratch {
             }
             Store::Mem { .. } => self.mem_do(|m| m.run = Some(run.to_vec())),
         }
+    }
+}
+
+/// Remove what killed processes left in the shared temp directory: the
+/// `glider-embed-<pid>` directories of processes the platform can prove
+/// are gone (on Linux, no `/proc/<pid>`; elsewhere nothing is proved and
+/// nothing is removed), and in them only `run-*` directories, then the
+/// directory itself if that left it empty.
+fn dead_processes() {
+    let Ok(list) = std::fs::read_dir(crate::ooc::system_temp_dir()) else {
+        return;
+    };
+    for e in list.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name
+            .strip_prefix("glider-embed-")
+            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !crate::store::process_is_gone(pid) {
+            continue;
+        }
+        if let Ok(runs) = std::fs::read_dir(e.path()) {
+            for r in runs.flatten() {
+                if r.file_name().to_string_lossy().starts_with("run-") {
+                    let _ = std::fs::remove_dir_all(r.path());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(e.path());
     }
 }

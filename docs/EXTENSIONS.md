@@ -163,7 +163,7 @@ same in words, but its wording is not, and may change.
   | `reset` | the journal's state was lost and started again at `oldest` |
   | `ahead` | the revision is past the committed revision (inside an open transaction too, whatever the end of its log) |
   | `restarting` | positions went back (a copy of a later state, another line of history): the journal is forgetting what it holds and answers nothing until it starts again |
-  | `restart` | `embed` only: the run this cursor continues cannot be carried on (the graph or its sources changed since its last call, its working state is not this database object's, or another run replaced it); call again without `after:` |
+  | `replaced` | what the cursor continues is gone. For `embed`: the run it continues can no longer be carried on (another call started the run again or it finished, a node, an edge or a source or target space changed since its last call, its last call failed or was stopped, or its working state is not this database object's: reopened, recovered, restored or replicated). Ask again from the start, without `after:`; an update asked again starts from the last finished run |
 
   For every reason but `ahead`, rebuild what was derived from a scan of the
   graph, then ask from a revision at or above `oldest` (or, without one,
@@ -1099,7 +1099,11 @@ CALL vector.complete(space: "shape")                           then record the s
   `labels:` and the nodes within `radius:` (1) followed hops of it, key
   `around:<id>` (or `around:<identity value>` with `identity:`; `prefix:`
   changes `around`); `by: "property"`, the nodes sharing a value of
-  `key:`, key `<property>=<value>`; `by: "graph"`, every node (of
+  `key:`, key `<property>=<value>` with the value written as JSON and a
+  whole number without a fraction (`k=1`, `k="1"`, `k=[1,2]`, `k=true`),
+  so that the groups are exactly the engine's own (`1` and `1.0` are one
+  group, `1` and `'1'` two; nodes without the property are in none);
+  `by: "graph"`, every node (of
   `labels:`), key `graph`. A radius group above `max_members:` (100,000)
   is refused.
 - `embed.edges`: a vector for each followed edge from its endpoints'
@@ -1131,7 +1135,7 @@ cannot be carried on (a node or an edge changed since its last call, the
 source or target space was written by something else, another run
 replaced it, or the database was reopened, recovered after a crash,
 restored or replicated so that the run's working state is not its own)
-the call answers `answered: false` with reason `restart` and writes
+the call answers `answered: false` with reason `replaced` and writes
 nothing. What a run needs between two records is scratch, kept in files
 beside the database (`<db>-tmp/embed/`, or the system temp directory for
 a graph in memory; in memory where there is no filesystem): it is not
@@ -1144,15 +1148,53 @@ vector.complete(space:)`.
 
 **Bringing a space up to date.** `update: true` recomputes only what can
 have changed since the last finished run of that space: the nodes the
-change journal names (and nodes whose source vector was put again), then
-everything within `iterations:` (or `hops:`, or `radius:`) hops against
-the followed direction; for `pool`, the groups those touch; for `edges`,
-the edges the journal names and the edges at changed source vectors. The
-result is byte for byte what a full run on the current graph gives. When
-the journal cannot answer (it is not installed, or its floor is past the
-last run, after a `CLEAR`, a source vector removed with `vector.delete`,
-the space written by something else), the call says why and refuses, or
-with `otherwise: "full"` makes a full run and says why in `why`.
+change journal names (and nodes whose source vector was put again or
+removed), then everything within `iterations:` (or `hops:`, or `radius:`)
+hops against the followed direction; for `pool`, the groups those touch;
+for `edges`, the edges the journal names and the edges at nodes whose
+source vector was put or removed. This holds for a space derived from a
+space derived from another, to any depth: every put and every removal in
+a source space, by an application, by another extension or by an embed
+run, is seen (a removal leaves a tombstone in the source, 28 bytes with
+its key, until the target gets a vector again or is deleted). The result
+is byte for byte what a full run on the current graph gives. An update
+that was interrupted (cut short, cancelled, refused with `replaced`, or a
+call that failed) can be started again as an update: what it had written
+is redone. A full run that did not finish leaves no base: until a run of
+the space finishes, an update refuses and says so. When the journal
+cannot answer (it is not installed, or its floor is past the last run,
+after a `CLEAR`, the space written by something else), the call says why
+and refuses, or with `otherwise: "full"` makes a full run and says why in
+`why`.
+
+**Where a call can stop.** Every record a call handles, and every node's
+edges, pass through one function (`step` in `src/ext/embed.rs`), the
+place the statement budget (G2) is counted. A call stopped there fails
+like any failed call: what it wrote to the database rolls back with the
+statement, its scratch is marked as from a call that did not end, and
+the next call with its cursor answers `replaced`.
+
+**Scratch, and what can be left.** A run's scratch lives in
+`<db>-tmp/embed/run-<token>/` beside a database file, and in
+`glider-embed-<pid>/run-<token>/` under the system temp directory
+(`TMPDIR` on Unix) for a graph in memory: about four rows of `dims` 32-bit
+floats a node for `fastrp` and `propagate` (1 GB for 64 dimensions at a
+million nodes), a byte a node for each set an update uses, and less for
+`pool` and `edges`. It is removed when its run finishes, is started
+again, refused or cancelled, and when the graph object that started it is
+dropped, in the middle of a run too; a process that drops its graphs and
+exits leaves nothing, not even an empty directory. A process that is
+killed leaves its runs' scratch. A later run of any process in the same
+temp directory removes the `run-*` directories of a `glider-embed-<pid>`
+whose process is proven gone, then that directory if it is empty; only
+Linux can prove a process gone (no `/proc/<pid>`), so elsewhere such
+scratch stays until it is deleted by hand, and so does it on Linux when
+the temp directory is shared with processes of another pid namespace (a
+container), whose processes look gone: give each its own `TMPDIR`. An
+application that wants scratch elsewhere sets `TMPDIR` (memory graphs) or
+opens its database where `<db>-tmp` may grow; it may delete
+`<db>-tmp/embed/` while the database is not open, and any
+`glider-embed-<pid>` whose process is not running.
 
 ### Limits
 

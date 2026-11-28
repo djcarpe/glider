@@ -1112,6 +1112,8 @@ struct Hooks {
 impl Drop for Graph {
     fn drop(&mut self) {
         crate::telemetry::forget_db(self.tel_id);
+        // A run in pieces cannot be carried on by any other graph object.
+        crate::ext::embed::scratch::graph_dropped(self.tel_id);
     }
 }
 

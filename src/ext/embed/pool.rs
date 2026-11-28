@@ -5,7 +5,7 @@
 //! | `by:` | groups | key |
 //! |---|---|---|
 //! | `radius` | each node of `labels:` (all nodes without) and the nodes within `radius:` followed hops of it | `<prefix>:<id>`, or `<prefix>:<identity value>` with `identity:` (prefix `around`) |
-//! | `property` | the nodes (of `labels:`) sharing a value of the property `key:` | `<prefix>=<value>` (prefix: the property's name) |
+//! | `property` | the nodes (of `labels:`) sharing a value of the property `key:`, grouped as the engine groups values | `<prefix>=<value as JSON, a whole number without a fraction>` (prefix: the property's name) |
 //! | `graph` | every node (of `labels:`) | `<prefix>` (`graph`) |
 //!
 //! Members are summed in ascending id order. A group none of whose members
@@ -118,6 +118,71 @@ pub(super) fn pool(g: &Graph, a: &Args) -> Result<Pool> {
 }
 
 /// `m<space><id>`: the group a node was counted in.
+/// A property value as a group key: JSON, with a number that is whole
+/// written without a fraction (and -0 as 0), so that values the engine
+/// groups together (`1` and `1.0`, `[1, 2]` and `[1.0, 2]`) share a key
+/// and values it keeps apart (`1` and `'1'`) do not. Iterative over lists.
+pub(super) fn canonical(v: &Value) -> String {
+    fn number(f: f64) -> String {
+        if f == 0.0 {
+            "0".into()
+        } else if f.fract() == 0.0 && f.abs() < 9.0e15 {
+            format!("{}", f as i64)
+        } else {
+            format!("{f}")
+        }
+    }
+    let mut out = String::new();
+    let mut stack: Vec<(&[Value], usize)> = Vec::new();
+    let mut cur = Some(v);
+    loop {
+        if let Some(v) = cur.take() {
+            match v {
+                Value::List(items) => {
+                    out.push('[');
+                    stack.push((items, 0));
+                }
+                Value::Float(f) => out.push_str(&number(*f)),
+                Value::Int(i) => out.push_str(&i.to_string()),
+                other => out.push_str(&other.to_json()),
+            }
+        }
+        let Some((items, i)) = stack.last_mut() else {
+            break;
+        };
+        if *i < items.len() {
+            if *i > 0 {
+                out.push(',');
+            }
+            cur = Some(&items[*i]);
+            *i += 1;
+        } else {
+            out.push(']');
+            stack.pop();
+        }
+    }
+    out
+}
+
+/// Mark a group or a key as touched: in the run's scratch, and in the
+/// keyspace (`T<space><key>`, removed when a run finishes), so that an
+/// update cut short and started again still recomputes it.
+fn touch(g: &mut Graph, cx: &mut Cx, k: &[u8]) -> Result<()> {
+    cx.scr.key_put(b't', k)?;
+    let tk = key(b'T', cx.target.sid, k);
+    cx.out.put(g, tk, Vec::new())
+}
+
+/// Bring the groups and keys unfinished runs touched back into the run's
+/// scratch.
+fn seed_touched(g: &mut Graph, cx: &mut Cx) -> Result<()> {
+    for (k, _) in scan(g, &key(b'T', cx.target.sid, &[]), None, usize::MAX) {
+        step(1)?;
+        cx.scr.key_put(b't', &k[5..])?;
+    }
+    Ok(())
+}
+
 fn member_key(sid: u32, id: u64) -> Vec<u8> {
     key(b'm', sid, &id.to_be_bytes())
 }
@@ -221,7 +286,7 @@ impl Pool {
             return None;
         }
         let v = g.node_prop(id, p).filter(|v| *v != Value::Null)?;
-        Some(format!("{}={}", self.prefix, Self::value_text(&v)))
+        Some(format!("{}={}", self.prefix, canonical(&v)))
     }
 
     /// The surroundings of a centre and their mean.
@@ -334,7 +399,7 @@ impl Pool {
                     g.ext_get(NS, &member_key(sid, id))
                 };
                 if let Some(o) = &old {
-                    cx.scr.key_put(b't', o)?;
+                    touch(g, cx, o)?;
                 }
                 match self.centre_key(g, sel, id) {
                     Some(k) => self.centre(g, run, cx, f, id, &k)?,
@@ -354,7 +419,7 @@ impl Pool {
     fn wipe(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool> {
         cx.out.flush_ext(g)?;
         let sid = cx.target.sid;
-        for tag in *b"mM" {
+        for tag in *b"mMT" {
             let prefix = key(tag, sid, &[]);
             loop {
                 let batch = scan(g, &prefix, None, SCAN);
@@ -406,7 +471,7 @@ impl Pool {
         let mut mk = group_prefix(sid, k);
         mk.extend_from_slice(&id.to_be_bytes());
         cx.out.put(g, mk, Vec::new())?;
-        cx.scr.key_put(b't', k)
+        touch(g, cx, k)
     }
 
     /// Update, property: move each changed node to the group it is in now.
@@ -426,7 +491,7 @@ impl Pool {
                     mk.extend_from_slice(&id.to_be_bytes());
                     cx.out.del(g, mk)?;
                     cx.out.del(g, member_key(sid, id))?;
-                    cx.scr.key_put(b't', &old)?;
+                    touch(g, cx, &old)?;
                 }
                 // Deletes go out before puts in one record: flush so a node
                 // that stays in its group is put back after its removal.
@@ -590,6 +655,9 @@ impl Job for Pool {
         loop {
             match run.phase {
                 P_COLLECT => {
+                    if run.cursor.is_empty() {
+                        seed_touched(g, cx)?;
+                    }
                     let kinds: &[Kind] = match self.by {
                         By::Radius(_) => &[Kind::Node, Kind::Adjacency],
                         _ => &[Kind::Node],

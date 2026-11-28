@@ -41,7 +41,9 @@
 //! |---|---|
 //! | `r<space>` | which run is in progress (its scratch token): written when it starts, removed when it ends |
 //! | `d<space>` | the last finished run: the space's number and creation, and the position its result reflects, where updates start from |
+//! | `p<space>` | what an unfinished run has written ([`Unfinished`]): an update may start again over it |
 //! | `m<space><id>`, `M<space><len><key><id>` | pool by property (and radius with `identity:`): the group a node was counted in, and each group's members, which an update needs to take a node out of its old group |
+//! | `T<space><key>` | pool: a group or key an unfinished run touched, so that an update started again recomputes it |
 //!
 //! None of it is configuration, so `CLEAR` wipes it. Every loop over
 //! nodes, edges or records passes through [`step`], the one place the
@@ -50,9 +52,10 @@
 mod edges;
 mod layered;
 mod pool;
-mod scratch;
+pub(crate) mod scratch;
 
-use scratch::Scratch;
+use scratch::{fail_point, Scratch};
+pub use scratch::{fail_write_after, scratch_pages, writes_counted};
 
 use std::collections::BTreeSet;
 
@@ -563,13 +566,18 @@ struct Run {
     calls: u64,
     /// Why a full run was made when an update was asked for.
     why: String,
+    /// A call of this run is under way: set (in the run's scratch) before
+    /// a call writes anything, cleared when it ends. Found set, the last
+    /// call failed or was stopped, and what it left beside the database
+    /// cannot be trusted: the run must start again.
+    busy: bool,
     /// The log's end when the call that wrote this record finished:
     /// nothing was written since when the log still ends there (or one
     /// commit marker later).
     end: u64,
 }
 
-const RUN_VERSION: u8 = 2;
+const RUN_VERSION: u8 = 3;
 
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(&(b.len() as u32).to_be_bytes());
@@ -609,6 +617,7 @@ impl Run {
         out.extend_from_slice(&self.base.to_be_bytes());
         out.push(self.phase);
         out.push(self.level);
+        out.push(self.busy as u8);
         for n in [
             self.written,
             self.removed,
@@ -638,6 +647,7 @@ impl Run {
             base: r.u64()?,
             phase: r.u8()?,
             level: r.u8()?,
+            busy: r.u8()? == 1,
             ..Run::default()
         };
         run.written = r.u64()?;
@@ -710,6 +720,58 @@ fn done_value(d: &Done) -> Vec<u8> {
     v
 }
 
+/// What an unfinished run of a space has written to it so far
+/// (`p<space>`, written by every call that wrote, removed when a run
+/// finishes): whether it was an update and from which base, a digest of
+/// its arguments, and the space's [`vector::Touched`] after its last
+/// write. An update may start again from the last finished run over what
+/// such an update wrote (it redoes a superset); a full run that did not
+/// finish leaves no base at all (its start removed `d<space>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Unfinished {
+    update: bool,
+    config: u64,
+    base: u64,
+    put: u64,
+    removed: u64,
+}
+
+fn unfinished_key(name: &str) -> Vec<u8> {
+    let mut k = b"p".to_vec();
+    k.extend_from_slice(name.as_bytes());
+    k
+}
+
+fn load_unfinished(g: &Graph, name: &str) -> Option<Unfinished> {
+    let b = g.ext_get(NS, &unfinished_key(name))?;
+    let mut r = Rd(&b, 0);
+    let u = Unfinished {
+        update: r.u8()? == 1,
+        config: r.u64()?,
+        base: r.u64()?,
+        put: r.u64()?,
+        removed: r.u64()?,
+    };
+    (r.1 == b.len()).then_some(u)
+}
+
+fn unfinished_value(u: &Unfinished) -> Vec<u8> {
+    let mut v = vec![u.update as u8];
+    for n in [u.config, u.base, u.put, u.removed] {
+        v.extend_from_slice(&n.to_be_bytes());
+    }
+    v
+}
+
+fn digest_of(config: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in config.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 /// Whether nothing has been written since `end` (the end of the run's own
 /// record): the log ends there, or one commit marker later and committed.
 fn untouched_since(g: &Graph, end: u64) -> bool {
@@ -777,6 +839,7 @@ fn quiet(g: &Graph, run: &Run, src: Option<&Space>, target: Option<&Space>) -> O
 fn update_base(
     g: &Graph,
     name: &str,
+    config: &str,
     target: Option<&Space>,
     src: Option<&Space>,
 ) -> std::result::Result<u64, String> {
@@ -784,9 +847,12 @@ fn update_base(
         return Err(format!("space '{name}' does not exist yet"));
     };
     let Some(d) = load_done(g, name) else {
-        return Err(format!(
-            "no finished run of this extension wrote space '{name}'"
-        ));
+        return Err(match load_unfinished(g, name) {
+            Some(u) if !u.update => format!(
+                "the last run of space '{name}' was a full run that did not finish, and what it changed cannot be told apart"
+            ),
+            _ => format!("no finished run of this extension wrote space '{name}'"),
+        });
     };
     if (d.sid, d.created) != (t.sid, t.created) {
         return Err(format!(
@@ -801,23 +867,26 @@ fn update_base(
     }
     let tt = vector::touched(g, t);
     if tt.put > d.pos || tt.removed > d.pos {
-        return Err(format!(
-            "space '{name}' was written by something else since the last finished run"
-        ));
+        // Written since: by this extension's own unfinished update from
+        // the same base (which a new update redoes), or by something else.
+        let ours = load_unfinished(g, name).is_some_and(|u| {
+            u.update
+                && u.config == digest_of(config)
+                && u.base == d.pos
+                && (u.put, u.removed) == (tt.put, tt.removed)
+        });
+        if !ours {
+            return Err(format!(
+                "space '{name}' was written by something else since the last finished run"
+            ));
+        }
     }
     if !changes::answers_open(g, d.pos) {
         return Err(
             "the change journal cannot answer for the position the last finished run left (CREATE EXTENSION changes before the run keeps one)".to_string(),
         );
     }
-    if let Some(s) = src {
-        if vector::touched(g, s).removed > d.pos {
-            return Err(format!(
-                "vectors were removed from the source space '{}' since the last finished run, which the change journal does not record",
-                s.name
-            ));
-        }
-    }
+    let _ = src;
     Ok(d.pos)
 }
 
@@ -863,6 +932,10 @@ impl Out {
         let puts = std::mem::take(&mut self.puts);
         let dels = std::mem::take(&mut self.dels);
         self.pend.clear();
+        if puts.is_empty() && dels.is_empty() {
+            return Ok(());
+        }
+        fail_point()?;
         g.ext_write(NS, puts, dels)
     }
     fn vector(&mut self, g: &mut Graph, s: &Space, t: Target, v: Vec<f64>) -> Result<()> {
@@ -886,11 +959,13 @@ impl Out {
     fn flush_vectors(&mut self, g: &mut Graph, s: &Space) -> Result<()> {
         let items = std::mem::take(&mut self.items);
         if !items.is_empty() {
+            fail_point()?;
             vector::put(g, s, &items)?;
         }
         let gone = std::mem::take(&mut self.gone);
         if !gone.is_empty() {
-            vector::delete_seen(g, s, &gone)?;
+            fail_point()?;
+            vector::delete(g, s, &gone)?;
         }
         Ok(())
     }
@@ -1109,7 +1184,7 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
     // Why the run a cursor names cannot carry on: an answer, not misuse.
     let start_again = |why: String| {
         Ok(slices::cannot(
-            &End::cannot(Reason::Restart, None),
+            &End::cannot(Reason::Replaced, None),
             Some(format!(
                 "{why}, so the run on space '{name}' must start again: repeat the call without after:"
             )),
@@ -1149,6 +1224,12 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
                     procedure_name(run.procedure)
                 )));
             }
+            if run.busy {
+                Scratch::remove(g, &token);
+                return start_again(format!(
+                    "the last call of the run on space '{name}' failed or was stopped before it ended"
+                ));
+            }
             if let Some(why) = quiet(g, &run, job.source(), existing.as_ref()) {
                 Scratch::remove(g, &token);
                 return start_again(why);
@@ -1177,7 +1258,7 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
                     .as_ref()
                     .filter(|e| e.config == def.config && e.algorithm == def.algorithm)
                     .ok_or_else(|| format!("space '{name}' does not exist with these arguments"))
-                    .and_then(|e| update_base(g, &name, Some(e), job.source()))
+                    .and_then(|e| update_base(g, &name, &config, Some(e), job.source()))
                 {
                     Ok(base) => {
                         fresh.update = true;
@@ -1194,10 +1275,29 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
             let (made, _) = vector::create(g, def.clone())?;
             let referenced: BTreeSet<String> = markers(g).into_iter().map(|(_, t)| t).collect();
             let scr = Scratch::create(g, &referenced)?;
+            // A full run changes what an update relies on (a pool's
+            // groups, every vector) from its first call: until it finishes
+            // there is no base to update from.
+            let t = vector::touched(g, &made);
+            let u = Unfinished {
+                update: fresh.update,
+                config: digest_of(&config),
+                base: fresh.base,
+                put: t.put,
+                removed: t.removed,
+            };
+            fail_point()?;
             g.ext_write(
                 NS,
-                vec![(run_key(&name), scr.token.clone().into_bytes())],
-                Vec::new(),
+                vec![
+                    (run_key(&name), scr.token.clone().into_bytes()),
+                    (unfinished_key(&name), unfinished_value(&u)),
+                ],
+                if fresh.update {
+                    Vec::new()
+                } else {
+                    vec![done_key(&name)]
+                },
             )?;
             fresh.phase = job.first(fresh.update);
             (fresh, scr, made)
@@ -1207,6 +1307,10 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
     vector::unmark(g, &target)?;
     let target = vector::space(g, &name).unwrap_or(target);
     run.calls += 1;
+    let mut scr = scr;
+    run.busy = true;
+    scr.save_run(&run.encode())?;
+    let before = g.log_end();
     let mut cx = Cx {
         target,
         scr,
@@ -1235,7 +1339,16 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
     });
     let token = cx.scr.token.clone();
     if done {
+        // What a pool's unfinished updates said they touched is now
+        // reflected.
+        let mut dels = vec![run_key(&name), unfinished_key(&name)];
+        dels.extend(
+            scan(g, &key(b'T', target.sid, &[]), None, usize::MAX)
+                .into_iter()
+                .map(|(k, _)| k),
+        );
         let pos = g.log_end();
+        fail_point()?;
         g.ext_write(
             NS,
             vec![(
@@ -1246,12 +1359,30 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
                     pos,
                 }),
             )],
-            vec![run_key(&name)],
+            dels,
         )?;
         Scratch::remove(g, &token);
     } else {
-        // The run record goes last, so a call that fails leaves the last
-        // good one: what it wrote beside it is redone by the next call.
+        if g.log_end() != before {
+            // This call wrote: say so, with where the space now stands.
+            let t = vector::touched(g, &target);
+            let u = Unfinished {
+                update: run.update,
+                config: digest_of(&config),
+                base: run.base,
+                put: t.put,
+                removed: t.removed,
+            };
+            fail_point()?;
+            g.ext_write(
+                NS,
+                vec![(unfinished_key(&name), unfinished_value(&u))],
+                Vec::new(),
+            )?;
+        }
+        // The run record goes last, so a call that fails leaves it busy
+        // and the next call says the run must start again.
+        run.busy = false;
         run.end = g.log_end();
         cx.scr.flush(&run.encode())?;
     }
@@ -1456,35 +1587,47 @@ fn collect(g: &mut Graph, run: &mut Run, cx: &mut Cx, kinds: &[Kind], tag: u8) -
     }
 }
 
-/// Every node whose vector in the source space was put after the base
-/// (the source's metadata is read only when the space was put to since).
+/// Every node whose vector in the source space was put after the base,
+/// then (level 1) every node whose vector there was removed after it: the
+/// source's metadata and tombstones are read only when the space was put
+/// to (or had a vector removed) since.
 fn collect_source(g: &mut Graph, run: &mut Run, cx: &mut Cx, tag: u8) -> Result<bool> {
     let Some(src) = cx.src.clone() else {
         return Ok(true);
     };
-    if vector::touched(g, &src).put <= run.base {
-        return Ok(true);
-    }
-    loop {
-        let after = (!run.cursor.is_empty()).then(|| run.cursor.clone());
-        let batch = vector::metas_after(g, &src, after.as_deref(), SCAN);
-        if batch.is_empty() {
-            return Ok(true);
-        }
-        for (tb, rev) in batch {
-            if !cx.take()? {
-                return Ok(false);
-            }
-            if rev > run.base {
-                if let Ok(b) = <[u8; 8]>::try_from(tb.as_slice()) {
-                    if mark_new(cx, tag, u64::from_be_bytes(b), 0)? {
-                        run.affected += 1;
+    let t = vector::touched(g, &src);
+    while run.level < 2 {
+        let gate = if run.level == 0 { t.put } else { t.removed };
+        if gate > run.base {
+            loop {
+                let after = (!run.cursor.is_empty()).then(|| run.cursor.clone());
+                let batch = if run.level == 0 {
+                    vector::metas_after(g, &src, after.as_deref(), SCAN)
+                } else {
+                    vector::removed_after(g, &src, after.as_deref(), SCAN)
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                for (tb, rev) in batch {
+                    if !cx.take()? {
+                        return Ok(false);
                     }
+                    if rev > run.base {
+                        if let Ok(b) = <[u8; 8]>::try_from(tb.as_slice()) {
+                            if mark_new(cx, tag, u64::from_be_bytes(b), 0)? {
+                                run.affected += 1;
+                            }
+                        }
+                    }
+                    run.cursor = tb;
                 }
             }
-            run.cursor = tb;
         }
+        run.level += 1;
+        run.cursor.clear();
     }
+    Ok(true)
 }
 
 /// Mark `id` in a set with `dist` unless it is there already.

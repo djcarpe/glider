@@ -1927,6 +1927,7 @@ fn embed(run: &mut Run) -> Result<(), String> {
                 .u("log_bytes", c.log)
                 .u("db_bytes_before", c.db_before)
                 .u("db_bytes_after", c.db_after)
+                .u("algorithm_memory", run.g.algorithm_memory())
                 .i("vectors", vectors)
                 .i("bytes", bytes),
         );

@@ -1598,7 +1598,7 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   file, a replica, an image, a restore), after a node, edge or adjacency
   changed or the source or target space was written by someone else, or
   after another run replaced it, the call answers `answered: false` with
-  reason `restart` (added to the fixed set) and no other column: an
+  reason `replaced` and no other column: an
   answer, which costs a block nothing, writes nothing, and says to call
   again without `after:`. A call without `after:` starts the run again
   (the previous run's scratch is removed); `restart:` is gone. One call
@@ -1633,15 +1633,17 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   number of vectors with `vector::put` in one transaction does, within 5%
   (`a_full_run_costs_the_database_what_putting_its_vectors_costs`; the log
   carries the vectors once, about 1.02 times their bytes). Each call writes
-  its scratch first and its run record last, and every scratch write is
-  one a redone call makes the same way, so a call that fails or is rolled
-  back costs nothing but work; a rolled-back call that had written vectors
-  leaves the log behind the run's record, and the next call says the run
-  must start again. The scratch is removed when a run finishes, is
-  refused, restarted or cancelled; a new run removes leftovers (under a
-  database file every directory not live for this graph object or not
-  named by the database; in the system temp directory this process's
-  directories that are not live, never another process's).
+  its run record busy before it writes anything and clears it as its
+  last act, so a call that fails (or is stopped) leaves its run busy and
+  the next call answers `replaced` (below, "After the independent
+  review"); a call rolled back after it ended leaves the log behind the
+  run's record, and the next call answers the same. The scratch is
+  removed when a run finishes, is refused, started again or cancelled,
+  and when its graph object is dropped; a new run removes leftovers
+  (under a database file every directory not live for this graph object
+  or not named by the database; in the system temp directory this
+  process's directories that are not live, and the runs of processes
+  Linux proves gone).
 - **Losing scratch loses only work.** The token of a run in progress is
   live, in the process, for the graph object that started it
   (`Graph::telemetry_id`). The database names the run (`r<space>`), so a
@@ -1657,7 +1659,11 @@ measured by `mfg-bench --only embed`; the user-facing description is in
 - **What stays in the keyspace, and why.** `r<space>`: the token of the
   run in progress, written when a run starts and removed when it ends
   (two small records a run, so that a copy of the database knows a run
-  was cut short); `d<space>`: the last finished run (the space's number
+  was cut short); `p<space>`: what an unfinished run has written (whether
+  it is an update, from which base, a digest of its arguments, where the
+  target stood after its last write), rewritten by each call that wrote
+  and removed when a run finishes; `T<space><key>`: the groups and keys an
+  unfinished pool run touched, removed likewise; `d<space>`: the last finished run (the space's number
   and creation and the position its result reflects), where updates
   start from; `m`/`M`: for `pool` by property (and by radius with
   `identity:`), which group each node was counted in and each group's
@@ -1668,6 +1674,72 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   `nothing_is_written_but_vector_spaces_and_deleted_nodes_take_their_vectors`
   compares the exported graph before and after every procedure, full and
   update).
+- **After the independent review (G11-fix-2).**
+  - *A space derived from a space sees every change to it.* An update
+    reads the source's vectors put after its base (their metadata) and,
+    new, the vectors removed after it: `vector::delete` (by an
+    application, another extension or an embed run) leaves a tombstone
+    `x<space><target>` with the position, removed when the target gets a
+    vector again or its node or edge is deleted (whose removal the
+    journal records, so a hook's removal leaves none); `vector::removed_after`
+    lists them. An embed run's own removals go through `delete`
+    (`delete_seen` is gone), so a chain of spaces updated on a schedule is
+    exact at every link: `chains_of_spaces_updated_in_pieces_are_full_runs_after_every_round`
+    (twelve spaces, every procedure from a supplied space and from embed
+    spaces of every kind, three links deep, sixteen seeds, ten rounds of
+    edge, label, property, delete, source put and source removal changes,
+    updates in pieces of 1, 3, 11, 29 and whole, each compared with a full
+    run) and the reviewer's case,
+    `a_vector_an_upstream_update_removed_is_gone_downstream`. Without the
+    tombstones the harness fails.
+  - *No update from what a cut-short run left.* A full run removes
+    `d<space>` in its first call, so until a run finishes an update
+    refuses ("a full run that did not finish"), or runs whole under
+    `otherwise: 'full'`. An update's own writes are redone by the next
+    update from the same base, and what a pool update touched is kept as
+    `T<space><key>` until a run finishes, so an update cut short and
+    started again recomputes the groups and keys it had moved:
+    `an_update_never_works_from_what_a_cut_short_run_left` cuts every
+    procedure, full and update, after every piece, cancelled or
+    abandoned, and requires a full run's bytes or (after a full run only)
+    a refusal. Without the `T` records it fails.
+  - *A failed call is a cut-short run.* The suspicion was right: a call
+    that fails after crossing a layer has overwritten, in its page
+    cache's write-backs, the slot the layer it resumes from reads.
+    Now a call marks its run record busy in scratch before it writes
+    anything and clears it as its last act; a run found busy answers
+    `replaced`. `a_failed_write_anywhere_in_a_run_costs_only_work` fails
+    every single write of runs in pieces in turn (through
+    `embed::fail_write_after`, hidden, for tests; every write to scratch
+    and to the database passes through one `fail_point`), with one page
+    of cache a file so write-backs happen mid-call, and requires each
+    space to end as a full run's; with the busy check removed it fails.
+  - *Groups are the engine's.* A property value's group key is its JSON
+    with whole numbers written without a fraction, so `1` and `1.0` share
+    a group and `1` and `'1'` do not, as `RETURN n.k, collect(...)`
+    groups them (`pool_groups_are_the_engines_own_groups`, against the
+    engine's aggregation over integers, floats, text, booleans, nested
+    lists and missing values).
+  - *An interrupted update starts again as an update.* `p<space>` records
+    what an unfinished run wrote (update or not, its base, a digest of its
+    arguments, and the target's put and removal positions after its last
+    write); a new update accepts writes to the target past the base when
+    they are exactly that unfinished update's
+    (`an_interrupted_update_starts_again_as_an_update`, after a
+    `replaced` answer and after a cancel), and still refuses anything
+    else (`a_target_written_by_something_else_still_refuses_an_update`).
+  - *Scratch goes with its graph object* (`Graph`'s drop calls
+    `scratch::graph_dropped`), the process's directory with it when
+    empty, and a later run removes what killed processes left where Linux
+    proves them gone, touching only `run-*` directories
+    (`scratch_does_not_outlive_its_graph_or_its_process`, with a child
+    process that aborts mid-run). Elsewhere, and across pid namespaces,
+    `docs/EXTENSIONS.md` says what can be left and how to clear it.
+  - *The reason.* `restart` is gone; a cursor that cannot be carried on is
+    `replaced`, the reason the slice beside this one adds for a cursor
+    whose keeping is gone: the caller does the same thing (ask again
+    without `after:`), so the two are one reason, whichever merges second
+    joins the descriptions.
 - **The first version** kept the working state in the keyspace. It was
   transactional for no reason: a run logged about seven times its
   vectors (2.09 GB for 311 MB of vectors at 1M), shipped them to
