@@ -18,7 +18,11 @@
 //! | `watermark` | the journal only: the committed revision the answer is complete up to; null otherwise |
 //!
 //! An empty answer is `answered: true, complete: true` with no other rows;
-//! a question that cannot be answered is `answered: false` with a reason.
+//! a question that cannot be answered is `answered: false` with a reason,
+//! and its table has *none of the procedure's own columns*: `slice` is its
+//! only column and the end row its only row ([`cannot`]). A caller that
+//! reads the procedure's columns by name and ignores the end row then
+//! fails to find them, instead of reading "nothing" as an empty answer.
 //! The two differ in the data, never only in a message. A bad argument is
 //! still an error. The message beside the table says the same in words;
 //! its wording is not part of the contract.
@@ -204,6 +208,16 @@ pub fn finish(r: &mut QueryResult, end: &End) {
     let mut last = vec![Value::Null; width];
     last.push(Value::Text(end.json()));
     r.rows.push(last);
+}
+
+/// The whole result of a question that cannot be answered: no column but
+/// `slice`, no row but the end row, and the message that says why.
+pub fn cannot(end: &End, message: Option<String>) -> QueryResult {
+    debug_assert!(!end.answered());
+    let mut r = QueryResult::table(Vec::new(), Vec::new());
+    r.message = message;
+    finish(&mut r, end);
+    r
 }
 
 /// A procedure's own rows (without the `slice` column) and what its end

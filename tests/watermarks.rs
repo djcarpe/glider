@@ -342,6 +342,22 @@ fn cannot_answer_is_data_with_a_reason_and_never_an_empty_answer() {
     assert_eq!(end.reason, Some(Reason::Cap));
     assert_eq!(end.oldest, Some(changes::oldest(&c).unwrap().0));
 
+    // A question that cannot be answered carries none of the procedure's
+    // own columns, so a caller that reads them by name and ignores the end
+    // row cannot take it for an empty answer.
+    let r = q(
+        &mut g,
+        &format!("CALL changes.since(revision: {installed})"),
+    );
+    assert_eq!(r.columns, [slices::COLUMN]);
+    assert_eq!(r.rows.len(), 1);
+    let top = g.revision();
+    let empty_r = q(&mut g, &format!("CALL changes.since(revision: {top})"));
+    assert!(
+        empty_r.columns.iter().any(|c| c == "kind"),
+        "an empty answer keeps its columns"
+    );
+
     // Restarting: a journal holding positions past the database's.
     let mut ahead_g = Graph::memory();
     q(&mut ahead_g, "CREATE EXTENSION changes");
@@ -644,4 +660,237 @@ fn every_procedure_answering_in_slices_ends_with_the_end_row_and_its_slices_make
             .collect();
         assert_eq!(marked, vec![whole.rows.len() - 1], "{call}");
     }
+}
+
+// ---------------------------------------------------------------- vector
+
+fn vq(g: &mut Graph, src: &str, params: &[(&str, Value)]) -> QueryResult {
+    let p: Vec<(String, Value)> = params
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    query::execute_with(g, src, &p).unwrap_or_else(|e| panic!("{src}: {e}"))
+}
+
+fn vput(g: &mut Graph, space: &str, ids: &[u64], v: &[f64]) {
+    let ids = Value::List(ids.iter().map(|&i| Value::Int(i as i64)).collect());
+    let one = Value::List(v.iter().map(|&x| Value::Float(x)).collect());
+    let n = match &ids {
+        Value::List(l) => l.len(),
+        _ => 0,
+    };
+    vq(
+        g,
+        &format!("CALL vector.put(space: '{space}', ids: $ids, vectors: $vs)"),
+        &[("ids", ids), ("vs", Value::List(vec![one; n]))],
+    );
+}
+
+/// A column of the one row of `vector.spaces()` for `space`.
+fn space_field(g: &mut Graph, space: &str, col: &str) -> Value {
+    let (rows, _) = split(&q(g, "CALL vector.spaces()"));
+    let r = q(g, "CALL vector.spaces()");
+    let at = r.columns.iter().position(|c| c == col).unwrap();
+    rows.iter()
+        .find(|row| row[0] == Value::Text(space.into()))
+        .map(|row| row[at].clone())
+        .unwrap()
+}
+
+/// Every revision column of the vector answers is at or below the
+/// committed revision, and no reason names a position past it.
+fn vector_positions_are_committed(g: &mut Graph, what: &str) {
+    let rev = g.revision();
+    let r = q(g, "CALL vector.spaces()");
+    let (rows, end) = split(&r);
+    assert!(end.complete_());
+    for c in ["created", "revision", "current_since"] {
+        let at = r.columns.iter().position(|x| x == c).unwrap();
+        for row in &rows {
+            if let Some(p) = row[at].as_i64() {
+                assert!(p as u64 <= rev, "{what}: spaces {c} {p} past {rev}");
+            }
+        }
+    }
+    for proc in [
+        "stale(space: 's', limit: 100)",
+        "get(space: 's', ids: [1, 2, 3])",
+    ] {
+        let r = q(g, &format!("CALL vector.{proc}"));
+        let (rows, _) = split(&r);
+        let at = r.columns.iter().position(|x| x == "revision").unwrap();
+        for row in &rows {
+            if let Some(p) = row[at].as_i64() {
+                assert!(
+                    p as u64 <= rev,
+                    "{what}: {proc} hands out {p} past {rev}: {row:?}"
+                );
+            }
+            for v in row {
+                if let Value::Text(t) = v {
+                    for word in t
+                        .split(|c: char| !c.is_ascii_digit())
+                        .filter(|w| !w.is_empty())
+                    {
+                        if t.contains(&format!("revision {word}")) {
+                            assert!(word.parse::<u64>().unwrap() <= rev, "{what}: {t}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn current(g: &mut Graph) -> String {
+    space_field(g, "s", "current").to_string()
+}
+
+/// The vector extension's claims through an open transaction, its
+/// rollback and later commits: staleness sees the transaction's own
+/// pending changes; whether the space is current is the committed claim,
+/// never `yes` while writes are pending; `vector.complete` inside a
+/// transaction that rolls back leaves no claim; and no position it hands
+/// out is past the committed revision.
+#[test]
+fn vector_claims_are_committed_ones_through_a_rollback() {
+    let mut g = Graph::memory();
+    q(&mut g, "CREATE EXTENSION changes");
+    q(&mut g, "CREATE EXTENSION vector");
+    q(
+        &mut g,
+        "CALL vector.create(space: 's', dims: 2, metric: 'cosine', of: 'node', labels: ['Doc'])",
+    );
+    for _ in 0..3 {
+        q(&mut g, "CREATE (:Doc)");
+    }
+    vput(&mut g, "s", &[1, 2, 3], &[1.0, 0.0]);
+    q(&mut g, "CALL vector.complete(space: 's')");
+    assert_eq!(current(&mut g), "yes");
+    let since0 = space_field(&mut g, "s", "current_since");
+    vector_positions_are_committed(&mut g, "committed");
+
+    g.begin().unwrap();
+    q(&mut g, "MATCH (n:Doc) WHERE id(n) = 1 SET n.x = 1");
+    // Staleness sees the pending change; the space is no longer `yes`.
+    let get = split(&q(&mut g, "CALL vector.get(space: 's', ids: [1])")).0;
+    assert_eq!(
+        get[0][3],
+        Value::Text("stale".into()),
+        "stale to the transaction that rewrote it"
+    );
+    assert_eq!(current(&mut g), "undetermined");
+    assert_eq!(
+        space_field(&mut g, "s", "current_since"),
+        since0,
+        "the committed claim"
+    );
+    let m = q(
+        &mut g,
+        "CALL vector.search(space: 's', vector: [1, 0], counts: true)",
+    )
+    .message
+    .unwrap();
+    assert!(
+        !m.contains("space current: yes") && m.contains("stale 1"),
+        "{m}"
+    );
+    vector_positions_are_committed(&mut g, "pending");
+    // Brought up to date and recorded complete inside the transaction.
+    vput(&mut g, "s", &[1], &[0.0, 1.0]);
+    let done = q(&mut g, "CALL vector.complete(space: 's')");
+    assert_eq!(done.rows[0][1], Value::Bool(true));
+    let msg = done.message.unwrap();
+    assert!(
+        !msg.contains("recorded at revision"),
+        "no revision for a pending claim: {msg}"
+    );
+    assert_ne!(current(&mut g), "yes", "never yes while writes are pending");
+    let m = q(&mut g, "CALL vector.search(space: 's', vector: [1, 0])")
+        .message
+        .unwrap();
+    assert!(!m.contains("space current: yes"), "{m}");
+    vector_positions_are_committed(&mut g, "pending, completed");
+
+    // Rolled back: the claim made inside is gone, the one before holds.
+    g.rollback().unwrap();
+    assert_eq!(current(&mut g), "yes");
+    assert_eq!(space_field(&mut g, "s", "current_since"), since0);
+    let get = split(&q(&mut g, "CALL vector.get(space: 's', ids: [1])")).0;
+    assert_eq!(get[0][3], Value::Text("fresh".into()));
+    assert_eq!(
+        get[0][1].as_i64().map(|p| p as u64 <= g.revision()),
+        Some(true)
+    );
+
+    // The same, committed: the claim made in the block holds after COMMIT.
+    g.begin().unwrap();
+    q(&mut g, "MATCH (n:Doc) WHERE id(n) = 2 SET n.x = 1");
+    vput(&mut g, "s", &[2], &[0.0, 1.0]);
+    q(&mut g, "CALL vector.complete(space: 's')");
+    g.commit().unwrap();
+    assert_eq!(current(&mut g), "yes");
+    vector_positions_are_committed(&mut g, "committed block");
+
+    // Overtaken: later commits past the positions the rolled-back work used.
+    q(&mut g, "MATCH (n:Doc) WHERE id(n) = 3 SET n.x = 1");
+    assert_eq!(current(&mut g), "undetermined");
+    let stale = split(&q(&mut g, "CALL vector.stale(space: 's')")).0;
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0][0], Value::Int(3));
+    let not = q(&mut g, "CALL vector.complete(space: 's')");
+    assert_eq!(not.rows[0][1], Value::Bool(false));
+    vput(&mut g, "s", &[3], &[1.0, 1.0]);
+    q(&mut g, "CALL vector.complete(space: 's')");
+    assert_eq!(current(&mut g), "yes");
+    vector_positions_are_committed(&mut g, "overtaken");
+}
+
+/// The vector procedures that answer in slices (`stale`, `spaces`) are
+/// followed from the data alone; those that answer one row an id or a
+/// bounded `top` (`get`, `hashes`, `confirm`, `search`, `similar`) end with
+/// a complete end row and stay within the row limit.
+#[test]
+fn vector_answers_end_with_the_end_row() {
+    let mut g = Graph::memory();
+    q(&mut g, "CREATE EXTENSION changes");
+    q(&mut g, "CREATE EXTENSION vector");
+    for name in ["a", "b", "c", "s"] {
+        q(
+            &mut g,
+            &format!("CALL vector.create(space: '{name}', dims: 2, of: 'node', labels: ['Doc'])"),
+        );
+    }
+    for _ in 0..9 {
+        q(&mut g, "CREATE (:Doc)");
+    }
+    vput(&mut g, "s", &[1, 2, 3, 4, 5, 6], &[1.0, 0.0]);
+    q(&mut g, "MATCH (n:Doc) SET n.x = 1");
+    for (call, args) in [("vector.stale", "space: 's'"), ("vector.spaces", "")] {
+        let whole = split(&q(&mut g, &format!("CALL {call}({args})"))).0;
+        let (pieces, last, calls) = follow(&mut g, call, args, 2);
+        assert_eq!(pieces, whole, "{call}");
+        assert!(last.complete_() && calls > 1, "{call}: {calls} calls");
+    }
+    for call in [
+        "vector.get(space: 's', ids: [1, 2, 9])",
+        "vector.hashes(space: 's', ids: [1, 2, 9])",
+        "vector.confirm(space: 's', ids: [1, 9], hashes: ['h', 'h'])",
+        "vector.search(space: 's', vector: [1, 0], top: 9999)",
+        "vector.similar(space: 's', id: 1, top: 3)",
+    ] {
+        let (_, end) = split(&q(&mut g, &format!("CALL {call}")));
+        assert!(end.complete_(), "{call}");
+    }
+    assert!(query::execute(
+        &mut g,
+        "CALL vector.search(space: 's', vector: [1, 0], top: 10000)"
+    )
+    .is_err());
+    let many: Vec<String> = (0..10_000).map(|i| i.to_string()).collect();
+    assert!(query::execute(
+        &mut g,
+        &format!("CALL vector.get(space: 's', ids: [{}])", many.join(","))
+    )
+    .is_err());
 }

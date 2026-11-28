@@ -105,10 +105,22 @@ functions work in any expression as `<extension>.<function>(...)`.
 
 ### Answers in slices
 
+> **Read the end row.** Before this, `changes.since` failed the statement
+> when it could not answer for a revision. It now succeeds and says so in
+> its end row (`answered: false`). A caller that reads only rows and
+> columns and never the end row must change: such a result has **no
+> column but `slice`** and no row but the end row, so a caller that looks
+> up `revision`, `kind`, `id` or `change` by name finds no such column
+> rather than an empty list; and every answer, empty or not, ends with the
+> end row, a row of nulls in the procedure's own columns. The end row is
+> the contract; the message is not.
+
 A procedure that answers a piece at a time (`changes.since`, `check.run`,
-and `structure.colors`, `classes`, `read`, `templates`, `paths` and `plan`)
-gives the facts a caller needs to go on as data, in one shape for all of
-them. This is part of the contract; the message beside the table says the
+`structure.colors`, `classes`, `read`, `templates`, `paths` and `plan`,
+and `vector.stale` and `vector.spaces`) gives the facts a caller needs to
+go on as data, in one shape for all of them. Procedures that answer one
+row an id or a bounded `top` (`vector.get`, `hashes`, `confirm`,
+`search`, `similar`) end with the same end row, always complete. This is part of the contract; the message beside the table says the
 same in words, but its wording is not, and may change.
 
 - The table has the procedure's own columns and then one more, `slice`.
@@ -132,8 +144,9 @@ same in words, but its wording is not, and may change.
   ```
 
 - A call returns at most 10,000 rows, the end row included.
-- An empty answer (`answered: true, complete: true`, no other rows) and a
-  question that cannot be answered (`answered: false` with a reason) differ
+- An empty answer (`answered: true, complete: true`, the procedure's
+  columns and no other rows) and a question that cannot be answered
+  (`answered: false` with a reason, and `slice` the only column) differ
   in the data. "Cannot answer" is an answer, not an error: it does not fail
   the statement, so inside `BEGIN ... COMMIT` or a `begin()` block it costs
   nothing. A bad argument is still an error.
@@ -159,8 +172,9 @@ same in words, but its wording is not, and may change.
 
 **Positions handed out are committed ones.** A watermark, a cursor's
 watermark and a kept colouring's or dictionary's `revision` are never past
-the committed revision, so a rollback cannot take one back and leave a
-caller ahead of the database. Inside an open transaction, `changes.since`
+the committed revision (and nor are a vector's `revision` and a space's
+`created`, `revision` and `current_since`), so a rollback cannot take one
+back and leave a caller ahead of the database. Inside an open transaction, `changes.since`
 and `changes.status` answer about the committed journal: pending changes
 are not listed, and the watermark is the committed revision. A colouring
 or dictionary kept by the open transaction says the committed revision.
@@ -875,6 +889,12 @@ CALL vector.get(space: "text", ids: [12])     CALL vector.delete(space: "text", 
 CALL vector.spaces()                          CALL vector.drop(space: "text")
 ```
 
+Every answer but those of `create`, `put`, `delete`, `drop` and
+`complete` ends with the end row ("Answers in slices", above): `stale`
+and `spaces` (`limit:`, `after:` set to the end row's `next`) in slices;
+`get`, `hashes` and `confirm` (at most 9,999 ids a call) and `search` and
+`similar` (`top:` at most 9,999) whole.
+
 **A space** is made once with everything that decides whether two vectors
 may be compared and where they came from: `dims`, `metric` (`cosine`,
 `dot` or `l2`; default `cosine`), `normalized` (store unit vectors; a put
@@ -939,7 +959,16 @@ nothing. Run it after bringing a space up to date. Questions (`search`,
 `similar`, `spaces`, `stale`, `get`, `hashes`) never write. `vector.spaces()` shows
 `current` and `current_since` for every space, and the counts with
 `counts: true`. `vector.stale` lists them, in slices (`limit:`, then
-`after:` as its message says), with why. Install `changes` before putting
+`after:` set to the end row's `next`), with why.
+
+**Inside a transaction.** A vector whose node or edge the open
+transaction has changed is `stale` to that transaction: staleness sees its
+own pending writes. Whether the space is current is the committed claim,
+and never `yes` while the transaction has pending writes: `undetermined`
+if it was recorded complete before, `unknown` if not. `vector.complete`
+inside a transaction with pending writes records the space complete as
+that transaction sees it, gives no revision for it, and the record goes
+with a rollback; once committed, searches can say `yes` again. Install `changes` before putting
 vectors: a vector put before the journal existed stays unknown until it is
 put again. The usual round: `vector.stale`, recompute those ids'
 sources' hashes, `vector.hashes` to see which differ, put those again with

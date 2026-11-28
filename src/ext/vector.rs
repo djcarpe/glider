@@ -73,6 +73,15 @@
 //! the record when it says `yes`, and counts otherwise). No question
 //! (search, similar, spaces, stale, get, hashes) writes anything.
 //!
+//! **Inside an open transaction** (G18). Staleness is judged as that
+//! transaction sees the journal, its own pending changes included.
+//! Whether a space is current is the committed claim: the record as the
+//! last commit left it, and never `yes` while writes are pending. No
+//! position past the committed revision leaves in a column or a reason.
+//! `stale` and `spaces` answer in slices, and they, `get`, `hashes`,
+//! `confirm`, `search` and `similar` end with the end row of
+//! [`super::slices`].
+//!
 //! Every loop over vectors passes through [`step`], the one place the
 //! statement budget (slice G2) is to be counted.
 
@@ -80,6 +89,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
 use super::changes::{self, Kind};
+use super::slices::{self, End};
 use super::{Args, BulkWrite, EdgeImage, Extension, NodeImage, Spec};
 use crate::graph::{Error, Graph, Result};
 use crate::query::QueryResult;
@@ -970,9 +980,9 @@ impl Judge {
     pub fn new(g: &Graph, s: &Space) -> Judge {
         let now = g.log_end();
         let st = stats(g, s);
-        let floor = changes::oldest(g)
-            .map(|(f, _)| f)
-            .filter(|&f| changes::answers(g, f));
+        // Judged as the open transaction sees the journal: its own pending
+        // changes make a vector stale to it, and a floor it raised counts.
+        let floor = changes::open_floor(g);
         Judge {
             now,
             kinds: s.kinds(),
@@ -985,6 +995,7 @@ impl Judge {
     /// The state of the vector for `target` written at `rev`, and why.
     pub fn judge(&self, g: &Graph, target: &[u8], rev: u64) -> (Fresh, String) {
         let now = self.now;
+        let at = |p: u64| said(g, p);
         if rev > now || self.space_past {
             return (
                 Fresh::Stale,
@@ -1000,7 +1011,11 @@ impl Judge {
         if rev < floor {
             return (
                 Fresh::Unknown,
-                format!("written at revision {rev}, before the change journal's floor {floor}; put it again"),
+                format!(
+                    "written at {}, before the change journal's floor at {}; put it again",
+                    at(rev),
+                    at(floor)
+                ),
             );
         }
         if !self.kinds.is_empty() {
@@ -1017,7 +1032,7 @@ impl Judge {
                     Some(e) if e.revision > rev => {
                         return (
                             Fresh::Stale,
-                            format!("its {} changed at revision {} after the vector was written at {rev}", kind.name(), e.revision),
+                            format!("its {} changed at {} after the vector was written at {}", kind.name(), at(e.revision), at(rev)),
                         )
                     }
                     Some(_) => {}
@@ -1031,7 +1046,7 @@ impl Judge {
                 Some(n) if n <= rev => (Fresh::Fresh, String::new()),
                 Some(n) => (
                     Fresh::Unknown,
-                    format!("the graph changed at revision {n} after it was written at {rev}, and the engine cannot tell what a key's vector was made from"),
+                    format!("the graph changed at {} after it was written at {}, and the engine cannot tell what a key's vector was made from", at(n), at(rev)),
                 ),
                 None => (
                     Fresh::Unknown,
@@ -1042,24 +1057,28 @@ impl Judge {
     }
 }
 
-/// The newest revision of any node or edge change after `floor` (`floor`
-/// itself when none), or None when the journal cannot say. Reads every
-/// node and edge entry once.
+/// The newest position of any node or edge change after `floor` (`floor`
+/// itself when none), as the open transaction sees the journal, or None
+/// when the journal cannot say. Reads every node and edge entry once.
 fn newest_change(g: &Graph, floor: u64) -> Option<u64> {
-    let mut newest = floor;
-    let mut after = None;
-    loop {
-        let (list, more) =
-            changes::since(g, floor, &[Kind::Node, Kind::Edge], after, MAX_ROWS).ok()?;
-        step(list.len() as u64).ok()?;
-        for e in &list {
-            newest = newest.max(e.revision);
-        }
-        match (more, list.last()) {
-            (true, Some(e)) => after = Some((e.kind, e.id)),
-            _ => return Some(newest),
-        }
+    changes::newest_open(g, floor, &[Kind::Node, Kind::Edge])
+}
+
+/// A position as it is said to a caller: a revision when it is at or below
+/// the committed one, and otherwise (a position of the open transaction,
+/// which a rollback takes back) said to be one, with no number.
+fn said(g: &Graph, p: u64) -> String {
+    if p <= g.revision() {
+        format!("revision {p}")
+    } else {
+        "a position of the open transaction".into()
     }
+}
+
+/// A position as a column gives it to a caller: never past the committed
+/// revision (as `structure`'s kept records).
+fn shown_at(g: &Graph, p: u64) -> u64 {
+    p.min(g.revision())
 }
 
 /// How a space's vectors stand against their sources.
@@ -1260,7 +1279,15 @@ fn establish(g: &mut Graph, s: &Space, at: u64) -> Result<()> {
 }
 
 fn mark(g: &Graph, s: &Space) -> Option<(u64, u64)> {
-    let v = g.ext_get(NS, &mark_key(s.sid))?;
+    mark_in(g.ext_get(NS, &mark_key(s.sid))?)
+}
+
+/// The completeness record as the last commit left it.
+fn mark_committed(g: &Graph, s: &Space) -> Option<(u64, u64)> {
+    mark_in(g.ext_get_committed(NS, &mark_key(s.sid))?)
+}
+
+fn mark_in(v: Vec<u8>) -> Option<(u64, u64)> {
     (v.len() == 16).then(|| {
         (
             u64::from_be_bytes(v[..8].try_into().unwrap()),
@@ -1276,7 +1303,25 @@ fn mark(g: &Graph, s: &Space) -> Option<(u64, u64)> {
 /// whose positions (or the space's) lie past the database's.
 pub fn current(g: &Graph, s: &Space) -> Result<Current> {
     let unknown = |why: &str| Ok(Current::Unknown { why: why.into() });
-    let Some((since, end)) = mark(g, s) else {
+    // Inside a transaction with pending writes the claim is the committed
+    // one, and never `yes`: the pending writes may touch the space, and a
+    // record they wrote goes with a rollback.
+    let committed = mark_committed(g, s);
+    if g.log_end() > g.revision() {
+        return match committed {
+            Some((since, end)) if since <= end && end <= g.revision() => {
+                Ok(Current::Undetermined { since })
+            }
+            Some(_) => {
+                unknown("its records lie past this database's position, so they cannot be trusted")
+            }
+            None if mark(g, s).is_some() => unknown(
+                "recorded complete only by the open transaction, which holds once that commits",
+            ),
+            None => unknown("not recorded complete since the space last lost a vector or was made"),
+        };
+    }
+    let Some((since, end)) = committed else {
         return unknown("not recorded complete since the space last lost a vector or was made");
     };
     let now = g.log_end();
@@ -1723,8 +1768,20 @@ fn opt_value(s: &Option<String>) -> Value {
 
 fn spaces_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let counts = a.bool("counts", false);
-    let mut rows = Vec::new();
-    for s in spaces(g) {
+    let limit = a.usize("limit", MAX_ANSWERED).clamp(1, MAX_ANSWERED);
+    let after = a.str("after");
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut next = None;
+    // By name, the order spaces() gives.
+    for s in spaces(g).into_iter().filter(|s| {
+        after
+            .as_ref()
+            .map_or(true, |a| s.name.as_str() > a.as_str())
+    }) {
+        if rows.len() == limit {
+            next = rows.last().and_then(|r| r.first().cloned());
+            break;
+        }
         let cur = current(g, &s)?;
         let mut tallied = [Value::Null, Value::Null, Value::Null];
         if counts {
@@ -1750,10 +1807,10 @@ fn spaces_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             opt_value(&s.model_version),
             Value::Text(s.code.clone()),
             opt_value(&s.at),
-            Value::Int(s.created as i64),
+            Value::Int(shown_at(g, s.created) as i64),
             Value::Int(st.count as i64),
             Value::Int(st.bytes as i64),
-            Value::Int(st.changed as i64),
+            Value::Int(shown_at(g, st.changed) as i64),
             Value::Text(cur.name().into()),
             cur.since().map_or(Value::Null, |v| Value::Int(v as i64)),
         ];
@@ -1785,7 +1842,14 @@ fn spaces_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         "unknown",
     ];
     let mut r = QueryResult::table(cols.iter().map(|c| c.to_string()).collect(), rows);
-    r.message = Some(format!("at revision {}", g.revision()));
+    r.message = Some(match &next {
+        Some(n) => format!(
+            "at revision {}; more: continue with after: {n}",
+            g.revision()
+        ),
+        None => format!("at revision {}", g.revision()),
+    });
+    slices::finish(&mut r, &End::more(next));
     Ok(r)
 }
 
@@ -1930,7 +1994,7 @@ fn put_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
 
 fn confirm_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let s = space_or_err(g, &name_arg(a)?)?;
-    let targets = targets_arg(a, &s, false)?;
+    let targets = answered_targets(a, &s)?;
     if a.get("vectors").is_some() {
         return Err(Error::Msg(
             "confirm takes ids and hashes, no vectors; to store vectors, CALL vector.put".into(),
@@ -1967,6 +2031,7 @@ fn confirm_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         r.rows.len()
     ));
     r.touched = n as usize;
+    slices::finish(&mut r, &End::complete());
     Ok(r)
 }
 
@@ -1974,9 +2039,24 @@ fn target_col(s: &Space) -> String {
     if s.of == Of::Key { "key" } else { "id" }.into()
 }
 
+/// Ids a call that answers one row an id takes at most, and the most
+/// `top`: one of the [`MAX_ROWS`] a call returns is the end row.
+const MAX_ANSWERED: usize = MAX_ROWS - 1;
+
+fn answered_targets(a: &Args, s: &Space) -> Result<Vec<Target>> {
+    let t = targets_arg(a, s, false)?;
+    if t.len() > MAX_ANSWERED {
+        return Err(Error::Msg(format!(
+            "{} ids in one call; give at most {MAX_ANSWERED}, one row each beside the end row",
+            t.len()
+        )));
+    }
+    Ok(t)
+}
+
 fn get_proc(g: &mut Graph, a: &Args, with_vector: bool) -> Result<QueryResult> {
     let s = space_or_err(g, &name_arg(a)?)?;
-    let targets = targets_arg(a, &s, false)?;
+    let targets = answered_targets(a, &s)?;
     let judge = Judge::new(g, &s);
     let mut rows = Vec::new();
     for t in targets {
@@ -1994,7 +2074,7 @@ fn get_proc(g: &mut Graph, a: &Args, with_vector: bool) -> Result<QueryResult> {
                 }
             }
             Some(m) => {
-                row.push(Value::Int(m.revision as i64));
+                row.push(Value::Int(shown_at(g, m.revision) as i64));
                 row.push(opt_value(&m.hash));
                 row.push(Value::Text(judge.judge(g, &tb, m.revision).0.name().into()));
                 if with_vector {
@@ -2023,6 +2103,7 @@ fn get_proc(g: &mut Graph, a: &Args, with_vector: bool) -> Result<QueryResult> {
     }
     let mut r = QueryResult::table(cols, rows);
     r.message = Some(format!("at revision {}", g.revision()));
+    slices::finish(&mut r, &End::complete());
     Ok(r)
 }
 
@@ -2052,8 +2133,10 @@ fn fresh_arg(a: &Args) -> Result<Freshness> {
 
 fn search_opts(a: &Args) -> Result<Search> {
     let top = a.usize("top", 10);
-    if top > MAX_ROWS {
-        return Err(Error::Msg(format!("top: at most {MAX_ROWS}")));
+    if top > MAX_ANSWERED {
+        return Err(Error::Msg(format!(
+            "top: at most {MAX_ANSWERED}, one row each beside the end row"
+        )));
     }
     let min_score = match a.get("min_score") {
         None | Some(Value::Null) => None,
@@ -2153,6 +2236,7 @@ fn search_result(
         from_note,
         g.revision()
     ));
+    slices::finish(&mut r, &End::complete());
     Ok(r)
 }
 
@@ -2282,10 +2366,20 @@ fn complete_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     if t.clean() {
         establish(g, &s, at)?;
         r.touched = 1;
-        r.message = Some(format!(
-            "space '{}' is complete: recorded at revision {at}; searches report it current until something it follows changes",
-            s.name
-        ));
+        // A count that saw the open transaction's pending writes makes a
+        // claim of that transaction's, which goes with its rollback: no
+        // revision is given for it.
+        r.message = Some(if at <= g.revision() {
+            format!(
+                "space '{}' is complete: recorded at revision {at}; searches report it current until something it follows changes",
+                s.name
+            )
+        } else {
+            format!(
+                "space '{}' is complete as the open transaction sees it: recorded in that transaction, which has pending writes, so the record holds only once it commits and goes with a rollback; until then searches report the space undetermined or unknown",
+                s.name
+            )
+        });
     } else {
         r.message = Some(format!(
             "space '{}' is not complete ({}); nothing recorded. CALL vector.stale(space: '{}') lists what to put again",
@@ -2299,7 +2393,7 @@ fn complete_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
 
 fn stale_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let s = space_or_err(g, &name_arg(a)?)?;
-    let limit = a.usize("limit", 1_000).clamp(1, MAX_ROWS);
+    let limit = a.usize("limit", 1_000).clamp(1, MAX_ANSWERED);
     let cursor = cursor_arg(a)?;
     let judge = Judge::new(g, &s);
     let mut rows: Vec<Vec<Value>> = Vec::new();
@@ -2319,7 +2413,7 @@ fn stale_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
                 rows.push(vec![
                     t,
                     Value::Text(f.name().into()),
-                    Value::Int(rev as i64),
+                    Value::Int(shown_at(g, rev) as i64),
                     Value::Text(why),
                 ]);
             }
@@ -2364,6 +2458,7 @@ fn stale_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         ],
         rows,
     );
+    let end = End::more(next.clone().map(Value::Text));
     r.message = Some(match next {
         Some(c) => format!(
             "{} rows from {looked} looked at; more may follow: continue with after: \"{c}\"; at revision {}",
@@ -2376,6 +2471,7 @@ fn stale_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             g.revision()
         ),
     });
+    slices::finish(&mut r, &end);
     Ok(r)
 }
 

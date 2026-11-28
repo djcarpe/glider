@@ -798,6 +798,44 @@ pub fn changed(g: &Graph, since: u64, kind: Kind, ids: &[u64]) -> Option<Vec<boo
     Some(out)
 }
 
+/// The journal's floor as the open transaction sees it (a `release`, a
+/// cap or a `CLEAR` in that transaction included), when it can answer in
+/// that view; None when it is not installed or cannot answer. For judging
+/// positions recorded inside the database by what the open transaction
+/// sees; not a position to hand a caller ([`oldest`] is that).
+pub fn open_floor(g: &Graph) -> Option<u64> {
+    let s = state_of(g)?;
+    refusal(g, s.floor, View::Open).is_none().then_some(s.floor)
+}
+
+/// The newest position of an entry of `kinds` after `since`, as the open
+/// transaction sees it (`since` itself when there is none); None when the
+/// journal cannot answer for `since` in that view, an entry does not
+/// decode, or one lies past the log's end. Reads every entry of the kinds.
+/// For judging, like [`changed_any`]; it hands out no position.
+pub fn newest_open(g: &Graph, since: u64, kinds: &[Kind]) -> Option<u64> {
+    if refusal(g, since, View::Open).is_some() {
+        return None;
+    }
+    let now = g.log_end();
+    let (mut newest, mut ok, mut looked) = (since, true, 0u64);
+    walk(g, kinds, None, &mut |_, e| {
+        looked += 1;
+        match e {
+            Some(e) if e.revision <= now => {
+                newest = newest.max(e.revision);
+                true
+            }
+            _ => {
+                ok = false;
+                false
+            }
+        }
+    });
+    step(looked).ok()?;
+    ok.then_some(newest)
+}
+
 /// Whether anything of `kind` changed after position `since`, as the open
 /// transaction sees it; None when the journal is not installed or cannot
 /// answer for `since`. Scans the entries of the kind until it finds one.
@@ -1374,10 +1412,7 @@ fn since_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let (answer, why) = answer_text(g, r, &kinds, after, limit)?;
     let (list, next, watermark, oldest) = match answer {
         Answer::Cannot { reason, oldest } => {
-            let mut out = QueryResult::table(columns, Vec::new());
-            out.message = why;
-            slices::finish(&mut out, &End::cannot(reason, oldest));
-            return Ok(out);
+            return Ok(slices::cannot(&End::cannot(reason, oldest), why));
         }
         Answer::Changes {
             entries,
