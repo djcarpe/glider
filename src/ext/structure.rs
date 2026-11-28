@@ -71,8 +71,8 @@
 //! a slice of a colouring computed in the call bounds what it returns, not
 //! what it reads; a kept colouring is read in true slices.
 //!
-//! Every loop over nodes or edges passes through [`step`], the one place
-//! the statement budget (slice G2) is to be counted.
+//! Every loop over nodes or edges passes through [`step`], which counts it
+//! against the statement budget.
 
 mod notation;
 mod paths;

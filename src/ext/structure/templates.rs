@@ -367,7 +367,7 @@ impl Forest {
         let n = g.node_count();
         let mut ids = StateVec::new(n, 0u64);
         let mut len = 0usize;
-        g.scan_nodes(None, 0, usize::MAX, &mut |id| {
+        g.scan_nodes_polled(None, 0, usize::MAX, &mut |id| {
             if len == n {
                 return false;
             }
@@ -380,7 +380,7 @@ impl Forest {
         for v in 0..len {
             let id = ids.get(v);
             let (mut count, mut other) = (0u32, NONE);
-            g.for_each_adj(id, h.back(), None, |a| {
+            g.for_each_adj_polled(id, h.back(), None, |a| {
                 if h.followed(a.etype) {
                     count += 1;
                     other = a.other;
@@ -458,7 +458,7 @@ impl Forest {
             let v = v as usize;
             let id = f.ids.get(v);
             let mut kids: Vec<(u64, u64, u32)> = Vec::new();
-            g.for_each_adj(id, h.dir, None, |a| {
+            g.for_each_adj_polled(id, h.dir, None, |a| {
                 if h.followed(a.etype) && a.other != id {
                     kids.push((a.other, a.edge, a.etype));
                 }
@@ -532,7 +532,7 @@ impl Forest {
                 )));
             }
             let mut kids = Vec::new();
-            g.for_each_adj(v, h.dir, None, |a| {
+            g.for_each_adj_polled(v, h.dir, None, |a| {
                 if h.followed(a.etype) && a.other != v && a.other != root {
                     kids.push((a.other, a.edge, a.etype));
                 }
@@ -822,7 +822,7 @@ fn ordered(
             )));
         }
         let mut found: Vec<(u64, u32)> = Vec::new();
-        g.for_each_adj(v, h.dir, None, |a| {
+        g.for_each_adj_polled(v, h.dir, None, |a| {
             if h.followed(a.etype) && a.other != v {
                 found.push((a.other, a.etype));
             }
@@ -873,7 +873,7 @@ pub fn walk(g: &Graph, f: &mut Forest, h: &Hier, root: u64) -> Result<Inst> {
     for p in 0..ids.len() {
         let id = ids[p];
         let mut adj = Vec::new();
-        g.for_each_adj(id, Dir::Out, None, |a| adj.push(a));
+        g.for_each_adj_polled(id, Dir::Out, None, |a| adj.push(a));
         step(adj.len() as u64)?;
         for a in adj {
             let followed = h.followed(a.etype);

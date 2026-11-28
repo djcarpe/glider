@@ -82,8 +82,8 @@
 //! `confirm`, `search` and `similar` end with the end row of
 //! [`super::slices`].
 //!
-//! Every loop over vectors passes through [`step`], the one place the
-//! statement budget (slice G2) is to be counted.
+//! Every loop over vectors passes through [`step`], which counts it
+//! against the statement budget.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -641,11 +641,11 @@ impl Meta {
     }
 }
 
-/// G2 (statement budgets): one statement step per vector looked at goes
-/// here, the only place this extension's loops count.
+/// One statement step per vector looked at ([`crate::meter`]): the only
+/// place this extension's loops count.
 #[inline]
-fn step(_n: u64) -> Result<()> {
-    Ok(())
+fn step(n: u64) -> Result<()> {
+    crate::meter::steps(n)
 }
 
 fn def_key(name: &str) -> Vec<u8> {
@@ -799,6 +799,8 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
     let mut seen = std::collections::BTreeSet::new();
     let mut plan: Vec<(Vec<u8>, Vec<u8>, Option<String>)> = Vec::new();
     for it in items {
+        // one vector looked at
+        step(1)?;
         let what = it.target.show(s.of);
         match (&it.target, s.of) {
             (Target::Key(k), Of::Key) if k.is_empty() || k.len() > MAX_KEY => {
@@ -887,6 +889,7 @@ pub fn delete(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
     let mut dels = Vec::new();
     let mut n = 0;
     for t in targets {
+        step(1)?;
         let tb = t.bytes();
         let mk = rec_key(b'm', s.sid, &tb);
         let Some(old) = g.ext_get(NS, &mk) else {
