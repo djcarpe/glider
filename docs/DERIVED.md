@@ -1714,12 +1714,19 @@ measured by `mfg-bench --only embed`; the user-facing description is in
     and to the database passes through one `fail_point`), with one page
     of cache a file so write-backs happen mid-call, and requires each
     space to end as a full run's; with the busy check removed it fails.
-  - *Groups are the engine's.* A property value's group key is its JSON
-    with whole numbers written without a fraction, so `1` and `1.0` share
-    a group and `1` and `'1'` do not, as `RETURN n.k, collect(...)`
-    groups them (`pool_groups_are_the_engines_own_groups`, against the
-    engine's aggregation over integers, floats, text, booleans, nested
-    lists and missing values).
+  - *Groups go by exact value* (decided at the second review: the
+    engine's integer-against-float equality past 2^53 rounds the integer
+    and is not transitive, so it cannot be the reference for a kept
+    artifact). A property value's group key is its JSON with a float that
+    holds a whole number an integer can hold written as that integer, any
+    other float as its shortest decimal, NaN as `NaN`: `1` and `1.0` share
+    a group, `1` and `'1'` do not, 9007199254740992 and
+    9007199254740992.0 share one and 9007199254740993 is apart from both
+    (`pool_groups_go_by_exact_value_at_the_edges`: both sides of 2^53, the
+    ends of the integer range, 2^60 against the integer its shortest
+    decimal prints, -0, NaN, infinity, nested lists; and
+    `pool_groups_are_the_engines_own_groups` against the engine's own
+    grouping wherever its equality is exact).
   - *An interrupted update starts again as an update.* `p<space>` records
     what an unfinished run wrote (update or not, its base, a digest of its
     arguments, and the target's put and removal positions after its last
@@ -1730,11 +1737,46 @@ measured by `mfg-bench --only embed`; the user-facing description is in
     else (`a_target_written_by_something_else_still_refuses_an_update`).
   - *Scratch goes with its graph object* (`Graph`'s drop calls
     `scratch::graph_dropped`), the process's directory with it when
-    empty, and a later run removes what killed processes left where Linux
-    proves them gone, touching only `run-*` directories
-    (`scratch_does_not_outlive_its_graph_or_its_process`, with a child
-    process that aborts mid-run). Elsewhere, and across pid namespaces,
-    `docs/EXTENSIONS.md` says what can be left and how to clear it.
+    empty. No process removes another's scratch (decided at the second
+    review: a sweep that took absence from `/proc` as proof removed a
+    live run's scratch from another pid namespace): what a killed process
+    left stays, and `docs/EXTENSIONS.md` says how large it gets and how an
+    application points scratch elsewhere and clears it
+    (`scratch_does_not_outlive_its_graph_or_its_process`: a child process
+    that aborts mid-run leaves its scratch, a later run does not touch
+    it, and a run in another pid namespace under `unshare -Urpf
+    --mount-proc` leaves this process's live run able to carry on; the
+    namespace part is skipped, saying so, where `unshare` is missing).
+  - *Tombstones only where they can be read, and counted.* Only spaces
+    of nodes keep tombstones, since only they can be a source; a node's
+    tombstone goes when it gets a vector again or is deleted, so a space
+    holds at most one a node of the graph. The space's `Stats` count them
+    (`tombstones` in `vector.spaces()`, their bytes in `bytes`), `check.run`
+    compares the count, and a put into a space without tombstones looks
+    nothing up for them
+    (`tombstones_exist_only_where_they_can_be_read_and_are_counted`, the
+    reviewer's churn over a radius and a property pool and a propagated
+    space; `tombstones_survive_an_image_a_replica_and_recovery`).
+    `vector.put` of 100,000 vectors of 64 dimensions, one call per 1,000,
+    pinned to one core, nine alternating runs, median ns a vector, against
+    the code before tombstones and a control of the head against itself:
+    a space of keys 2,786 before, 2,852 now, control 2,882; a space of
+    nodes 2,870 before, 2,870 now, control 2,733. The control moves up to
+    5%, so no difference shows above it.
+  - *A dropped space leaves nothing.* Every `embed` call first removes
+    what is kept for spaces that are gone (`d`, `p`, `r` by name, checked
+    against the space's number and creation; `m`, `M`, `T` by number,
+    found by skipping from one number to the next), and the extension's
+    `check` names them as `orphan` until then
+    (`a_dropped_space_leaves_nothing`, dropped, and dropped and made
+    again).
+  - *A call that fails before it writes costs nothing.* The busy mark is
+    written just before the call's first write to its scratch, so a bad
+    argument, a refusal or a failure at the call's first write leaves the
+    run as it was (`a_call_that_fails_before_writing_costs_nothing`). A
+    call can end its piece early, at the last record handled, the way
+    `limit:` does: `Cx::take` returns false, the phase saves its cursor,
+    the call flushes and returns `next`. A budget will use the same exit.
   - *The reason.* `restart` is gone; a cursor that cannot be carried on is
     `replaced`, the reason the slice beside this one adds for a cursor
     whose keeping is gone: the caller does the same thing (ask again

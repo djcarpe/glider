@@ -942,7 +942,11 @@ edge at the node is added, removed or changed), `labels`
 supply; the engine records none). It cannot be changed: a different
 definition under the same name is refused, so drop the space and make it
 again. `vector.spaces()` lists every space with its definition, how many
-vectors it holds, their bytes and the revision it last changed at.
+vectors it holds, their bytes (tombstones included) and the revision it
+last changed at, and the number of tombstones it keeps (`tombstones`: in a
+space of nodes, one for each node whose vector was removed with
+`vector.delete` and that has none since, for what is derived from it to
+find).
 
 **Putting vectors.** `ids:` (node or edge ids, or `n12` / `e12` handles)
 or, in a key space, `keys:`, with one vector each and optionally one source
@@ -1099,10 +1103,16 @@ CALL vector.complete(space: "shape")                           then record the s
   `labels:` and the nodes within `radius:` (1) followed hops of it, key
   `around:<id>` (or `around:<identity value>` with `identity:`; `prefix:`
   changes `around`); `by: "property"`, the nodes sharing a value of
-  `key:`, key `<property>=<value>` with the value written as JSON and a
-  whole number without a fraction (`k=1`, `k="1"`, `k=[1,2]`, `k=true`),
-  so that the groups are exactly the engine's own (`1` and `1.0` are one
-  group, `1` and `'1'` two; nodes without the property are in none);
+  `key:`, key `<property>=<value>` with the value written as JSON, a
+  float holding a whole number an integer can hold written as that
+  integer, any other float as its shortest decimal and NaN as `NaN`
+  (`k=1`, `k="1"`, `k=[1,2]`, `k=true`; nodes without the property are in
+  none). Groups go by exact value: two numbers share a group exactly when
+  they are the same number, whichever type carries it, which is the
+  engine's own grouping wherever its equality is exact; past 2^53 the
+  engine compares an integer with a float after rounding the integer (so
+  9007199254740993 equals 9007199254740992.0 to it), and there a pool
+  keeps them apart;
   `by: "graph"`, every node (of
   `labels:`), key `graph`. A radius group above `max_members:` (100,000)
   is refused.
@@ -1156,7 +1166,10 @@ source vector was put or removed. This holds for a space derived from a
 space derived from another, to any depth: every put and every removal in
 a source space, by an application, by another extension or by an embed
 run, is seen (a removal leaves a tombstone in the source, 28 bytes with
-its key, until the target gets a vector again or is deleted). The result
+its key, until the node gets a vector again or is deleted; only spaces of
+nodes keep them, since only those can be a source, so a space holds at
+most one tombstone a node of the graph, counted in `vector.spaces()`'s
+`bytes` and `tombstones`). The result
 is byte for byte what a full run on the current graph gives. An update
 that was interrupted (cut short, cancelled, refused with `replaced`, or a
 call that failed) can be started again as an update: what it had written
@@ -1184,17 +1197,26 @@ million nodes), a byte a node for each set an update uses, and less for
 again, refused or cancelled, and when the graph object that started it is
 dropped, in the middle of a run too; a process that drops its graphs and
 exits leaves nothing, not even an empty directory. A process that is
-killed leaves its runs' scratch. A later run of any process in the same
-temp directory removes the `run-*` directories of a `glider-embed-<pid>`
-whose process is proven gone, then that directory if it is empty; only
-Linux can prove a process gone (no `/proc/<pid>`), so elsewhere such
-scratch stays until it is deleted by hand, and so does it on Linux when
-the temp directory is shared with processes of another pid namespace (a
-container), whose processes look gone: give each its own `TMPDIR`. An
-application that wants scratch elsewhere sets `TMPDIR` (memory graphs) or
-opens its database where `<db>-tmp` may grow; it may delete
-`<db>-tmp/embed/` while the database is not open, and any
-`glider-embed-<pid>` whose process is not running.
+killed leaves its runs' scratch, up to the sizes above for each run in
+progress, and nothing ever removes it: no process can prove another gone
+in every case (another pid namespace or machine sharing the directory
+sees every process as gone), so none removes another's scratch, ever. A
+database file's own `<db>-tmp/embed/` is cleared by its next run, since
+one process holds the file. An application that wants scratch elsewhere
+sets `TMPDIR` (memory graphs) or opens its database where `<db>-tmp` may
+grow; it may delete `<db>-tmp/embed/` while the database is not open, and
+a `glider-embed-<pid>` in the temp directory when it knows that process
+(in its own pid namespace) is not running.
+
+**A dropped space leaves nothing.** What `embed` keeps for a space (its
+last finished run, an unfinished run's record, a pool's groups and what
+an update touched) is removed by the next `embed` call on the database
+once the space is gone, whether it was dropped or made again under the
+same name; until then `check.run` names it (`embed.orphan`).
+
+**A call that fails before it writes costs nothing.** A bad argument, a
+refusal, or a failure before the call's first write to its run's scratch
+leaves the run as it was: the same cursor carries it on.
 
 ### Limits
 
