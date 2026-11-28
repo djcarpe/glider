@@ -86,6 +86,16 @@ tests cite them.
 - **D9. A database that uses none of this pays for none of it** and behaves
   as before, with two exceptions that are improvements: `STATS` reports the
   revision, and `CALL` honours the statement budget.
+- **D10. An identity is never built only from something a rollback, a
+  recovery or a copy can hand out again.** Log positions are handed out
+  again: a rolled-back transaction's to the next one, a crashed one's to
+  the writes after recovery, a copy's to whatever it is written with. So
+  whatever says "the same state" or "the same keeping" (a cursor's seal, a
+  `kept`) is built from content (records written, what was kept) together
+  with a committed revision and the lineage, never from positions alone.
+  Two states or keepings that can differ never share an identity; where
+  the engine cannot tell, it says so (`stale`, `replaced`), never "fresh"
+  or "the same".
 
 ## Revision (*built*)
 
@@ -440,8 +450,9 @@ What is true now:
 
 ## What a caller acts on is data (*built*)
 
-*Built (G19). Shown by `tests/kept_records.rs`; the contract is in
-`docs/EXTENSIONS.md`, "Answers in slices".*
+*Built (G19). Shown by `tests/kept_records.rs` and, after the review,
+`tests/kept_identity.rs`; the contract is in `docs/EXTENSIONS.md`,
+"Answers in slices".*
 
 The first binding rebuilt on G18's end row showed three places where the
 engine still left a caller to guess. A kept record's freshness was only
@@ -458,9 +469,9 @@ What is true now:
 - **The end row says what an answer is true of (D4).** Three fields
   follow `watermark`, for every procedure, null where they do not apply:
   `kept` (which keeping of a kept record was read: a 64-bit digest of the
-  record's kind, name and metadata record exactly as stored, which holds
-  the position it was kept at, as 16 hex digits; keeping it again, even
-  with the same content, gives another), `revision` and `fresh`
+  record's kind, name and metadata record exactly as stored, as 16 hex
+  digits; the record holds a digest of the content, so two keepings that
+  can differ have two identities, see the review below), `revision` and `fresh`
   (`fresh`, `stale`, `unknown`). Every read of a kept record fills them
   from the same statement as its rows: `structure.read`, `classes` over a
   kept colouring, `templates`, `plan` and `expand` given a dictionary, and
@@ -487,21 +498,22 @@ What is true now:
   `k` and the keeping's digest: a continuation finding the record kept
   again or dropped is refused as data with the reason `replaced`, before
   any row is read. A write to the graph is not another keeping: the
-  answer goes on and says `fresh: "stale"`. The residual: a keeping made
-  by a transaction that then rolled back, and another kept at the same
-  log position with the same metadata, have one digest; a cursor taken
-  inside the first, continued in the second, is not caught (it read data
-  that was never committed).
+  answer goes on and says `fresh: "stale"`. Once an end row of an answer
+  has said `stale`, every later one does (the cursor's mode turns to a
+  capital), also for a kept record whose rows a slice computed from the
+  graph while it was stale.
 - **Answers in slices that are not about a kept record go on, and say
   that the database moved (decided).** `check.run`, the `structure`
   procedures computing in the call (`colors`, `classes`, `templates`,
   `paths`, `plan`, `expand`) and `vector.stale` and `vector.spaces` seal
   their cursor (`f`) to a digest of the state their first slice read: the
-  committed revision, the end of the log (so the open transaction's own
-  writes count; only the digest leaves the database, never the position)
-  and the lineage. Every slice's end row gives the committed revision at
-  the first slice as `revision`, and `fresh` is `stale` from the first
-  slice that sees another state to the last. Refusing instead would make
+  lineage and committed revision, which name one committed state of one
+  database (D2), and `Graph::pending_digest`, a digest of the open
+  transaction's records (see the review below). Every slice's end row
+  gives the committed revision at the first slice as `revision`, and
+  `fresh` is `stale` from the first slice that sees another state to the
+  last, whatever the state is later: an answer ends `fresh` only if every
+  slice of it read one and the same state. Refusing instead would make
   a long answer on a database that is always written never end; a caller
   that needs one state asks again from the start. A cursor continued on
   another database now says `stale` as well (the lineage is in the
@@ -509,6 +521,68 @@ What is true now:
   without a lineage in the same state still cannot be told apart.
   `changes.since` keeps its own rule (its watermark), and its new fields
   are null.
+- **The review (two high findings, one cause, and a cost).** Both seals
+  were built from log positions, which a rollback hands out again (D10).
+  An answer whose second slice was read inside a transaction that then
+  rolled back said `stale` there and `fresh` and `complete` at its end,
+  over rows of a graph never committed; and a colouring kept inside a
+  rolled-back transaction, then kept again at the same position with the
+  same metadata over other data, had the same `kept`, so a cursor carried
+  rows of both keepings into one complete answer. Now:
+  - *The state an answer read* is the lineage, the committed revision
+    and `Graph::pending_digest`: a 64-bit digest the database folds each
+    record of the open transaction into as it is logged (`Db::log`, the
+    one place records are appended), reset at commit and rollback. Equal
+    pending writes over one committed state are one state; other writes
+    that reach the same positions, after a rollback, a close or a crash,
+    are another. A committed revision of one lineage names one state
+    across a reopen and a recovery (D2), so slices on the committed state
+    stay fresh across them. Deterministic: no clock, no randomness, the
+    same bytes on both tiers, every toolchain and wasm. And stale is
+    sticky. Shown by `a_slice_read_inside_a_rolled_back_transaction_leaves_the_answer_stale`
+    (the review's finding, for `colors`, `check.run` and `classes`),
+    `another_transaction_reaching_the_same_positions_is_another_state`,
+    `a_transaction_after_a_reopen_or_a_crash_at_the_same_positions_is_another_state`,
+    `slices_of_one_state_stay_fresh` and `the_tiers_agree_on_the_end_rows`.
+    Limit, unchanged and documented: two databases without a lineage in
+    the same committed state cannot be told apart, and a restored copy
+    written to shares (lineage, revision) pairs with its source (D2).
+  - *A keeping's identity* covers its content. A colouring's record
+    (version 2) holds a 128-bit digest of every (id, colour) it keeps, in
+    id order (SipHash chained, folded in as it is written); a
+    dictionary's already held the 128-bit hash of its text, which is the
+    whole of it. Decided: two keepings byte for byte the same (same
+    content, same position, same metadata) share `kept`, since a reader
+    cannot be harmed by continuing across them; any difference in content
+    gives another, on one database or on two copies that diverged. A
+    colouring record of version 1 (kept before this) has no content
+    digest: its first slice reads as before, and any continuation is
+    refused as `replaced` with a message saying to keep it again. A
+    vector space's `kept` identifies its definition record (name,
+    definition, the position it was made at), not its vectors: putting or
+    deleting vectors leaves it unchanged, and a space dropped and made
+    again with the same definition at the same position shares it.
+    `search` and `similar` answer whole, so no cursor rests on it. Shown
+    by `a_keeping_rolled_back_and_kept_again_at_the_same_position_is_another_keeping`
+    (the review's finding), its dictionary twin and
+    `two_copies_that_diverged_give_their_keepings_two_identities`.
+  - *Freshness at a constant cost, once a call.* `is_fresh` walked the
+    journal's node and edge entries until it found one after the keeping:
+    all of them on an unchanged graph, twice a call (`structure.read`
+    in slices cost 1.9 times what it did). The journal now keeps the
+    position of its newest entry (`!new`, written in the same record as
+    the entries, set to 0 where the journal starts or starts again), and
+    `changes::changed_since(g, P)` answers "has a node or an edge changed
+    after P" with that one lookup and the refusal check, in the open view
+    (a rollback takes the record back with the entries). A journal
+    written before this has no such record and is walked as before. The
+    dispatcher's answer for the record a call reads is kept for the
+    length of the call (a thread-local, cleared however the call ends), so
+    the procedure's own check costs nothing. Shown by
+    `a_kept_colouring_said_fresh_equals_a_recomputation` (the review's
+    model, extended with rolled-back writes and keepings and `CLEAR`) and
+    measured below. The newest record adds about 13 bytes to each record
+    the journal writes; no record or frame is added.
 - **`structure.expand` answers in slices (D6).** Positions are
   `<root index>:<row>` (a chain: a row offset). A slice holds whole
   instances unless one alone has more rows than the slice takes; every

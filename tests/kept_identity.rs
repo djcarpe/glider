@@ -130,11 +130,10 @@ fn a_slice_read_inside_a_rolled_back_transaction_leaves_the_answer_stale() {
 fn a_keeping_rolled_back_and_kept_again_at_the_same_position_is_another_keeping() {
     let mut g = Graph::memory();
     plant(&mut g, 6);
-    let first_at;
     g.begin().unwrap();
     q(&mut g, "MATCH (n) WHERE id(n) = 1 OR id(n) = 12 SET n:Ax");
     q(&mut g, "CALL structure.colors(depth: 2, store: 'k')");
-    first_at = g.log_end();
+    let first_at = g.log_end();
     let (_, e1) = slice(
         &mut g,
         "CALL structure.read(name: 'k', limit: 3{after})",

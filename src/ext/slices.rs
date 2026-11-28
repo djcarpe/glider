@@ -309,6 +309,18 @@ pub fn cannot(end: &End, message: Option<String>) -> QueryResult {
     r
 }
 
+/// What a table's end row says, without copying its rows; None when the
+/// table does not end with one.
+pub fn end_of(r: &QueryResult) -> Option<End> {
+    if r.columns.last().map(String::as_str) != Some(COLUMN) {
+        return None;
+    }
+    match r.rows.last()?.last()? {
+        Value::Text(json) => End::parse(json),
+        _ => None,
+    }
+}
+
 /// A procedure's own rows (without the `slice` column) and what its end
 /// row says; None when the table does not have the shape.
 pub fn split(r: &QueryResult) -> Option<(Vec<Vec<Value>>, End)> {
@@ -530,7 +542,7 @@ pub fn unseal(procedure: &str, a: &Args) -> crate::graph::Result<(Args, Option<S
 /// it has (its slices may then describe two states: ask again from the
 /// start for one).
 pub fn close(r: &mut QueryResult, procedure: &str, a: &Args, start: Option<Start>, now: Now) {
-    let Some((_, mut end)) = split(r) else { return };
+    let Some(mut end) = end_of(r) else { return };
     if !end.answered() {
         return;
     }

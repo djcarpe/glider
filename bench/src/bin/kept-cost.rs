@@ -6,10 +6,11 @@
 //! Loads DIR/graph.jsonl (a manufacturing graph from `mfg-gen`) in memory,
 //! installs `changes`, keeps a dictionary of the hierarchy (`structure.plan
 //! (store:)`) and a colouring of the stations, and times, best and median
-//! of seven: one station written compactly with the kept dictionary, one
+//! of fifteen: one station written compactly with the kept dictionary, one
 //! slice of 1,000 rows of `structure.read`, and `vector.search` over 20,000
-//! vectors of 32 dimensions. Then it changes N nodes (300,000 by default),
-//! so the journal holds that many entries, keeps both again (fresh, with
+//! vectors of 32 dimensions. Then it changes N nodes (300,000 by default)
+//! and changes them back, so the journal holds that many entries over the
+//! same graph, keeps both again (fresh, with
 //! the journal long) and times the same calls. One line of JSON a phase on
 //! standard output. It uses only the query language, so the same source
 //! measures any build.
@@ -27,9 +28,9 @@ fn q(g: &mut Graph, src: &str, p: &[(String, Value)]) -> QueryResult {
     query::execute_with(g, src, p).unwrap_or_else(|e| panic!("{src}: {e}"))
 }
 
-/// Best and median of seven, in ms.
+/// Best and median of fifteen, in ms.
 fn time(g: &mut Graph, src: &str, p: &[(String, Value)]) -> (f64, f64) {
-    let mut t: Vec<f64> = (0..7)
+    let mut t: Vec<f64> = (0..15)
         .map(|_| {
             let s = Instant::now();
             q(g, src, p);
@@ -37,7 +38,7 @@ fn time(g: &mut Graph, src: &str, p: &[(String, Value)]) -> (f64, f64) {
         })
         .collect();
     t.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    (t[0], t[3])
+    (t[0], t[7])
 }
 
 fn entries(g: &mut Graph) -> i64 {
@@ -123,13 +124,27 @@ fn main() {
                 .collect(),
         ),
     )];
+    let top = q(&mut g, "MATCH (n) RETURN max(id(n))", &[]).rows[0][0]
+        .as_i64()
+        .unwrap();
     for phase in ["short journal", "long journal"] {
         if phase == "long journal" {
             let t = Instant::now();
             q(
                 &mut g,
                 &format!(
-                    "MATCH (n) WITH n ORDER BY id(n) DESC LIMIT {changed} SET n.kept_cost = 1"
+                    "MATCH (n) WHERE id(n) > {} SET n.kept_cost = 1",
+                    top - changed as i64
+                ),
+                &[],
+            );
+            // And back: the graph is as it was, so what is kept again is
+            // what was kept before, and only the journal is longer.
+            q(
+                &mut g,
+                &format!(
+                    "MATCH (n) WHERE id(n) > {} REMOVE n.kept_cost",
+                    top - changed as i64
                 ),
                 &[],
             );

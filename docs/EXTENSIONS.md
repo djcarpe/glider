@@ -138,7 +138,7 @@ same in words, but its wording is not, and may change.
   | `reason` | `null` when answered; otherwise why not, one of the reasons below |
   | `oldest` | `changes.since` only: the oldest revision the journal answers for, where there is one; `null` otherwise |
   | `watermark` | `changes.since` only: the committed revision the answer is complete up to; `null` otherwise |
-  | `kept` | an answer that read a kept record (a colouring, a dictionary, or the space a `vector.search` or `similar` searched): which keeping of it, 16 hex digits that change whenever it is kept again (the `kept` column of `structure.stored`, `structure.dictionaries` and `vector.spaces`); `null` otherwise |
+  | `kept` | an answer that read a kept record (a colouring, a dictionary, or the space a `vector.search` or `similar` searched): which keeping of it, 16 hex digits that differ whenever two keepings can differ in what they hold, wherever and however they were kept (the `kept` column of `structure.stored`, `structure.dictionaries` and `vector.spaces`). For a vector space it names the space's definition (as made, dropped and made again included), not its vectors, which puts change without changing it; `null` otherwise |
   | `revision` | with `kept`: the revision the record reflects (a colouring or dictionary: computed at; a space: recorded complete at, `null` when it is not); for any other answer of `check`, `structure` and `vector` in slices: the committed revision at its first slice; `null` otherwise |
   | `fresh` | `"fresh"`, `"stale"` or `"unknown"`: with `kept`, whether the database has moved since in a way that matters to the record; for any other answer in slices, `"stale"` once the database has moved since its first slice; `null` where it does not apply (`changes.since`, which has its watermark) |
 
@@ -149,7 +149,9 @@ same in words, but its wording is not, and may change.
 
   The rows and the end row come from one statement and are true of the
   same moment: a caller never needs a second statement (or a transaction
-  of its own) to learn whether what it was just given is fresh.
+  of its own) to learn whether what it was just given is fresh. Saying it
+  costs the same however long the change journal is (one lookup of the
+  position of its newest entry).
 
 - A call returns at most 10,000 rows, the end row included.
 - An empty answer (`answered: true, complete: true`, the procedure's
@@ -213,15 +215,20 @@ same in words, but its wording is not, and may change.
     again or dropped before the next slice, the continuation is refused
     as data (`replaced`), so a reader never gets rows of two keepings as
     one answer. A write to the graph is not another keeping: the answer
-    goes on and its end row says `fresh: "stale"`.
+    goes on and its end row says `fresh: "stale"`, and every later end row
+    of the answer then says so too.
   - Every other answer of `check.run`, `structure` and `vector` in slices
     (`check.run`; `colors`, `classes`, `templates`, `paths`, `plan` and
     `expand` computed in the call; `vector.stale` and `vector.spaces`)
     goes on when the database moves between its slices, and says so: its
     end rows give the committed revision at its first slice as `revision`,
-    and `fresh` turns `"stale"` from the first slice that sees a change
-    (a commit, or a write of the open transaction) and stays so to the
-    end. Its slices may then describe two states; ask again from the start
+    and `fresh` turns `"stale"` from the first slice that reads another
+    state (a commit, a write of the open transaction, or a transaction
+    rolled back since) and stays so to the end, whatever happens after: a
+    last end row says `"fresh"` only if every slice read one and the same
+    state. "The same state" is judged by content, never by positions
+    alone, so other writes reaching the same positions after a rollback,
+    a close or a crash are another state. Its slices may then describe two states; ask again from the start
     for one. Decided this way rather than refusing, so that a long answer
     on a database that is always being written still ends.
   - The cursors of `check.run`, `structure` and `vector` are positions in
@@ -459,7 +466,8 @@ null when that is a position of the open transaction).
 **From another extension** (`glider::ext::changes`): `changed(g, since,
 Kind::Node, &ids)` says which of the ids changed, `changed_any(g, since,
 kind)` whether anything of that kind did, `answers(g, since)` whether the
-journal can say; each returns `None` when it cannot, which means "assume
+journal can say, `changed_since(g, since)` whether any node or edge did,
+at a constant cost; each returns `None` when it cannot, which means "assume
 everything changed". `changed` and `changed_any` see the open
 transaction's own writes (they answer about positions recorded inside the
 database, which go with a rollback); `answer`, `since`, `status`,
@@ -483,9 +491,11 @@ the same journal as the source.
   are not listed for it.
 - `since` reads every entry of the kinds asked for, whatever the
   revision: about 50 ms for 300,000 entries. `changed` for given ids is
-  one lookup an id. `changed_any` (and so a kept colouring's freshness)
-  reads every entry of the kind when nothing changed: a few milliseconds
-  for a few hundred thousand entries.
+  one lookup an id. `changed_any` reads every entry of the kind when
+  nothing changed: a few milliseconds for a few hundred thousand entries.
+  `changed_since` (whether a node or an edge changed after a revision, and
+  so a kept colouring's or dictionary's freshness) is one lookup of the
+  position of the newest entry, which the journal keeps beside them.
 - Past three quarters of the cap, each write also looks at 64 entries of
   the journal and rewrites its state, until the sweep ends; that is the
   cap's whole cost, spread over writes.

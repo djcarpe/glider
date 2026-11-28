@@ -256,7 +256,7 @@ impl Extension for Structure {
                 slices::finish(&mut r, &End::complete());
             }
             if let Some(Some(k)) = &keeping {
-                if let Some((_, mut end)) = slices::split(&r) {
+                if let Some(mut end) = slices::end_of(&r) {
                     end.kept = Some(slices::keeping_hex(k.kept));
                     end.revision = Some(k.revision);
                     end.fresh = Some(slices::Freshness::of(k.fresh));
