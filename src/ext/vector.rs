@@ -31,6 +31,7 @@
 //! | `!n` | the next space number (4 bytes) |
 //! | `!d<name>` | a space's definition ([`Space`]) |
 //! | `c<space>` | its count, bytes and the revision it last changed at ([`Stats`]) |
+//! | `w<space>` | the positions of its last put and its last removal the journal does not see ([`Touched`]) |
 //! | `v<space><target>` | the vector: `dims` little-endian 32-bit floats, nothing else |
 //! | `m<space><target>` | the revision it was written at (8 bytes), then the source hash, if any |
 //!
@@ -552,13 +553,14 @@ pub enum Target {
 }
 
 impl Target {
-    fn bytes(&self) -> Vec<u8> {
+    /// The bytes a target is filed under: an id big-endian, a key as is.
+    pub fn bytes(&self) -> Vec<u8> {
         match self {
             Target::Id(id) => id.to_be_bytes().to_vec(),
             Target::Key(k) => k.as_bytes().to_vec(),
         }
     }
-    fn from_bytes(of: Of, b: &[u8]) -> Option<Target> {
+    pub fn from_bytes(of: Of, b: &[u8]) -> Option<Target> {
         match of {
             Of::Key => Some(Target::Key(String::from_utf8(b.to_vec()).ok()?)),
             _ => Some(Target::Id(u64::from_be_bytes(b.try_into().ok()?))),
@@ -702,6 +704,31 @@ pub fn get(g: &Graph, s: &Space, t: &Target) -> Option<(Vec<f32>, Meta)> {
     let meta = Meta::decode(&g.ext_get(NS, &rec_key(b'm', s.sid, &tb))?)?;
     let v = g.ext_get(NS, &rec_key(b'v', s.sid, &tb))?;
     Some((unpack(&v), meta))
+}
+
+/// Whether a target has a vector in the space (one lookup, no vector read).
+pub fn has(g: &Graph, s: &Space, t: &Target) -> bool {
+    g.ext_get(NS, &rec_key(b'm', s.sid, &t.bytes())).is_some()
+}
+
+/// Up to `limit` of a space's vectors after the target `after` (its
+/// bytes), in target order: each target's bytes and the revision it was
+/// written at. Reads metadata only.
+pub fn metas_after(
+    g: &Graph,
+    s: &Space,
+    after: Option<&[u8]>,
+    limit: usize,
+) -> Vec<(Vec<u8>, u64)> {
+    let prefix = rec_key(b'm', s.sid, &[]);
+    let from = after.map(|a| rec_key(b'm', s.sid, a));
+    let mut out = Vec::new();
+    g.ext_scan_after(NS, &prefix, from.as_deref(), &mut |k, v| {
+        let rev = Meta::decode(v).map_or(u64::MAX, |m| m.revision);
+        out.push((k[5..].to_vec(), rev));
+        out.len() < limit
+    });
+    out
 }
 
 fn unpack(b: &[u8]) -> Vec<f32> {
@@ -867,12 +894,29 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
     }
     st.changed = rev;
     puts.push((stats_key(s.sid), st.encode()));
+    let t = Touched {
+        put: rev,
+        ..touched(g, s)
+    };
+    puts.push((touched_key(s.sid), t.encode()));
     g.ext_write(NS, puts, Vec::new())?;
     Ok(done)
 }
 
-/// Remove the vectors of `targets` that exist; returns how many.
+/// Remove the vectors of `targets` that exist; returns how many. Recorded
+/// as a removal the change journal does not see ([`touched`]).
 pub fn delete(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
+    delete_inner(g, s, targets, true)
+}
+
+/// Remove vectors whose removal the change journal already explains (their
+/// node lost a label, was deleted): as [`delete`], without recording a
+/// removal in [`touched`].
+pub fn delete_seen(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
+    delete_inner(g, s, targets, false)
+}
+
+fn delete_inner(g: &mut Graph, s: &Space, targets: &[Target], note: bool) -> Result<u64> {
     let mut st = stats(g, s);
     let mut dels = Vec::new();
     let mut n = 0;
@@ -896,9 +940,63 @@ pub fn delete(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
         // A removed vector may leave a node of the labels without one: the
         // space is no longer known to be complete.
         dels.push(mark_key(s.sid));
-        g.ext_write(NS, vec![(stats_key(s.sid), st.encode())], dels)?;
+        let mut puts = vec![(stats_key(s.sid), st.encode())];
+        if note {
+            let t = Touched {
+                removed: st.changed,
+                ..touched(g, s)
+            };
+            puts.push((touched_key(s.sid), t.encode()));
+        }
+        g.ext_write(NS, puts, dels)?;
     }
     Ok(n)
+}
+
+/// Where a space was last changed in ways the change journal does not
+/// record: the position of its last `put` (`put`) and of its last removal
+/// that was not a deleted node's or edge's (`removed`); 0 for never.
+/// Kept as `w<space>` beside the count. Procedures that derive one space
+/// from another (`embed`) read it to tell which source vectors changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Touched {
+    pub put: u64,
+    pub removed: u64,
+}
+
+impl Touched {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = self.put.to_be_bytes().to_vec();
+        out.extend_from_slice(&self.removed.to_be_bytes());
+        out
+    }
+    fn decode(b: &[u8]) -> Option<Touched> {
+        (b.len() == 16).then(|| Touched {
+            put: u64::from_be_bytes(b[..8].try_into().unwrap()),
+            removed: u64::from_be_bytes(b[8..].try_into().unwrap()),
+        })
+    }
+}
+
+fn touched_key(sid: u32) -> Vec<u8> {
+    rec_key(b'w', sid, &[])
+}
+
+/// See [`Touched`].
+pub fn touched(g: &Graph, s: &Space) -> Touched {
+    g.ext_get(NS, &touched_key(s.sid))
+        .and_then(|b| Touched::decode(&b))
+        .unwrap_or_default()
+}
+
+/// Remove the record that a space is complete, if there is one: what
+/// rewrites a space in several statements says, until it is recorded
+/// again, that it is not known to be current.
+pub fn unmark(g: &mut Graph, s: &Space) -> Result<()> {
+    if g.ext_get(NS, &mark_key(s.sid)).is_some() {
+        g.ext_write(NS, Vec::new(), vec![mark_key(s.sid)])?;
+    }
+    Ok(())
 }
 
 /// Mark as current the stored vectors whose source hash equals the one
@@ -916,6 +1014,15 @@ pub fn confirm(
             "{} ids in one confirm; give at most {MAX_BATCH} a call",
             items.len()
         )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (t, _) in items {
+        if !seen.insert(t) {
+            return Err(Error::Msg(format!(
+                "{} appears twice in one confirm; give each once",
+                t.show(s.of)
+            )));
+        }
     }
     let rev = g.log_end();
     let mut puts = Vec::new();
@@ -1625,7 +1732,7 @@ fn create_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             "follows: 'edges' says a node's vector changes with the node's edges, so it applies to spaces of nodes only".into(),
         ));
     }
-    let mut def = Space {
+    let def = Space {
         name: name.clone(),
         sid: 0,
         dims,
@@ -1642,11 +1749,41 @@ fn create_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         at: opt_text(a, "at"),
         created: g.log_end(),
     };
+    let (def, made) = create(g, def)?;
+    if !made {
+        return Ok(QueryResult::message(format!(
+            "vector space '{name}' already exists with this definition"
+        )));
+    }
+    let mut r = QueryResult::message(format!(
+        "created vector space '{name}': {dims} dims, {}{}, of {}s",
+        metric.name(),
+        if def.normalized { ", normalized" } else { "" },
+        of.name()
+    ));
+    r.touched = 1;
+    Ok(r)
+}
+
+/// Make a space from a definition (its `sid` and `created` are set here),
+/// or find the one of that name with the same definition; returns it and
+/// whether it was made. Another definition under the name is refused.
+pub fn create(g: &mut Graph, mut def: Space) -> Result<(Space, bool)> {
+    let name = def.name.clone();
+    if name.is_empty() || name.len() > MAX_NAME {
+        return Err(Error::Msg(format!(
+            "space: a name is 1 to {MAX_NAME} bytes"
+        )));
+    }
+    if def.dims == 0 || def.dims > MAX_DIMS {
+        return Err(Error::Msg(format!(
+            "dims: give the number of elements a vector has, 1 to {MAX_DIMS}"
+        )));
+    }
+    def.created = g.log_end();
     if let Some(old) = space(g, &name) {
         if old.same_as(&def) {
-            return Ok(QueryResult::message(format!(
-                "vector space '{name}' already exists with this definition"
-            )));
+            return Ok((old, false));
         }
         return Err(Error::Msg(format!(
             "vector space '{name}' exists with another definition, and changing it would make its vectors incomparable; CALL vector.drop(space: '{name}') and create it again"
@@ -1676,14 +1813,7 @@ fn create_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         ],
         Vec::new(),
     )?;
-    let mut r = QueryResult::message(format!(
-        "created vector space '{name}': {dims} dims, {}{}, of {}s",
-        metric.name(),
-        if def.normalized { ", normalized" } else { "" },
-        of.name()
-    ));
-    r.touched = 1;
-    Ok(r)
+    Ok((def, true))
 }
 
 fn drop_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
@@ -1710,7 +1840,12 @@ fn drop_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     g.ext_write(
         NS,
         Vec::new(),
-        vec![def_key(&name), stats_key(s.sid), mark_key(s.sid)],
+        vec![
+            def_key(&name),
+            stats_key(s.sid),
+            mark_key(s.sid),
+            touched_key(s.sid),
+        ],
     )?;
     let mut r = QueryResult::message(format!("dropped vector space '{name}' and its {n} vectors"));
     r.touched = 1;
@@ -2384,7 +2519,7 @@ fn stale_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
 /// Remove the vectors a deleted node or edge had, in every space about it.
 fn forget(g: &mut Graph, of: Of, id: u64) -> Result<()> {
     for s in spaces(g).into_iter().filter(|s| s.of == of) {
-        delete(g, &s, &[Target::Id(id)])?;
+        delete_seen(g, &s, &[Target::Id(id)])?;
     }
     Ok(())
 }
@@ -2612,6 +2747,18 @@ fn check_record(
                 );
             }
         }
+        b'w' if tb.is_empty() => match Touched::decode(v) {
+            None => bad(
+                probe,
+                "a space's record of its last put and removal that does not decode",
+            ),
+            Some(t) if t.put > end || t.removed > end => probe.found(
+                "future",
+                format!("space {}", s.name),
+                format!("put or removed at a position past the log's end at {end}"),
+            ),
+            Some(_) => {}
+        },
         b'c' if tb.is_empty() => match Stats::decode(v) {
             None => bad(probe, "a space's count record that does not decode"),
             Some(st) if st.changed > end => probe.found(

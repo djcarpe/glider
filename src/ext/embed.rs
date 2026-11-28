@@ -1,0 +1,1547 @@
+//! `embed`: vectors computed from the graph itself, with no model and no
+//! dependency, written into `vector` spaces.
+//!
+//! ```text
+//! CREATE EXTENSION changes            (to bring spaces up to date from what changed)
+//! CREATE EXTENSION vector
+//! CREATE EXTENSION embed
+//! CALL embed.fastrp(space: "shape", dims: 64, iterations: 4, types: [...], dir: "out", seed: 1)
+//! CALL embed.propagate(space: "near", from: "text", hops: 2, weights: [1, 0.5, 0.25], types: [...])
+//! CALL embed.pool(space: "around", from: "text", by: "radius", radius: 2, labels: ["Station"])
+//! CALL embed.edges(space: "links", from: "shape", op: "mean")
+//! CALL embed.fastrp(..., update: true)          only what can have changed since the last run
+//! CALL embed.fastrp(..., limit: 10000)          in pieces: repeat until done is true
+//! CALL embed.runs()                             runs in progress
+//! CALL embed.cancel(space: "shape")             forget a run in progress
+//! ```
+//!
+//! A vector is derived data (docs/DERIVED.md, D1): two nodes whose vectors
+//! lie close together are candidates for a person or a rule to look at,
+//! never the same thing. Nothing here writes the graph: the procedures
+//! write vector spaces, and their own bookkeeping in this extension's
+//! keyspace.
+//!
+//! **What a run is.** Every procedure is a sequence of *phases*, each a
+//! walk over node ids, edge ids or records in ascending order. Everything
+//! a run needs between two records it handles (the iterates of `fastrp`
+//! and `propagate`, the nodes within reach of a change, a partial sum) is
+//! kept in this keyspace, never in memory, so a call can stop after any
+//! record (`limit:`), the next call carries on, and one call without a
+//! limit is the same walk without the stops. Between two calls the run
+//! checks that nothing it reads has changed ([`quiet`]); if something has,
+//! the call is refused and says the run must start again.
+//!
+//! **Keyspace `embed`.**
+//!
+//! | key | value |
+//! |---|---|
+//! | `n` | the next run number |
+//! | `r<space>` | a run in progress ([`Run`]) |
+//! | `d<space>` | the last finished run: the space's number and creation, and the position its result reflects |
+//! | `w<run><slot><id>` | a row of a layered run: slot 0 and 1 the iterates by parity, 2 the weighted sum |
+//! | `a<run><id>`, `s<run><id>`, `e<run><id>` | sets of a run: nodes within reach of a change (and how far), nodes a layer needs, edges to recompute |
+//! | `k<run><key>`, `t<run><key>` | pool: keys written by this run, keys it touched |
+//! | `m<space><id>`, `M<space><len><key><id>` | pool: the group a node was counted in, and each group's members |
+//!
+//! None of it is configuration, so `CLEAR` wipes it (and a run in progress
+//! starts again). Every loop over nodes, edges or records passes through
+//! [`step`], the one place the statement budget (G2) is to be counted.
+
+mod edges;
+mod layered;
+mod pool;
+
+use std::collections::BTreeSet;
+
+use super::changes::{self, Kind};
+use super::vector::{self, Follows, Metric, Of, Space, Target};
+use super::{Args, Extension, Spec};
+use crate::graph::{Error, Graph, Result};
+use crate::query::QueryResult;
+use crate::types::{Adj, Dir};
+use crate::value::Value;
+
+pub struct Embed;
+
+/// The keyspace, and the extension's name.
+pub const NS: &str = "embed";
+
+/// The code versions recorded in the spaces each procedure writes (D3).
+pub const CODE_FASTRP: &str = "embed-fastrp/1";
+pub const CODE_PROPAGATE: &str = "embed-propagate/1";
+pub const CODE_POOL: &str = "embed-pool/1";
+pub const CODE_EDGES: &str = "embed-edges/1";
+
+/// Records read from the keyspace at a time.
+const SCAN: usize = 256;
+/// Writes buffered before they go out as one record.
+const FLUSH: usize = 2_048;
+/// Vectors put in one call of `vector::put`.
+const PUTS: usize = 1_000;
+
+const PROCEDURES: &[Spec] = &[
+    Spec {
+        name: "fastrp",
+        args: "(space, dims, iterations, weights, self_weight, normalization, sparsity, seed, types, dir, labels, start, identity, from, mix, update, otherwise, limit, restart)",
+        doc: "Random projections averaged over neighbours (FastRP) into a new space of unit vectors",
+    },
+    Spec {
+        name: "propagate",
+        args: "(space, from, hops, weights, type_weights, types, dir, labels, update, otherwise, limit, restart)",
+        doc: "Each node's vector from an existing space blended with its neighbours', by hop and edge type, in that space's dimensions",
+    },
+    Spec {
+        name: "pool",
+        args: "(space, from, by, radius, key, prefix, types, dir, labels, identity, max_members, update, otherwise, limit, restart)",
+        doc: "One vector for each group of nodes (a node's surroundings, a property value, the whole graph) from its members' vectors",
+    },
+    Spec {
+        name: "edges",
+        args: "(space, from, op, type_weight, seed, types, update, otherwise, limit, restart)",
+        doc: "A vector for each edge from its endpoints' vectors and its type",
+    },
+    Spec {
+        name: "runs",
+        args: "()",
+        doc: "Runs in progress: their space, procedure, phase and counts",
+    },
+    Spec {
+        name: "cancel",
+        args: "(space)",
+        doc: "Forget a run in progress (its records are removed in this call)",
+    },
+];
+
+/// G2 (statement budgets): one statement step per node, edge or record a
+/// procedure handles goes here, the only place this extension's loops
+/// count.
+#[inline]
+fn step(_n: u64) -> Result<()> {
+    Ok(())
+}
+
+// ------------------------------------------------------------ randomness
+
+/// SplitMix64's output function: a bijection of 64 bits that scrambles
+/// every input bit into every output bit.
+fn mix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// A 64-bit key for `bytes` under `seed` and a tag saying what they are.
+fn key_hash(seed: u64, tag: u8, bytes: &[u8]) -> u64 {
+    let mut b = Vec::with_capacity(9 + bytes.len());
+    b.extend_from_slice(&seed.to_be_bytes());
+    b.push(tag);
+    b.extend_from_slice(bytes);
+    let h = super::structure::sip128(&b);
+    (h >> 64) as u64 ^ h as u64
+}
+
+/// The sparse random vector of a key: each element +1 or -1 with
+/// probability 1/(2s) each, else 0 (Achlioptas, Li et al.), never all
+/// zeros (then one element, chosen by the key, is 1).
+fn sparse(key: u64, s: u64, out: &mut [f64]) {
+    let mut any = false;
+    for (i, x) in out.iter_mut().enumerate() {
+        let h = mix64(key ^ mix64(i as u64 + 1));
+        *x = match h % (2 * s) {
+            0 => 1.0,
+            1 => -1.0,
+            _ => 0.0,
+        };
+        any |= *x != 0.0;
+    }
+    if !any {
+        let d = out.len() as u64;
+        out[(key % d) as usize] = 1.0;
+    }
+}
+
+/// A dense random unit vector for a key: every element +-1/sqrt(d).
+fn dense_unit(key: u64, out: &mut [f64]) {
+    let e = 1.0 / (out.len() as f64).sqrt();
+    for (i, x) in out.iter_mut().enumerate() {
+        *x = if mix64(key ^ mix64(i as u64 + 1)) & 1 == 0 {
+            e
+        } else {
+            -e
+        };
+    }
+}
+
+// --------------------------------------------------------------- vectors
+
+/// A sum in index order from +0.0 (see `vector::score` for why a library
+/// sum is not used).
+fn norm(v: &[f64]) -> f64 {
+    let mut t = 0.0f64;
+    for x in v {
+        t += x * x;
+    }
+    t.sqrt()
+}
+
+/// `v` at unit length in place; false (and unchanged) when it is zero.
+fn unit(v: &mut [f64]) -> bool {
+    let n = norm(v);
+    if n == 0.0 {
+        return false;
+    }
+    for x in v.iter_mut() {
+        *x /= n;
+    }
+    true
+}
+
+fn is_zero(v: &[f64]) -> bool {
+    v.iter().all(|x| *x == 0.0)
+}
+
+fn pack32(v: &[f64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 * v.len());
+    for x in v {
+        out.extend_from_slice(&(*x as f32).to_le_bytes());
+    }
+    out
+}
+
+fn unpack32(b: &[u8], out: &mut [f64]) -> bool {
+    if b.len() != 4 * out.len() {
+        return false;
+    }
+    for (x, c) in out.iter_mut().zip(b.chunks_exact(4)) {
+        *x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
+    }
+    true
+}
+
+/// A node's vector in a source space, as 64-bit floats, at unit length
+/// when `unit_len` (a cosine or normalised source); None when it has none
+/// or it is zero.
+fn source_vector(g: &Graph, s: &Space, id: u64, unit_len: bool) -> Option<Vec<f64>> {
+    let (v, _) = vector::get(g, s, &Target::Id(id))?;
+    let mut v: Vec<f64> = v.into_iter().map(|x| x as f64).collect();
+    if is_zero(&v) {
+        return None;
+    }
+    if unit_len {
+        unit(&mut v);
+    }
+    Some(v)
+}
+
+/// Whether a source space's vectors are taken at unit length.
+fn unit_source(s: &Space) -> bool {
+    s.normalized || s.metric == Metric::Cosine
+}
+
+// ----------------------------------------------------------- following
+
+/// Which edges a procedure follows: types (all when none are named) and a
+/// direction.
+#[derive(Clone)]
+struct Follow {
+    types: Option<Vec<bool>>,
+    dir: Dir,
+}
+
+fn flip(d: Dir) -> Dir {
+    match d {
+        Dir::Out => Dir::In,
+        Dir::In => Dir::Out,
+        Dir::Both => Dir::Both,
+    }
+}
+
+impl Follow {
+    fn new(g: &Graph, types: &[String], dir: Dir) -> Follow {
+        let types = (!types.is_empty()).then(|| {
+            let mut t = vec![false; g.strings.len()];
+            for name in types {
+                if let Some(i) = g.strings.lookup(name) {
+                    t[i as usize] = true;
+                }
+            }
+            t
+        });
+        Follow { types, dir }
+    }
+
+    fn ok(&self, etype: u32) -> bool {
+        match &self.types {
+            None => true,
+            Some(t) => t.get(etype as usize).copied().unwrap_or(false),
+        }
+    }
+
+    /// The followed edges at `id`: in the direction followed, or against
+    /// it (`back`): the nodes whose vectors use this one's. Outgoing then
+    /// incoming, each by (type, edge id): the same order on both tiers.
+    fn each(&self, g: &Graph, id: u64, back: bool, mut f: impl FnMut(Adj)) {
+        let d = if back { flip(self.dir) } else { self.dir };
+        g.for_each_adj(id, d, None, |a| {
+            if self.ok(a.etype) {
+                f(a)
+            }
+        });
+    }
+
+    fn degree(&self, g: &Graph, id: u64) -> u64 {
+        let mut n = 0;
+        self.each(g, id, false, |_| n += 1);
+        n
+    }
+}
+
+fn dir_arg(a: &Args, default: Dir) -> Result<Dir> {
+    match a.str("dir").map(|d| d.to_ascii_lowercase()).as_deref() {
+        None => Ok(default),
+        Some("out") => Ok(Dir::Out),
+        Some("in") => Ok(Dir::In),
+        Some("both") => Ok(Dir::Both),
+        Some(d) => Err(Error::Msg(format!(
+            "dir: '{d}' is not one of out, in, both"
+        ))),
+    }
+}
+
+fn dir_name(d: Dir) -> &'static str {
+    match d {
+        Dir::Out => "out",
+        Dir::In => "in",
+        Dir::Both => "both",
+    }
+}
+
+/// Labels that select nodes: none means every node.
+struct Select {
+    labels: Option<Vec<u32>>,
+}
+
+impl Select {
+    fn new(g: &Graph, labels: &[String]) -> Select {
+        Select {
+            labels: (!labels.is_empty())
+                .then(|| labels.iter().filter_map(|l| g.strings.lookup(l)).collect()),
+        }
+    }
+    fn picks(&self, g: &Graph, id: u64) -> bool {
+        let Some(node) = g.node_shared(id) else {
+            return false;
+        };
+        match &self.labels {
+            None => true,
+            Some(ls) => node.labels().iter().any(|l| ls.contains(l)),
+        }
+    }
+}
+
+/// The value of the first of `keys` a node has, as JSON (so `"1"` and `1`
+/// differ), with the key's name.
+fn identity_of(g: &Graph, keys: &[String], id: u64) -> Option<(String, Value)> {
+    let node = g.node_shared(id)?;
+    for k in keys {
+        if let Some(v) = g
+            .strings
+            .lookup(k)
+            .and_then(|kid| node.prop(kid))
+            .filter(|v| *v != Value::Null)
+        {
+            return Some((k.clone(), v));
+        }
+    }
+    None
+}
+
+// --------------------------------------------------------------- config
+
+/// A canonical JSON object written key by key, so the same arguments give
+/// the same text (it is the space's `config`, D3).
+struct Json(Vec<String>);
+
+impl Json {
+    fn new() -> Json {
+        Json(Vec::new())
+    }
+    fn raw(mut self, k: &str, v: String) -> Json {
+        self.0
+            .push(format!("{}:{v}", Value::Text(k.into()).to_json()));
+        self
+    }
+    fn s(self, k: &str, v: &str) -> Json {
+        self.raw(k, Value::Text(v.into()).to_json())
+    }
+    fn n(self, k: &str, v: f64) -> Json {
+        self.raw(k, num(v))
+    }
+    fn u(self, k: &str, v: u64) -> Json {
+        self.raw(k, v.to_string())
+    }
+    fn list(self, k: &str, v: &[String]) -> Json {
+        let items: Vec<String> = v.iter().map(|x| Value::Text(x.clone()).to_json()).collect();
+        self.raw(k, format!("[{}]", items.join(",")))
+    }
+    fn nums(self, k: &str, v: &[f64]) -> Json {
+        let items: Vec<String> = v.iter().map(|x| num(*x)).collect();
+        self.raw(k, format!("[{}]", items.join(",")))
+    }
+    fn done(self) -> String {
+        format!("{{{}}}", self.0.join(","))
+    }
+}
+
+fn num(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// What a derived space records of the space it was computed from, so
+/// that it says what made it and is refused for update when that space
+/// was made again.
+fn source_json(s: &Space) -> String {
+    let o = |v: &Option<String>| {
+        v.as_ref()
+            .map_or("null".to_string(), |t| Value::Text(t.clone()).to_json())
+    };
+    Json::new()
+        .s("space", &s.name)
+        .u("created", s.created)
+        .u("dims", s.dims as u64)
+        .s("metric", s.metric.name())
+        .raw("normalized", s.normalized.to_string())
+        .raw("algorithm", o(&s.algorithm))
+        .raw("config", o(&s.config))
+        .raw("model", o(&s.model))
+        .raw("model_version", o(&s.model_version))
+        .s("code", &s.code)
+        .done()
+}
+
+fn finite(a: &Args, key: &str, default: f64) -> Result<f64> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| Error::Msg(format!("{key}: expected a finite number, got {v}"))),
+    }
+}
+
+fn floats(a: &Args, key: &str) -> Result<Option<Vec<f64>>> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::List(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_f64()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| Error::Msg(format!("{key}: expected finite numbers, got {v}")))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some),
+        Some(v) => Err(Error::Msg(format!(
+            "{key}: expected a list of numbers, got {v}"
+        ))),
+    }
+}
+
+fn int_in(a: &Args, key: &str, default: u64, lo: u64, hi: u64) -> Result<u64> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => match v.as_i64() {
+            Some(i) if i >= lo as i64 && i <= hi as i64 => Ok(i as u64),
+            _ => Err(Error::Msg(format!(
+                "{key}: expected a whole number from {lo} to {hi}, got {v}"
+            ))),
+        },
+    }
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn source_arg(g: &Graph, a: &Args, required: bool) -> Result<Option<Space>> {
+    let Some(name) = a.str("from") else {
+        if required {
+            return Err(Error::Msg(
+                "from: name the vector space whose vectors this starts from".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let s = vector::space(g, &name).ok_or_else(|| {
+        Error::Msg(format!(
+            "from: no vector space named '{name}'; CALL vector.spaces() lists them"
+        ))
+    })?;
+    if s.of != Of::Node {
+        return Err(Error::Msg(format!(
+            "from: space '{name}' is about {}s, and this needs a space of nodes",
+            s.of.name()
+        )));
+    }
+    Ok(Some(s))
+}
+
+fn target_name(a: &Args) -> Result<String> {
+    a.str("space")
+        .ok_or_else(|| Error::Msg("space: name the vector space to write".into()))
+}
+
+/// A space definition as a procedure makes it (`sid` and `created` are set
+/// when it is made).
+#[allow(clippy::too_many_arguments)]
+fn definition(
+    name: &str,
+    dims: usize,
+    metric: Metric,
+    normalized: bool,
+    of: Of,
+    follows: Follows,
+    labels: Vec<String>,
+    algorithm: &str,
+    config: String,
+    model: Option<&Space>,
+    code: &str,
+) -> Space {
+    Space {
+        name: name.to_string(),
+        sid: 0,
+        dims,
+        metric,
+        normalized,
+        of,
+        follows,
+        labels,
+        algorithm: Some(algorithm.into()),
+        config: Some(config),
+        model: model.and_then(|m| m.model.clone()),
+        model_version: model.and_then(|m| m.model_version.clone()),
+        code: code.into(),
+        at: None,
+        created: 0,
+    }
+}
+
+// ------------------------------------------------------------- the run
+
+/// A run in progress, kept as `r<space>` between calls.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Run {
+    num: u32,
+    procedure: u8,
+    /// The space's definition as JSON: a call continues a run only with
+    /// the same arguments.
+    config: String,
+    update: bool,
+    /// For an update: the position the space reflected before it.
+    base: u64,
+    phase: u8,
+    level: u8,
+    /// Where the current phase stopped (its meaning is the phase's).
+    cursor: Vec<u8>,
+    /// A partial sum carried between calls (pool).
+    acc: Vec<u8>,
+    written: u64,
+    removed: u64,
+    recomputed: u64,
+    affected: u64,
+    steps: u64,
+    calls: u64,
+    /// Why a full run was made when an update was asked for.
+    why: String,
+    /// The position just past this record: nothing was written after it
+    /// when the log still ends there (or one commit marker later).
+    end: u64,
+}
+
+const RUN_VERSION: u8 = 1;
+
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    out.extend_from_slice(b);
+}
+
+struct Rd<'a>(&'a [u8], usize);
+
+impl<'a> Rd<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let s = self.0.get(self.1..self.1.checked_add(n)?)?;
+        self.1 += n;
+        Some(s)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4)
+            .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        self.take(8)
+            .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
+    }
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        let n = self.u32()? as usize;
+        self.take(n).map(|b| b.to_vec())
+    }
+}
+
+impl Run {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = vec![RUN_VERSION];
+        out.extend_from_slice(&self.num.to_be_bytes());
+        out.push(self.procedure);
+        out.push(self.update as u8);
+        out.extend_from_slice(&self.base.to_be_bytes());
+        out.push(self.phase);
+        out.push(self.level);
+        for n in [
+            self.written,
+            self.removed,
+            self.recomputed,
+            self.affected,
+            self.steps,
+            self.calls,
+            self.end,
+        ] {
+            out.extend_from_slice(&n.to_be_bytes());
+        }
+        put_bytes(&mut out, self.config.as_bytes());
+        put_bytes(&mut out, self.why.as_bytes());
+        put_bytes(&mut out, &self.cursor);
+        put_bytes(&mut out, &self.acc);
+        out
+    }
+
+    fn decode(b: &[u8]) -> Option<Run> {
+        let mut r = Rd(b, 0);
+        if r.u8()? != RUN_VERSION {
+            return None;
+        }
+        let mut run = Run {
+            num: r.u32()?,
+            procedure: r.u8()?,
+            update: r.u8()? == 1,
+            base: r.u64()?,
+            phase: r.u8()?,
+            level: r.u8()?,
+            ..Run::default()
+        };
+        run.written = r.u64()?;
+        run.removed = r.u64()?;
+        run.recomputed = r.u64()?;
+        run.affected = r.u64()?;
+        run.steps = r.u64()?;
+        run.calls = r.u64()?;
+        run.end = r.u64()?;
+        run.config = String::from_utf8(r.bytes()?).ok()?;
+        run.why = String::from_utf8(r.bytes()?).ok()?;
+        run.cursor = r.bytes()?;
+        run.acc = r.bytes()?;
+        (r.1 == b.len()).then_some(run)
+    }
+
+    fn cursor_u64(&self) -> u64 {
+        self.cursor
+            .as_slice()
+            .try_into()
+            .map(u64::from_be_bytes)
+            .unwrap_or(0)
+    }
+
+    /// The next phase, from its start.
+    fn next(&mut self, phase: u8) {
+        self.phase = phase;
+        self.level = 0;
+        self.cursor.clear();
+        self.acc.clear();
+    }
+}
+
+fn run_key(name: &str) -> Vec<u8> {
+    let mut k = b"r".to_vec();
+    k.extend_from_slice(name.as_bytes());
+    k
+}
+
+fn done_key(name: &str) -> Vec<u8> {
+    let mut k = b"d".to_vec();
+    k.extend_from_slice(name.as_bytes());
+    k
+}
+
+fn load_run(g: &Graph, name: &str) -> Option<Option<Run>> {
+    g.ext_get(NS, &run_key(name)).map(|b| Run::decode(&b))
+}
+
+/// Write the run record as its own log record, knowing where it ends.
+fn save_run(g: &mut Graph, name: &str, run: &mut Run) -> Result<()> {
+    let key = run_key(name);
+    run.end = 0;
+    let len = run.encode().len();
+    let mut full = NS.as_bytes().to_vec();
+    full.push(0);
+    full.extend_from_slice(&key);
+    let op = crate::store::Op::ExtWrite {
+        puts: vec![(full, vec![0u8; len])],
+        dels: Vec::new(),
+    };
+    run.end = g.log_end() + crate::storage::log::FRAME_BYTES + op.encode_record().len() as u64;
+    let v = run.encode();
+    debug_assert_eq!(v.len(), len);
+    g.ext_write(NS, vec![(key, v)], Vec::new())
+}
+
+/// What the last finished run of a space left: the space it wrote (number
+/// and creation) and the position its result reflects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Done {
+    sid: u32,
+    created: u64,
+    pos: u64,
+}
+
+fn load_done(g: &Graph, name: &str) -> Option<Done> {
+    let b = g.ext_get(NS, &done_key(name))?;
+    let mut r = Rd(&b, 0);
+    let d = Done {
+        sid: r.u32()?,
+        created: r.u64()?,
+        pos: r.u64()?,
+    };
+    (r.1 == b.len()).then_some(d)
+}
+
+fn done_value(d: &Done) -> Vec<u8> {
+    let mut v = d.sid.to_be_bytes().to_vec();
+    v.extend_from_slice(&d.created.to_be_bytes());
+    v.extend_from_slice(&d.pos.to_be_bytes());
+    v
+}
+
+/// Whether nothing has been written since `end` (the end of the run's own
+/// record): the log ends there, or one commit marker later and committed.
+fn untouched_since(g: &Graph, end: u64) -> bool {
+    let now = g.log_end();
+    now == end || (now == g.revision() && now == end + crate::storage::log::FRAME_BYTES)
+}
+
+/// Why a run cannot carry on from where its last call stopped, if it
+/// cannot: something it reads changed since. Nothing written at all is
+/// the cheap answer; otherwise the change journal must say that no node,
+/// edge or adjacency changed, and the source and target spaces must not
+/// have been written by anyone else.
+fn quiet(g: &Graph, run: &Run, src: Option<&Space>, target: Option<&Space>) -> Option<String> {
+    if untouched_since(g, run.end) {
+        return None;
+    }
+    let since = run.end;
+    if !changes::answers(g, since) {
+        return Some(format!(
+            "the database was written to since this run's last call (at {since}) and the change journal cannot say what changed"
+        ));
+    }
+    for kind in [Kind::Node, Kind::Edge, Kind::Adjacency] {
+        match changes::changed_any(g, since, kind) {
+            Some(false) => {}
+            Some(true) => {
+                return Some(format!(
+                    "a {} changed since this run's last call (at {since})",
+                    kind.name()
+                ))
+            }
+            None => {
+                return Some(format!(
+                    "the change journal cannot say whether a {} changed since this run's last call",
+                    kind.name()
+                ))
+            }
+        }
+    }
+    for (what, s) in [("source", src), ("target", target)] {
+        let Some(s) = s else { continue };
+        let now = vector::space(g, &s.name);
+        if now.as_ref().map(|n| (n.sid, n.created)) != Some((s.sid, s.created)) {
+            return Some(format!(
+                "the {what} space '{}' was dropped or made again since this run's last call",
+                s.name
+            ));
+        }
+        let t = vector::touched(g, s);
+        if t.put > since || t.removed > since {
+            return Some(format!(
+                "the {what} space '{}' was written since this run's last call",
+                s.name
+            ));
+        }
+    }
+    None
+}
+
+/// Whether an update can be answered from the change journal, and from
+/// which position: the last finished run's, when its space is the one
+/// there now and nothing but this extension and the vector hooks wrote it
+/// since, the journal answers for it, and the source lost no vector the
+/// journal cannot explain.
+fn update_base(
+    g: &Graph,
+    name: &str,
+    target: Option<&Space>,
+    src: Option<&Space>,
+) -> std::result::Result<u64, String> {
+    let Some(t) = target else {
+        return Err(format!("space '{name}' does not exist yet"));
+    };
+    let Some(d) = load_done(g, name) else {
+        return Err(format!(
+            "no finished run of this extension wrote space '{name}'"
+        ));
+    };
+    if (d.sid, d.created) != (t.sid, t.created) {
+        return Err(format!(
+            "space '{name}' was made again since the last finished run"
+        ));
+    }
+    if d.pos > g.log_end() {
+        return Err(format!(
+            "the last finished run is at a position past this database's ({}): positions here went back",
+            g.log_end()
+        ));
+    }
+    let tt = vector::touched(g, t);
+    if tt.put > d.pos || tt.removed > d.pos {
+        return Err(format!(
+            "space '{name}' was written by something else since the last finished run"
+        ));
+    }
+    if !changes::answers(g, d.pos) {
+        return Err(format!(
+            "the change journal cannot answer for revision {}, the last finished run's (CREATE EXTENSION changes keeps one)",
+            d.pos
+        ));
+    }
+    if let Some(s) = src {
+        if vector::touched(g, s).removed > d.pos {
+            return Err(format!(
+                "vectors were removed from the source space '{}' since the last finished run, which the change journal does not record",
+                s.name
+            ));
+        }
+    }
+    Ok(d.pos)
+}
+
+// ------------------------------------------------------------- writing
+
+/// Everything a call has buffered: records of this keyspace, and vectors
+/// to put into or remove from the target space.
+struct Out {
+    puts: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The keys in `puts`, to ask whether one is pending.
+    pend: std::collections::HashSet<Vec<u8>>,
+    dels: Vec<Vec<u8>>,
+    items: Vec<vector::Item>,
+    gone: Vec<Target>,
+}
+
+impl Out {
+    fn new() -> Out {
+        Out {
+            puts: Vec::new(),
+            pend: std::collections::HashSet::new(),
+            dels: Vec::new(),
+            items: Vec::new(),
+            gone: Vec::new(),
+        }
+    }
+    fn put(&mut self, g: &mut Graph, k: Vec<u8>, v: Vec<u8>) -> Result<()> {
+        self.pend.insert(k.clone());
+        self.puts.push((k, v));
+        self.maybe(g)
+    }
+    fn del(&mut self, g: &mut Graph, k: Vec<u8>) -> Result<()> {
+        self.dels.push(k);
+        self.maybe(g)
+    }
+    fn maybe(&mut self, g: &mut Graph) -> Result<()> {
+        if self.puts.len() + self.dels.len() >= FLUSH {
+            self.flush_ext(g)?;
+        }
+        Ok(())
+    }
+    fn flush_ext(&mut self, g: &mut Graph) -> Result<()> {
+        let puts = std::mem::take(&mut self.puts);
+        let dels = std::mem::take(&mut self.dels);
+        self.pend.clear();
+        g.ext_write(NS, puts, dels)
+    }
+    fn vector(&mut self, g: &mut Graph, s: &Space, t: Target, v: Vec<f64>) -> Result<()> {
+        self.items.push(vector::Item {
+            target: t,
+            vector: v,
+            hash: None,
+        });
+        if self.items.len() >= PUTS {
+            self.flush_vectors(g, s)?;
+        }
+        Ok(())
+    }
+    fn remove(&mut self, g: &mut Graph, s: &Space, t: Target) -> Result<()> {
+        self.gone.push(t);
+        if self.gone.len() >= PUTS {
+            self.flush_vectors(g, s)?;
+        }
+        Ok(())
+    }
+    fn flush_vectors(&mut self, g: &mut Graph, s: &Space) -> Result<()> {
+        let items = std::mem::take(&mut self.items);
+        if !items.is_empty() {
+            vector::put(g, s, &items)?;
+        }
+        let gone = std::mem::take(&mut self.gone);
+        if !gone.is_empty() {
+            vector::delete_seen(g, s, &gone)?;
+        }
+        Ok(())
+    }
+    fn flush(&mut self, g: &mut Graph, s: &Space) -> Result<()> {
+        self.flush_ext(g)?;
+        self.flush_vectors(g, s)
+    }
+}
+
+/// A key of this keyspace: a tag, a 4-byte number (a run or a space), then
+/// the rest.
+fn key(tag: u8, num: u32, rest: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(5 + rest.len());
+    k.push(tag);
+    k.extend_from_slice(&num.to_be_bytes());
+    k.extend_from_slice(rest);
+    k
+}
+
+/// Up to `n` records under `prefix` after `after` (a whole key).
+fn scan(g: &Graph, prefix: &[u8], after: Option<&[u8]>, n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    g.ext_scan_after(NS, prefix, after, &mut |k, v| {
+        out.push((k.to_vec(), v.to_vec()));
+        out.len() < n
+    });
+    out
+}
+
+/// Up to `n` node ids from `from` up.
+fn node_batch(g: &Graph, from: u64, n: usize) -> Vec<u64> {
+    let mut ids = Vec::with_capacity(n);
+    g.scan_nodes(None, from, n, &mut |id| {
+        ids.push(id);
+        true
+    });
+    ids
+}
+
+/// The run-scoped record families, removed when a run ends.
+const RUN_TAGS: &[u8] = b"aeksw t";
+
+/// What one call works with.
+struct Cx {
+    target: Space,
+    src: Option<Space>,
+    out: Out,
+    /// Records this call may still handle.
+    left: u64,
+    /// Records handled in this call.
+    handled: u64,
+}
+
+impl Cx {
+    /// Take one unit of work: false when the call's limit is reached.
+    fn take(&mut self) -> Result<bool> {
+        if self.left == 0 {
+            return Ok(false);
+        }
+        step(1)?;
+        self.left -= 1;
+        self.handled += 1;
+        Ok(true)
+    }
+}
+
+/// The phase every run ends with: its records removed, a batch a step.
+const CLEANUP: u8 = 250;
+
+// Phases (a run's `phase`); each is a walk in ascending order.
+/// Nodes the journal names since the base, into the reach set.
+const P_COLLECT: u8 = 1;
+/// Nodes whose source vector was put since the base, into the reach set.
+const P_SOURCE: u8 = 2;
+/// The reach set widened against the followed direction, a level a hop.
+const P_REACH: u8 = 3;
+/// The reach set copied into the set of nodes the layers need.
+const P_SEED: u8 = 4;
+/// That set widened along the followed direction.
+const P_SPREAD: u8 = 5;
+/// One layer of iterates (the last writes the vectors).
+const P_LAYER: u8 = 6;
+/// Pool: the groups kept for the space removed.
+const P_WIPE: u8 = 10;
+/// Pool: each node's group recorded.
+const P_MEMBERS: u8 = 11;
+/// Pool: each group's vector from its members.
+const P_GROUPS: u8 = 12;
+/// Pool: each centre's surroundings and their vector.
+const P_CENTRES: u8 = 13;
+/// Pool: changed nodes moved between groups.
+const P_REGROUP: u8 = 14;
+/// Pool: keys no longer made removed.
+const P_PRUNE: u8 = 15;
+/// Pool: the whole graph's vector.
+const P_GRAPH: u8 = 16;
+/// Edges: each edge's vector.
+const P_EDGES: u8 = 20;
+/// Edges: the edges at nodes whose source vector changed.
+const P_AT: u8 = 21;
+
+/// Remove the run's records, a batch at a time within the call's limit;
+/// true when nothing is left.
+fn cleanup(g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool> {
+    cx.out.flush_ext(g)?;
+    while (run.level as usize) < RUN_TAGS.len() {
+        let tag = RUN_TAGS[run.level as usize];
+        if tag == b' ' {
+            run.level += 1;
+            continue;
+        }
+        let prefix = key(tag, run.num, &[]);
+        let batch = scan(g, &prefix, None, SCAN);
+        if batch.is_empty() {
+            run.level += 1;
+            continue;
+        }
+        let mut dels = Vec::with_capacity(batch.len());
+        for (k, _) in batch {
+            if !cx.take()? {
+                g.ext_write(NS, Vec::new(), dels)?;
+                return Ok(false);
+            }
+            dels.push(k);
+        }
+        g.ext_write(NS, Vec::new(), dels)?;
+    }
+    Ok(true)
+}
+
+/// The procedures' common shape: what a job says about itself, and how it
+/// moves its run along.
+trait Job {
+    fn procedure(&self) -> u8;
+    fn name(&self) -> &'static str;
+    /// The target space's definition.
+    fn definition(&self) -> &Space;
+    fn source(&self) -> Option<&Space>;
+    /// The first phase of a full run and of an update.
+    fn first(&self, update: bool) -> u8;
+    /// Move the run along until its limit or its last phase; true when it
+    /// has reached `CLEANUP`.
+    fn advance(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool>;
+}
+
+fn next_run_number(g: &Graph) -> u32 {
+    g.ext_get(NS, b"n")
+        .filter(|b| b.len() == 4)
+        .map_or(0, |b| u32::from_be_bytes(b[..].try_into().unwrap()))
+}
+
+fn require_vector(g: &Graph) -> Result<()> {
+    if g.extension_version(vector::NS).is_none() {
+        return Err(Error::Msg(
+            "embed writes vector spaces, and extension 'vector' is not installed in this database; run CREATE EXTENSION vector".into(),
+        ));
+    }
+    Ok(())
+}
+
+const COLUMNS: &[&str] = &[
+    "space",
+    "procedure",
+    "mode",
+    "done",
+    "phase",
+    "stopped_at",
+    "handled",
+    "affected",
+    "recomputed",
+    "written",
+    "removed",
+    "calls",
+    "why",
+];
+
+fn phase_name(phase: u8) -> &'static str {
+    match phase {
+        CLEANUP => "cleanup",
+        P_COLLECT => "collect",
+        P_SOURCE => "source",
+        P_REACH => "reach",
+        P_SEED => "seed",
+        P_SPREAD => "spread",
+        P_LAYER => "layer",
+        P_WIPE => "wipe",
+        P_MEMBERS => "members",
+        P_GROUPS => "groups",
+        P_CENTRES => "centres",
+        P_REGROUP => "regroup",
+        P_PRUNE => "prune",
+        P_GRAPH => "graph",
+        P_EDGES => "edges",
+        P_AT => "at",
+        _ => "?",
+    }
+}
+
+/// Run a job's call: carry on its run, or start one (full, or an update
+/// when asked and the journal can answer), within `limit:` records.
+fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
+    require_vector(g)?;
+    let def = job.definition().clone();
+    let name = def.name.clone();
+    let config = def.config.clone().unwrap_or_default();
+    let limit = match a.get("limit") {
+        None | Some(Value::Null) => u64::MAX,
+        Some(v) => match v.as_i64() {
+            Some(n) if n >= 1 => n as u64,
+            _ => {
+                return Err(Error::Msg(format!(
+                    "limit: expected a whole number of records a call handles, at least 1, got {v}"
+                )))
+            }
+        },
+    };
+    let restart = a.bool("restart", false);
+    let update = a.bool("update", false);
+    let otherwise = match a
+        .str("otherwise")
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("refuse") => false,
+        Some("full") => true,
+        Some(o) => {
+            return Err(Error::Msg(format!(
+                "otherwise: '{o}' is not one of full, refuse"
+            )))
+        }
+    };
+
+    let existing = vector::space(g, &name);
+    let mut run = match load_run(g, &name) {
+        Some(None) => {
+            return Err(Error::Msg(format!(
+                "the run record of space '{name}' does not decode; CALL embed.cancel(space: '{name}') removes it"
+            )))
+        }
+        Some(Some(r)) if restart => {
+            cancel_run(g, &r)?;
+            None
+        }
+        Some(Some(r)) => {
+            if r.procedure != job.procedure() || r.config != config {
+                return Err(Error::Msg(format!(
+                    "a run of embed.{} with other arguments is in progress on space '{name}'; repeat the call with its arguments to carry it on, or pass restart: true to start this one",
+                    procedure_name(r.procedure)
+                )));
+            }
+            if let Some(why) = quiet(g, &r, job.source(), existing.as_ref()) {
+                return Err(Error::Msg(format!(
+                    "{why}, so the run on space '{name}' must start again: repeat the call with restart: true"
+                )));
+            }
+            Some(r)
+        }
+        None => None,
+    };
+
+    let mut target;
+    if run.is_some() {
+        target = existing.clone().ok_or_else(|| {
+            Error::Msg(format!(
+                "space '{name}' is gone; repeat the call with restart: true"
+            ))
+        })?;
+    } else {
+        // A new run: an update when asked for and answerable.
+        let mut fresh = Run {
+            num: next_run_number(g),
+            procedure: job.procedure(),
+            config: config.clone(),
+            ..Run::default()
+        };
+        if fresh.num == u32::MAX {
+            return Err(Error::Msg(
+                "this database has used every run number there is; DROP EXTENSION embed and CREATE EXTENSION embed start again".into(),
+            ));
+        }
+        if update {
+            match existing
+                .as_ref()
+                .filter(|e| e.config == def.config && e.algorithm == def.algorithm)
+                .ok_or_else(|| format!("space '{name}' does not exist with these arguments"))
+                .and_then(|e| update_base(g, &name, Some(e), job.source()))
+            {
+                Ok(base) => {
+                    fresh.update = true;
+                    fresh.base = base;
+                }
+                Err(why) if otherwise => fresh.why = format!("{why}; a full run was made"),
+                Err(why) => {
+                    return Err(Error::Msg(format!(
+                        "cannot bring space '{name}' up to date from what changed: {why}. Pass otherwise: 'full' to make a full run instead, or run it without update: true"
+                    )))
+                }
+            }
+        }
+        let (made, _) = vector::create(g, def.clone())?;
+        target = made;
+        vector::unmark(g, &target)?;
+        g.ext_write(
+            NS,
+            vec![(b"n".to_vec(), (fresh.num + 1).to_be_bytes().to_vec())],
+            Vec::new(),
+        )?;
+        fresh.phase = job.first(fresh.update);
+        run = Some(fresh);
+    }
+    let mut run = run.unwrap();
+    target = vector::space(g, &name).unwrap_or(target);
+    run.calls += 1;
+    let mut cx = Cx {
+        target,
+        src: job.source().cloned(),
+        out: Out::new(),
+        left: limit,
+        handled: 0,
+    };
+    let mut done = false;
+    if run.phase != CLEANUP {
+        if job.advance(g, &mut run, &mut cx)? {
+            run.next(CLEANUP);
+        }
+    }
+    let target = cx.target.clone();
+    cx.out.flush(g, &target)?;
+    if run.phase == CLEANUP && cleanup(g, &mut run, &mut cx)? {
+        done = true;
+    }
+    run.steps += cx.handled;
+    let stopped = (!done).then(|| {
+        let at = if run.cursor.len() == 8 {
+            format!(" after {}", run.cursor_u64())
+        } else if run.cursor.is_empty() {
+            String::new()
+        } else {
+            format!(" after record {}", hex(&run.cursor))
+        };
+        format!("{} {}{at}", phase_name(run.phase), run.level)
+    });
+    if done {
+        let pos = g.log_end();
+        g.ext_write(
+            NS,
+            vec![(
+                done_key(&name),
+                done_value(&Done {
+                    sid: target.sid,
+                    created: target.created,
+                    pos,
+                }),
+            )],
+            vec![run_key(&name)],
+        )?;
+    } else {
+        save_run(g, &name, &mut run)?;
+    }
+    let mode = if run.update { "update" } else { "full" };
+    let row = vec![
+        Value::Text(name.clone()),
+        Value::Text(job.name().into()),
+        Value::Text(mode.into()),
+        Value::Bool(done),
+        Value::Text(phase_name(run.phase).into()),
+        stopped.clone().map(Value::Text).unwrap_or(Value::Null),
+        Value::Int(cx.handled as i64),
+        Value::Int(run.affected as i64),
+        Value::Int(run.recomputed as i64),
+        Value::Int(run.written as i64),
+        Value::Int(run.removed as i64),
+        Value::Int(run.calls as i64),
+        if run.why.is_empty() {
+            Value::Null
+        } else {
+            Value::Text(run.why.clone())
+        },
+    ];
+    let mut r = QueryResult::table(COLUMNS.iter().map(|c| c.to_string()).collect(), vec![row]);
+    r.touched = cx.handled as usize;
+    r.message = Some(if done {
+        format!(
+            "embed.{} {mode} of space '{name}' is done: {} vectors written, {} removed{}; it is not recorded complete: CALL vector.complete(space: '{name}') records it",
+            job.name(),
+            run.written,
+            run.removed,
+            if run.update {
+                format!(", {} recomputed of {} within reach of what changed", run.recomputed, run.affected)
+            } else {
+                String::new()
+            }
+        )
+    } else {
+        format!(
+            "embed.{} {mode} of space '{name}' stopped at {} after {} records; repeat the call with the same arguments to carry it on",
+            job.name(),
+            stopped.unwrap_or_default(),
+            cx.handled
+        )
+    });
+    Ok(r)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn procedure_name(p: u8) -> &'static str {
+    match p {
+        1 => "fastrp",
+        2 => "propagate",
+        3 => "pool",
+        4 => "edges",
+        _ => "?",
+    }
+}
+
+/// Remove a run's records and its run record, in this call.
+fn cancel_run(g: &mut Graph, run: &Run) -> Result<()> {
+    for &tag in RUN_TAGS {
+        if tag == b' ' {
+            continue;
+        }
+        let prefix = key(tag, run.num, &[]);
+        loop {
+            let batch = scan(g, &prefix, None, FLUSH);
+            if batch.is_empty() {
+                break;
+            }
+            step(batch.len() as u64)?;
+            g.ext_write(NS, Vec::new(), batch.into_iter().map(|(k, _)| k).collect())?;
+        }
+    }
+    Ok(())
+}
+
+fn runs_proc(g: &Graph) -> Result<QueryResult> {
+    let mut rows = Vec::new();
+    for (k, v) in scan(g, b"r", None, usize::MAX) {
+        let name = String::from_utf8_lossy(&k[1..]).into_owned();
+        match Run::decode(&v) {
+            Some(r) => rows.push(vec![
+                Value::Text(name),
+                Value::Text(procedure_name(r.procedure).into()),
+                Value::Text(if r.update { "update" } else { "full" }.into()),
+                Value::Text(phase_name(r.phase).into()),
+                Value::Int(r.level as i64),
+                Value::Int(r.steps as i64),
+                Value::Int(r.calls as i64),
+            ]),
+            None => rows.push(vec![
+                Value::Text(name),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ]),
+        }
+    }
+    Ok(QueryResult::table(
+        [
+            "space",
+            "procedure",
+            "mode",
+            "phase",
+            "level",
+            "handled",
+            "calls",
+        ]
+        .iter()
+        .map(|c| c.to_string())
+        .collect(),
+        rows,
+    ))
+}
+
+fn cancel_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
+    let name = target_name(a)?;
+    let Some(r) = g.ext_get(NS, &run_key(&name)) else {
+        return Ok(QueryResult::message(format!(
+            "no run in progress on space '{name}'"
+        )));
+    };
+    if let Some(run) = Run::decode(&r) {
+        cancel_run(g, &run)?;
+    }
+    g.ext_write(NS, Vec::new(), vec![run_key(&name)])?;
+    let mut q = QueryResult::message(format!(
+        "the run on space '{name}' is forgotten; what it had written to the space stays, and the space is not recorded complete"
+    ));
+    q.touched = 1;
+    Ok(q)
+}
+
+impl Extension for Embed {
+    fn name(&self) -> &str {
+        NS
+    }
+    fn version(&self) -> &str {
+        "1.0"
+    }
+    fn summary(&self) -> &str {
+        "vectors from the graph's structure (FastRP, propagation, pooling, edges) into vector spaces, kept up to date from what changed"
+    }
+    fn procedures(&self) -> &[Spec] {
+        PROCEDURES
+    }
+    fn call(&self, g: &mut Graph, procedure: &str, a: &Args) -> Result<QueryResult> {
+        match procedure {
+            "fastrp" => drive(g, a, &layered::fastrp(g, a)?),
+            "propagate" => drive(g, a, &layered::propagate(g, a)?),
+            "pool" => drive(g, a, &pool::pool(g, a)?),
+            "edges" => drive(g, a, &edges::edges(g, a)?),
+            "runs" => runs_proc(g),
+            "cancel" => cancel_proc(g, a),
+            _ => unreachable!("dispatch checks the procedure list"),
+        }
+    }
+}
+
+// ------------------------------------------------------- shared phases
+
+/// Collect into the reach set (`a<run><id>`, distance 0) every node the
+/// journal names since the base (`kinds`), then (phase `next_source`)
+/// every node whose source vector was put since. Returns true when both
+/// are done.
+fn collect(g: &mut Graph, run: &mut Run, cx: &mut Cx, kinds: &[Kind], tag: u8) -> Result<bool> {
+    loop {
+        let after = (run.cursor.len() == 9).then(|| {
+            let k = Kind::ALL[run.cursor[0] as usize % 3];
+            (k, u64::from_be_bytes(run.cursor[1..].try_into().unwrap()))
+        });
+        let (list, more) = changes::since(g, run.base, kinds, after, SCAN)?;
+        for e in &list {
+            if !cx.take()? {
+                return Ok(false);
+            }
+            if mark_new(g, cx, tag, run.num, e.id, 0)? {
+                run.affected += 1;
+            }
+            let kb = Kind::ALL.iter().position(|k| *k == e.kind).unwrap() as u8;
+            run.cursor = std::iter::once(kb).chain(e.id.to_be_bytes()).collect();
+        }
+        if !more {
+            return Ok(true);
+        }
+    }
+}
+
+/// Every node whose vector in the source space was put after the base
+/// (the source's metadata is read only when the space was put to since).
+fn collect_source(g: &mut Graph, run: &mut Run, cx: &mut Cx, tag: u8) -> Result<bool> {
+    let Some(src) = cx.src.clone() else {
+        return Ok(true);
+    };
+    if vector::touched(g, &src).put <= run.base {
+        return Ok(true);
+    }
+    loop {
+        let after = (!run.cursor.is_empty()).then(|| run.cursor.clone());
+        let batch = vector::metas_after(g, &src, after.as_deref(), SCAN);
+        if batch.is_empty() {
+            return Ok(true);
+        }
+        for (tb, rev) in batch {
+            if !cx.take()? {
+                return Ok(false);
+            }
+            if rev > run.base {
+                if let Ok(b) = <[u8; 8]>::try_from(tb.as_slice()) {
+                    if mark_new(g, cx, tag, run.num, u64::from_be_bytes(b), 0)? {
+                        run.affected += 1;
+                    }
+                }
+            }
+            run.cursor = tb;
+        }
+    }
+}
+
+/// Mark `id` in a set with `dist` unless it is there already.
+fn mark_new(g: &mut Graph, cx: &mut Cx, tag: u8, num: u32, id: u64, dist: u8) -> Result<bool> {
+    let k = key(tag, num, &id.to_be_bytes());
+    if cx.out.pend.contains(&k) || g.ext_get(NS, &k).is_some() {
+        return Ok(false);
+    }
+    cx.out.put(g, k, vec![dist])?;
+    Ok(true)
+}
+
+/// One level of a breadth-first walk over a stored set: every member at
+/// distance `level - 1` adds its neighbours (`back`: against the followed
+/// direction) at distance `level`. Returns true when the level is done.
+fn widen(
+    g: &mut Graph,
+    run: &mut Run,
+    cx: &mut Cx,
+    follow: &Follow,
+    tag: u8,
+    back: bool,
+) -> Result<bool> {
+    let prefix = key(tag, run.num, &[]);
+    let want = run.level - 1;
+    loop {
+        let after = (!run.cursor.is_empty()).then(|| key(tag, run.num, &run.cursor));
+        let batch = scan(g, &prefix, after.as_deref(), SCAN);
+        if batch.is_empty() {
+            return Ok(true);
+        }
+        for (k, v) in batch {
+            if !cx.take()? {
+                return Ok(false);
+            }
+            let id = u64::from_be_bytes(k[5..13].try_into().unwrap());
+            if v.first() == Some(&want) {
+                let mut nb = BTreeSet::new();
+                follow.each(g, id, back, |a| {
+                    nb.insert(a.other);
+                });
+                step(nb.len() as u64)?;
+                for o in nb {
+                    if mark_new(g, cx, tag, run.num, o, run.level)? && tag == b'a' {
+                        run.affected += 1;
+                    }
+                }
+            }
+            run.cursor = k[5..].to_vec();
+        }
+    }
+}
