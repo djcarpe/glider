@@ -1024,7 +1024,7 @@ What is true now, and what this slice decided where the plan was open:
   `m<space><id>` the revision it was written at and the source hash. Ids
   are 8 bytes big-endian, so vectors sort by id; a key space files its
   vectors under the key's bytes. Vector and metadata are apart so that a
-  search reads nothing but floats and a put whose hash is unchanged
+  search reads nothing but floats and `confirm` of an unchanged source
   rewrites only 8 bytes and the hash. A vector costs **4 bytes a dimension
   and 48 bytes beside**, plus its hash: 4.75 bytes a dimension at 64
   dimensions, 4.13 at 384, 4.06 at 768, counted as keys with the namespace
@@ -1039,31 +1039,53 @@ What is true now, and what this slice decided where the plan was open:
   normalised space normalises* (in 64-bit floats, then stored as 32-bit),
   it does not refuse. All vectors of one call carry the same revision,
   `log_end()` before the call's single record (the journal's convention).
-  A hash given and equal to the stored one rewrites only the metadata:
-  the vector is recorded as current at the new revision, 90 log
-  bytes against 1,650 for a 384-dimension vector (the call's whole record); the vector may
-  then be `null` (an unchanged hash with no vector, or a vector with no
-  matching hash, is refused). The hash is trusted: a different vector
-  passed with the same hash is not stored.
+  **A put always stores what it is given** (after the space's
+  normalisation), whatever hash it carries: `get` afterwards returns it.
+  The cheap path for unchanged sources is its own call,
+  `vector.confirm(space:, ids:, hashes:)`, which takes no vectors: it
+  marks as current (rewrites the revision of) the vectors whose stored
+  hash equals the one given, and returns the ids that did not match
+  (`hash differs`, `no vector`, `no hash stored`), which is the list a
+  maintainer then makes vectors for. Under 200 log bytes for one vector,
+  against 1,650 for putting a 384-dimension one. (The first version took
+  a put with an unchanged hash as "current" and dropped the vector given;
+  the review's
+  `a_put_with_an_unchanged_hash_does_not_silently_keep_another_vector`
+  failed before.)
 - **Search is exact.** Every candidate is scored, the best `top` (at most
   10,000) kept in a bounded heap, ties to the lower id (key spaces: the
   lower key, bytewise). Scores in 64-bit floats, element by element in
-  index order, with the query normalised when the metric is `cosine` or
-  the space is normalised: `cosine` is q·s/|s| (q·s in a normalised
-  space), `dot` q·s, `l2` −|q−s|, negated so that for every metric higher
-  is closer and `min_score:` means the same thing. The test compares every
-  metric, normalised or not, with ties, `top` from 1 to more than the
-  space, with `labels:` and `min_score:`, against a brute-force
-  computation of that definition, on both tiers, score for score.
-  `labels:` makes the label members the candidates (read from the label
-  index a batch at a time) instead of every vector; it applies to node
-  spaces only. A query of the wrong length, not finite, or all zeros
-  where it must be normalised is refused.
+  index order, written as a loop from `+0.0` (a library `sum` starts at
+  `-0.0` on current Rust and at `+0.0` on 1.74, which changed the sign of
+  an exact zero between toolchains), and with a negative zero made
+  positive, so scores equal as numbers are equal as bits and tie to the
+  lower id on every toolchain and target; the query is normalised when
+  the metric is `cosine` or the space is normalised: `cosine` is q·s/|s|
+  (q·s in a normalised space), `dot` q·s, `l2` −|q−s|, negated so that for
+  every metric higher is closer and `min_score:` means the same thing. A
+  query is held to the stored vectors' rule: every element a finite
+  32-bit float. Then no score can overflow: each term is below 1.2e77 and
+  65,536 of them below 7.6e81, far inside f64; a score that is not finite
+  all the same (a record corrupted below the engine) refuses the search
+  rather than ranks on it. The tests compare every metric, normalised or
+  not, with ties, `top` from 1 to more than the space, with `labels:` and
+  `min_score:`, against a brute-force computation written in the test
+  with its own loops and ranking by numeric equality (`partial_cmp`, not
+  `total_cmp`), on both tiers, on stable and on 1.74. `labels:` makes the
+  label members the candidates (read from the label index a batch at a
+  time) instead of every vector; it applies to node spaces only. A query
+  of the wrong length, outside the 32-bit range, or all zeros where it
+  must be normalised is refused.
 - **Similar.** `similar` reads the stored vector of `id:` (or `key:`) and
-  searches its own space, or `in:` another one only when dimensions,
-  metric, algorithm, model and model version agree; otherwise it is
-  refused naming every field that differs. Decided: the vector searched
-  from is not listed when the two spaces are about the same kind of thing.
+  searches its own space, or `in:` another one only when every field that
+  bears on what a vector means agrees: dimensions, metric, normalised or
+  not, algorithm, configuration, model, model version and code version;
+  otherwise it is refused naming every field that differs. Decided: `of`
+  and `follows` need not agree (a node's vector may be compared with an
+  edge's made the same way); `labels`, `at` and the name do not bear on
+  meaning. `normalized` must agree whatever the metric, cosine included,
+  so the rule has no exceptions. The vector searched from is not listed
+  when the two spaces are about the same kind of thing.
 - **Deletes.** A deleted node's vectors go with it in the same transaction,
   in every node space, by every path G4 lists (`DELETE`, the API,
   `apply_op`); a deleted edge's in every edge space, including the edges a
@@ -1084,9 +1106,9 @@ What is true now, and what this slice decided where the plan was open:
     did: **this is where the engine's knowledge stops**. The journal says
     which nodes' own edges changed and nothing about reach; a procedure
     that computes such vectors works out its own reach from the changed
-    ids and puts what it recomputes; or that position, the space's creation or
-    its last change lies past the database's `log_end()` (never trusted,
-    whatever the journal says);
+    ids and puts what it recomputes. Also stale: a vector whose position,
+    or its space's creation or last change, lies past the database's
+    `log_end()` (never trusted, whatever the journal says);
   - *unknown*: `changes` is not installed or cannot answer (purging,
     holding positions past the database's), the vector was written before
     the journal's floor (before it was installed, released past, pushed
@@ -1097,16 +1119,19 @@ What is true now, and what this slice decided where the plan was open:
   - *missing* is the fourth state, for nodes of the space's `labels` that
     have no vector (a node with two of them is counted once).
 
-  **Whether a space is current, cheaply.** Counting the states reads every
-  vector, and a search is asked on behalf of a waiting user, so a search
-  does not count by default. It reports `space current: yes` (established
-  complete at revision P, and nothing it follows has made a vector stale
-  or a node missing since), `no` (established at P, and since then a
-  named vector went stale or a node of its labels has none), or `unknown`
-  (not established, or the engine cannot tell), with P where there is one.
-  `yes` is never said without a count that found the space entirely
-  fresh. *Who records it and when*: only `CALL vector.complete(space:)`,
-  an explicit act a maintainer runs after bringing a space up to date. It
+  **Whether a space is current, at a constant cost.** Counting the states
+  reads every vector, and a search is asked on behalf of a waiting user,
+  so a search does not count by default. It reports `space current: yes`
+  (recorded complete at revision P and nothing at all written to the
+  database since), `undetermined` (recorded complete at P, and the
+  database has been written to since: whether that touches this space has
+  not been established; worded so it reads as neither fresh nor stale, and
+  naming `vector.stale`, `counts: true` and `vector.complete`, which
+  establish it), or `unknown` (never recorded since the space last lost a
+  vector, or the record cannot be trusted). `yes` is never said without a
+  count that found the space entirely fresh and nothing written since.
+  *Who records it and when*: only `CALL vector.complete(space:)`, an
+  explicit act a maintainer runs after bringing a space up to date. It
   counts the space and, only when no vector is stale or unknown and no
   node of its labels lacks one, writes one record, `k<space>`, holding
   the position the count started at (P) and the end of that record itself
@@ -1118,29 +1143,34 @@ What is true now, and what this slice decided where the plan was open:
   space (`no_question_writes_whatever_state_the_space_is_in`). A question
   that writes would move the revision (D2), make other derived data judged
   by position look stale, join and fail with a caller's transaction, and
-  be impossible with read-only access. `put` and `delete` never record
-  completeness either, even when a batch would leave a space complete. *How it is read*: when
-  the log ends where that record ends (nothing at all was written since),
-  `yes` at once; otherwise the journal must answer for P (installed,
-  floor at or below P, not purging), and its entries of the kinds the
-  space follows changed after P are walked: one whose vector is older
-  than the change, or a node of the labels without a vector, makes it
-  `no`; none, `yes`. A put after P writes fresh vectors and keeps it; a
-  delete of a vector (`vector.delete`, or a node's or edge's delete)
-  removes the record; `CLEAR` wipes it. *Where it is not trusted*: P, the
-  record's end, the space's creation or last change past `log_end()`
-  (an image or a copy of a later state), a floor raised past P (release,
-  the cap, a `CLEAR`), the journal dropped and installed again (its floor
-  is the reinstall), and, for a key space, any node or edge change since
-  P (`unknown`). A put that fails takes its statement back, and a failed
-  block rolls back the record with it. Shown by
-  `a_search_says_cheaply_whether_its_space_is_current_and_never_claims_what_it_has_not_established`
-  and `the_record_that_a_space_is_current_is_not_trusted_where_it_must_not_be`.
+  be impossible with read-only access. `put`, `confirm` and `delete` never
+  record completeness either, even when a batch would leave a space
+  complete. *How it is read*: `yes` when the log ends where that record
+  ends, or one commit marker later and committed; otherwise
+  `undetermined`. The journal is never read for it: the first version
+  walked the journal's entries since P on every search, which the review
+  measured at 57 ms for a 10-vector space beside 200,000 entries
+  (`a_default_search_on_a_small_space_does_not_walk_the_whole_journal`
+  failed before). A delete of a vector (`vector.delete`, or a node's or
+  edge's delete) removes the record; `CLEAR`, `vector.drop` and `DROP
+  EXTENSION vector` remove it with everything else. *Where it is not
+  trusted*: P, the record's end, the space's creation or last change past
+  `log_end()` (an image or a copy of a later state): `unknown`. Anything
+  written since, a floor raised in the journal or the journal dropped and
+  installed again included, is `undetermined`, and a count then judges
+  each vector against the journal as above. A put that fails takes its
+  statement back, and a failed block rolls back the record with it. Shown
+  by
+  `a_search_says_cheaply_whether_its_space_is_current_and_never_claims_what_it_has_not_established`,
+  `the_record_that_a_space_is_current_is_not_trusted_where_it_must_not_be`,
+  and the review's
+  `no_mutation_leaves_a_space_said_current_when_a_count_says_otherwise`
+  (18 kinds of change, four kinds of space).
   The exact counts stay available: `counts: true` on `search`/`similar`
   (in the message), `vector.spaces(counts: true)` (columns `stale`,
   `missing`, `unknown`; `current` and `current_since` are always there),
-  and `vector.stale`. `fresh: "require"` uses the record when it is
-  valid ("established from the record, without a count" in the message)
+  and `vector.stale`. `fresh: "require"` uses the record when it says
+  `yes` ("established from the record, without a count" in the message)
   and otherwise counts without recording, and says so, naming
   `vector.complete`, so a caller who keeps taking the slow path knows to
   record the space once it is up to date. It refuses unless the space is
@@ -1185,7 +1215,7 @@ What is true now, and what this slice decided where the plan was open:
   over vectors or members passes through `step(n)` in `src/ext/vector.rs`,
   one line per vector, the one place G2 is to count.
 - **For other extensions** (`glider::ext::vector`): `spaces`, `space`,
-  `stats`, `get`, `put` (with `Item`), `delete`, `prepare`, `score`,
+  `stats`, `get`, `put` (with `Item`), `confirm`, `delete`, `current`, `prepare`, `score`,
   `search` (with `Search`, returning ids and scores), `Judge` (a vector's
   state and why) and `tally`.
 - Left out, as planned: an approximate index (G17, only if exact search

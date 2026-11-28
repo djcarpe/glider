@@ -187,7 +187,9 @@ fn brute(
         })
         .filter(|(_, sc)| min.map_or(true, |m| *sc >= m))
         .collect();
-    s.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    // Equal as numbers is a tie (a negative zero equals a positive one),
+    // broken to the lower id: not `total_cmp`, which orders -0.0 first.
+    s.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
     s.truncate(top);
     s
 }
@@ -416,7 +418,7 @@ fn put_refuses_what_does_not_fit_and_writes_nothing_when_it_does() {
             "c",
             ilist(&ids),
             Value::List(vec![vlist(&[1.0, 2.0, 3.0]), Value::Null]),
-            "no vector given",
+            "vector.confirm",
         ),
         (
             "c",
@@ -486,7 +488,7 @@ fn put_refuses_what_does_not_fit_and_writes_nothing_when_it_does() {
 }
 
 #[test]
-fn a_put_with_an_unchanged_hash_only_records_that_the_vector_is_current() {
+fn confirm_marks_unchanged_sources_current_and_a_put_always_stores_what_it_is_given() {
     let mut g = Graph::memory();
     q(&mut g, "CREATE EXTENSION changes");
     q(&mut g, "CREATE EXTENSION vector");
@@ -494,47 +496,81 @@ fn a_put_with_an_unchanged_hash_only_records_that_the_vector_is_current() {
         &mut g,
         "CALL vector.create(space: 't', dims: 384, model: 'm')",
     );
-    let ids = nodes(&mut g, "Doc", 2);
+    let ids = nodes(&mut g, "Doc", 3);
     let mut r = Rng(9);
-    let vs: Vec<Vec<f64>> = (0..2)
+    let vs: Vec<Vec<f64>> = (0..3)
         .map(|_| (0..384).map(|_| r.fine()).collect())
         .collect();
-    let all = Value::List(vs.iter().map(|v| vlist(v)).collect());
     qp(
         &mut g,
         "CALL vector.put(space: 't', ids: $ids, vectors: $vs, hashes: ['a', 'b'])",
-        &[("ids", ilist(&ids)), ("vs", all.clone())],
+        &[
+            ("ids", ilist(&ids[..2])),
+            (
+                "vs",
+                Value::List(vs[..2].iter().map(|v| vlist(v)).collect()),
+            ),
+        ],
     );
     let s = vector::space(&g, "t").unwrap();
     let (v0, m0) = vector::get(&g, &s, &Target::Id(ids[0])).unwrap();
     assert_eq!(m0.hash.as_deref(), Some("a"));
     let bytes = field(&space_row(&mut g, "t"), "bytes");
 
-    // The node's text changes, but its source hash does not.
+    // Both nodes' text changes; one source hashes the same, one not.
     g.set_node_prop(ids[0], "text", Value::from("reworded"))
         .unwrap();
-    let st = q(&mut g, "CALL vector.stale(space: 't')");
-    assert_eq!(st.rows.len(), 1);
-    assert_eq!(st.rows[0][1], Value::from("stale"));
+    g.set_node_prop(ids[1], "text", Value::from("rewritten"))
+        .unwrap();
+    assert_eq!(stale_all(&mut g, "t", 10).0.len(), 2);
 
-    // With the same hash and no vector: only the revision is rewritten.
+    // confirm marks the unchanged one current, untouched, and lists the
+    // rest: a hash that differs, and an id with no vector.
     let before = g.revision();
     let r = q(
         &mut g,
         &format!(
-            "CALL vector.put(space: 't', ids: [{}], vectors: [null], hashes: ['a'])",
-            ids[0]
+            "CALL vector.confirm(space: 't', ids: [{}, {}, {}], hashes: ['a', 'b-new', 'c'])",
+            ids[0], ids[1], ids[2]
         ),
     );
-    assert!(r.message.unwrap().contains("1 unchanged by hash"));
     let cost = g.revision() - before;
+    assert_eq!(r.columns, vec!["id", "why"]);
+    assert_eq!(
+        r.rows,
+        vec![
+            vec![Value::Int(ids[1] as i64), Value::from("hash differs")],
+            vec![Value::Int(ids[2] as i64), Value::from("no vector")],
+        ]
+    );
+    assert!(r.message.unwrap().contains("1 vectors marked current"));
     let (v1, m1) = vector::get(&g, &s, &Target::Id(ids[0])).unwrap();
     assert_eq!(v1, v0);
     assert!(m1.revision > m0.revision);
     assert_eq!(field(&space_row(&mut g, "t"), "bytes"), bytes);
-    assert_eq!(q(&mut g, "CALL vector.stale(space: 't')").rows.len(), 0);
+    let stale: Vec<i64> = stale_all(&mut g, "t", 10)
+        .0
+        .iter()
+        .map(|r| r[0].as_i64().unwrap())
+        .collect();
+    assert_eq!(stale, vec![ids[1] as i64]);
+    eprintln!("log bytes for a confirm of one vector: {cost}");
+    assert!(cost < 200, "{cost}");
+    err(
+        &mut g,
+        &format!(
+            "CALL vector.confirm(space: 't', ids: [{}], hashes: ['a'], vectors: [[1]])",
+            ids[0]
+        ),
+        &[],
+    );
+    err(
+        &mut g,
+        &format!("CALL vector.confirm(space: 't', ids: [{}])", ids[0]),
+        &[],
+    );
 
-    // With the same hash and the vector given: still only the revision.
+    // A put with the stored hash and another vector stores that vector.
     let before = g.revision();
     qp(
         &mut g,
@@ -542,23 +578,12 @@ fn a_put_with_an_unchanged_hash_only_records_that_the_vector_is_current() {
             "CALL vector.put(space: 't', ids: [{}], vectors: $vs, hashes: ['b'])",
             ids[1]
         ),
-        &[("vs", Value::List(vec![vlist(&vs[1])]))],
-    );
-    let same_cost = g.revision() - before;
-    // A changed hash rewrites the vector.
-    let before = g.revision();
-    qp(
-        &mut g,
-        &format!(
-            "CALL vector.put(space: 't', ids: [{}], vectors: $vs, hashes: ['b2'])",
-            ids[1]
-        ),
-        &[("vs", Value::List(vec![vlist(&vs[0])]))],
+        &[("vs", Value::List(vec![vlist(&vs[2])]))],
     );
     let full_cost = g.revision() - before;
-    eprintln!("log bytes: hash unchanged {cost} / {same_cost}, rewritten {full_cost}");
-    assert!(cost < 200 && same_cost < 200, "{cost} {same_cost}");
     assert!(full_cost > 4 * 384, "{full_cost}");
+    let (v2, _) = vector::get(&g, &s, &Target::Id(ids[1])).unwrap();
+    assert_eq!(v2, vs[2].iter().map(|x| *x as f32).collect::<Vec<_>>());
     let h = q(
         &mut g,
         &format!(
@@ -568,7 +593,7 @@ fn a_put_with_an_unchanged_hash_only_records_that_the_vector_is_current() {
     );
     assert_eq!(h.columns, vec!["id", "revision", "hash", "state"]);
     assert_eq!(h.rows[0][2], Value::from("a"));
-    assert_eq!(h.rows[1][2], Value::from("b2"));
+    assert_eq!(h.rows[1][2], Value::from("b"));
     assert_eq!(h.rows[2][1], Value::Null);
     assert_eq!(h.rows[2][2], Value::Null);
 }
@@ -1571,7 +1596,7 @@ fn a_search_says_cheaply_whether_its_space_is_current_and_never_claims_what_it_h
     assert_eq!(r.rows[0][1], Value::Bool(true));
     let m = search_msg(&mut g, "s", "");
     assert!(
-        m.contains("space current: yes, established complete at revision"),
+        m.contains("space current: yes, recorded complete at revision"),
         "{m}"
     );
     let since = field(&space_row(&mut g, "s"), "current_since")
@@ -1584,45 +1609,58 @@ fn a_search_says_cheaply_whether_its_space_is_current_and_never_claims_what_it_h
         "{m}"
     );
     assert!(m.contains("established from the record"), "{m}");
-    // A write that touches nothing of it: still current, from the journal.
+    // Any write since: undetermined, worded as neither fresh nor stale,
+    // naming what establishes it; at a constant cost.
     let other = nodes(&mut g, "Other", 1)[0];
     g.set_node_prop(other, "x", Value::Int(1)).unwrap();
-    assert!(search_msg(&mut g, "s", "").contains("space current: yes"));
-    // A new vector is fresh: still current, and still since the same point.
-    let extra = nodes(&mut g, "Doc", 1)[0];
     let m = search_msg(&mut g, "s", "");
+    assert!(m.contains("space current: undetermined"), "{m}");
     assert!(
-        m.contains("space current: no") && m.contains(&format!("node {extra} has a label")),
+        m.contains("has not been established") && m.contains("vector.complete"),
         "{m}"
     );
-    put(&mut g, "s", &[extra], &[vec![3.0, 1.0]]);
-    assert!(search_msg(&mut g, "s", "").contains("space current: yes"));
+    assert!(!m.contains("fresh") && !m.contains("stale 1"), "{m}");
+    assert_eq!(current_of(&mut g, "s"), "undetermined");
     assert_eq!(
         field(&space_row(&mut g, "s"), "current_since")
             .as_i64()
             .unwrap(),
         since
     );
-    // A change to one of its nodes: no, naming it; put again: yes.
+    // `require` then counts (the space is in fact fresh), says so, and
+    // records nothing; `complete` records it again.
+    let m = search_msg(&mut g, "s", ", fresh: 'require'");
+    assert!(
+        m.contains("counted: stale 0, missing 0, unknown 0") && m.contains("CALL vector.complete"),
+        "{m}"
+    );
+    assert_eq!(current_of(&mut g, "s"), "undetermined");
+    q(&mut g, "CALL vector.complete(space: 's')");
+    assert!(search_msg(&mut g, "s", "").contains("space current: yes"));
+    // A change to one of its nodes: undetermined; a count shows it stale
+    // and `require` refuses.
     g.set_node_prop(docs[1], "text", Value::from("new"))
         .unwrap();
     let m = search_msg(&mut g, "s", "");
-    assert!(
-        m.contains("space current: no") && m.contains(&format!("node {}", docs[1])),
-        "{m}"
-    );
-    assert_eq!(current_of(&mut g, "s"), "no");
-    err(
+    assert!(m.contains("space current: undetermined"), "{m}");
+    let m = search_msg(&mut g, "s", ", counts: true");
+    assert!(m.contains("counted: stale 1, missing 0, unknown 0"), "{m}");
+    let e = err(
         &mut g,
         "CALL vector.search(space: 's', vector: [1, 0], fresh: 'require')",
         &[],
     );
+    assert!(e.contains("stale 1"), "{e}");
+    let r = q(&mut g, "CALL vector.complete(space: 's')");
+    assert_eq!(r.rows[0][1], Value::Bool(false));
     put(&mut g, "s", &docs[1..2], &[vec![0.0, 1.0]]);
-    assert!(search_msg(&mut g, "s", "").contains("space current: yes"));
-    // A vector deleted: no longer known complete.
+    assert_eq!(current_of(&mut g, "s"), "undetermined");
+    q(&mut g, "CALL vector.complete(space: 's')");
+    assert_eq!(current_of(&mut g, "s"), "yes");
+    // A vector deleted: no longer recorded complete.
     q(
         &mut g,
-        &format!("CALL vector.delete(space: 's', ids: [{extra}])"),
+        &format!("CALL vector.delete(space: 's', ids: [{}])", docs[3]),
     );
     assert!(search_msg(&mut g, "s", "").contains("space current: unknown"));
     let e = err(
@@ -1631,15 +1669,9 @@ fn a_search_says_cheaply_whether_its_space_is_current_and_never_claims_what_it_h
         &[],
     );
     assert!(e.contains("missing 1"), "{e}");
-    put(&mut g, "s", &[extra], &[vec![3.0, 1.0]]);
-    // `require` counts when it must, says so, and records nothing.
-    let m = search_msg(&mut g, "s", ", fresh: 'require'");
-    assert!(m.contains("counted: stale 0, missing 0, unknown 0"), "{m}");
-    assert!(m.contains("CALL vector.complete"), "{m}");
-    assert!(search_msg(&mut g, "s", "").contains("space current: unknown"));
-    q(&mut g, "CALL vector.complete(space: 's')");
-    assert!(search_msg(&mut g, "s", "").contains("space current: yes"));
     // spaces() counts on request.
+    put(&mut g, "s", &docs[3..], &[vec![2.0, 1.0]]);
+    q(&mut g, "CALL vector.complete(space: 's')");
     q(
         &mut g,
         &format!("MATCH (n) WHERE id(n) = {} SET n.text = 'x'", docs[0]),
@@ -1648,7 +1680,7 @@ fn a_search_says_cheaply_whether_its_space_is_current_and_never_claims_what_it_h
     let row: Vec<(String, Value)> = r.columns.into_iter().zip(r.rows[0].clone()).collect();
     assert_eq!(field(&row, "stale"), Value::Int(1));
     assert_eq!(field(&row, "missing"), Value::Int(0));
-    assert_eq!(field(&row, "current"), Value::from("no"));
+    assert_eq!(field(&row, "current"), Value::from("undetermined"));
     assert_eq!(field(&space_row(&mut g, "s"), "stale"), Value::Null);
 }
 
@@ -1678,7 +1710,12 @@ fn the_record_that_a_space_is_current_is_not_trusted_where_it_must_not_be() {
     nodes(&mut g, "Other", 1);
     let now = g.revision();
     q(&mut g, &format!("CALL changes.release(below: {now})"));
-    assert_eq!(current_of(&mut g, "s"), "unknown");
+    assert_eq!(current_of(&mut g, "s"), "undetermined");
+    err(
+        &mut g,
+        "CALL vector.search(space: 's', vector: [1, 0], fresh: 'require')",
+        &[],
+    );
 
     // The journal dropped, a change made, the journal installed again.
     let mut g = Graph::memory();
@@ -1688,7 +1725,7 @@ fn the_record_that_a_space_is_current_is_not_trusted_where_it_must_not_be() {
         .unwrap();
     q(&mut g, "CREATE EXTENSION changes");
     let m = search_msg(&mut g, "s", "");
-    assert!(m.contains("space current: unknown"), "{m}");
+    assert!(m.contains("space current: undetermined"), "{m}");
     err(
         &mut g,
         "CALL vector.search(space: 's', vector: [1, 0], fresh: 'require')",
@@ -1776,11 +1813,11 @@ fn the_record_that_a_space_is_current_is_not_trusted_where_it_must_not_be() {
     let log = g.log_range(from, end).unwrap();
     let refs: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
     let (mut m, _) = Graph::from_replica(&refs, &[(from, &log)], u64::MAX, 1 << 20).unwrap();
-    assert_eq!(current_of(&mut g, "s"), "no");
-    assert_eq!(current_of(&mut m, "s"), "no");
+    assert_eq!(current_of(&mut g, "s"), "undetermined");
+    assert_eq!(current_of(&mut m, "s"), "undetermined");
     c.set_node_prop(docs[0], "text", Value::from("copy"))
         .unwrap();
-    assert_eq!(current_of(&mut c, "s"), "no");
+    assert_eq!(current_of(&mut c, "s"), "undetermined");
     drop(f);
     cleanup(&path);
 }
@@ -1841,7 +1878,7 @@ fn no_question_writes_whatever_state_the_space_is_in() {
     ask_all(&mut g, "yes");
     g.set_node_prop(docs[1], "text", Value::from("changed"))
         .unwrap();
-    ask_all(&mut g, "no");
+    ask_all(&mut g, "undetermined");
     // `complete` on a space that is not complete records nothing.
     let before = keyspace(&g, vector::NS);
     let rev = g.revision();
@@ -1853,7 +1890,7 @@ fn no_question_writes_whatever_state_the_space_is_in() {
     assert_eq!(g.revision(), rev);
     // Puts and deletes never record completeness on their own.
     put(&mut g, "s", &docs[1..2], &vs[1..2]);
-    assert_eq!(current_of(&mut g, "s"), "yes");
+    assert_eq!(current_of(&mut g, "s"), "undetermined");
     q(
         &mut g,
         &format!("CALL vector.delete(space: 's', ids: [{}])", docs[2]),
@@ -1861,4 +1898,199 @@ fn no_question_writes_whatever_state_the_space_is_in() {
     put(&mut g, "s", &docs[2..], &vs[2..]);
     assert_eq!(current_of(&mut g, "s"), "unknown");
     ask_all(&mut g, "unknown");
+}
+
+#[test]
+fn spaces_are_comparable_only_when_every_field_that_bears_on_meaning_agrees() {
+    let base = "dims: 2, metric: 'dot', normalized: false, algorithm: 'a', config: 'c', model: 'm', model_version: '1', code: 'k'";
+    let variants = [
+        ("dims", "dims: 3, metric: 'dot', normalized: false, algorithm: 'a', config: 'c', model: 'm', model_version: '1', code: 'k'"),
+        ("metric", "dims: 2, metric: 'l2', normalized: false, algorithm: 'a', config: 'c', model: 'm', model_version: '1', code: 'k'"),
+        ("normalized", "dims: 2, metric: 'dot', normalized: true, algorithm: 'a', config: 'c', model: 'm', model_version: '1', code: 'k'"),
+        ("algorithm", "dims: 2, metric: 'dot', normalized: false, algorithm: 'b', config: 'c', model: 'm', model_version: '1', code: 'k'"),
+        ("config", "dims: 2, metric: 'dot', normalized: false, algorithm: 'a', config: 'd', model: 'm', model_version: '1', code: 'k'"),
+        ("model", "dims: 2, metric: 'dot', normalized: false, algorithm: 'a', config: 'c', model: 'n', model_version: '1', code: 'k'"),
+        ("model_version", "dims: 2, metric: 'dot', normalized: false, algorithm: 'a', config: 'c', model: 'm', model_version: '2', code: 'k'"),
+        ("code", "dims: 2, metric: 'dot', normalized: false, algorithm: 'a', config: 'c', model: 'm', model_version: '1', code: 'j'"),
+    ];
+    let fields = [
+        "dims",
+        "metric",
+        "normalized",
+        "algorithm",
+        "config",
+        "model",
+        "model_version",
+        "code",
+    ];
+    let mut g = Graph::memory();
+    q(&mut g, "CREATE EXTENSION vector");
+    q(
+        &mut g,
+        &format!("CALL vector.create(space: 'base', {base})"),
+    );
+    q(
+        &mut g,
+        &format!("CALL vector.create(space: 'twin', {base}, of: 'edge')"),
+    );
+    let id = nodes(&mut g, "N", 1)[0];
+    put(&mut g, "base", &[id], &[vec![1.0, 2.0]]);
+    // Same meaning, about something else: comparable.
+    q(
+        &mut g,
+        &format!("CALL vector.similar(space: 'base', id: {id}, in: 'twin')"),
+    );
+    for (field_name, def) in variants {
+        let name = format!("v_{field_name}");
+        q(
+            &mut g,
+            &format!("CALL vector.create(space: '{name}', {def})"),
+        );
+        let e = err(
+            &mut g,
+            &format!("CALL vector.similar(space: 'base', id: {id}, in: '{name}')"),
+            &[],
+        );
+        let named: Vec<&str> = fields
+            .iter()
+            .copied()
+            .filter(|f| e.contains(&format!(" {f} ")) || e.contains(&format!("in {f} ")))
+            .collect();
+        assert_eq!(named, vec![field_name], "{field_name}: {e}");
+    }
+    // Two fields apart: both named.
+    q(&mut g, "CALL vector.create(space: 'two', dims: 2, metric: 'dot', normalized: false, algorithm: 'a', config: 'z', model: 'm', model_version: '9', code: 'k')");
+    let e = err(
+        &mut g,
+        &format!("CALL vector.similar(space: 'base', id: {id}, in: 'two')"),
+        &[],
+    );
+    assert!(
+        e.contains("config c and z") && e.contains("model_version 1 and 9"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_query_is_held_to_the_rule_for_stored_vectors_and_no_score_is_ever_not_finite() {
+    let mut g = Graph::memory();
+    q(&mut g, "CREATE EXTENSION vector");
+    for metric in ["dot", "l2", "cosine"] {
+        q(
+            &mut g,
+            &format!("CALL vector.create(space: '{metric}', dims: 2, metric: '{metric}')"),
+        );
+        let ids = nodes(&mut g, "N", 2);
+        // The largest finite 32-bit floats, of both signs, stored.
+        let big = f32::MAX as f64;
+        put(&mut g, metric, &ids, &[vec![big, big], vec![big, -big]]);
+        for bad in ["[1e308, 1e308]", "[1e39, 0]", "[-1e39, 1]"] {
+            let e = err(
+                &mut g,
+                &format!("CALL vector.search(space: '{metric}', vector: {bad})"),
+                &[],
+            );
+            assert!(
+                e.contains("not a finite 32-bit float"),
+                "{metric} {bad}: {e}"
+            );
+        }
+        // The largest a query may hold: every score is a number.
+        let r = qp(
+            &mut g,
+            &format!("CALL vector.search(space: '{metric}', vector: $q, top: 2)"),
+            &[("q", vlist(&[-big, big]))],
+        );
+        assert_eq!(r.rows.len(), 2, "{metric}");
+        for row in &r.rows {
+            let Value::Float(sc) = row[1] else { panic!() };
+            assert!(sc.is_finite(), "{metric}: {:?}", r.rows);
+        }
+    }
+}
+
+#[test]
+fn signed_zeros_tie_to_the_lower_id_in_every_metric() {
+    let mut g = Graph::memory();
+    q(&mut g, "CREATE EXTENSION vector");
+    for (metric, normalized) in [
+        ("dot", false),
+        ("cosine", true),
+        ("cosine", false),
+        ("l2", false),
+    ] {
+        let name = format!("{metric}_{normalized}");
+        q(&mut g, &format!("CALL vector.create(space: '{name}', dims: 2, metric: '{metric}', normalized: {normalized})"));
+        let ids = nodes(&mut g, "N", 4);
+        // Scores of exactly zero from sums of opposite terms and of zeros.
+        let vs: Vec<Vec<f64>> = match metric {
+            "l2" => vec![vec![-1.0, -1.0]; 4],
+            _ => vec![
+                vec![1.0, -1.0],
+                vec![-1.0, 1.0],
+                vec![2.0, -2.0],
+                vec![-3.0, 3.0],
+            ],
+        };
+        put(&mut g, &name, &ids, &vs);
+        let r = q(
+            &mut g,
+            &format!("CALL vector.search(space: '{name}', vector: [-1, -1], top: 4)"),
+        );
+        let got: Vec<u64> = rows_of(&r).iter().map(|(id, _)| *id).collect();
+        assert_eq!(got, ids, "{name}: {:?}", r.rows);
+        for row in &r.rows {
+            let Value::Float(sc) = row[1] else { panic!() };
+            assert!(sc == 0.0 && sc.is_sign_positive(), "{name}: {:?}", r.rows);
+        }
+        let r = q(
+            &mut g,
+            &format!("CALL vector.search(space: '{name}', vector: [-1, -1], top: 1)"),
+        );
+        assert_eq!(rows_of(&r)[0].0, ids[0], "{name}");
+    }
+}
+
+#[test]
+fn dropping_a_space_or_the_extension_leaves_nothing_behind() {
+    let mut g = Graph::memory();
+    q(&mut g, "CREATE EXTENSION changes");
+    q(&mut g, "CREATE EXTENSION vector");
+    let only_counter = |g: &Graph| {
+        keyspace(g, vector::NS)
+            .into_iter()
+            .map(|(k, _)| k)
+            .filter(|k| k.as_slice() != b"!n")
+            .collect::<Vec<_>>()
+    };
+    let ids = nodes(&mut g, "Doc", 2);
+    for round in 0..2 {
+        q(
+            &mut g,
+            "CALL vector.create(space: 's', dims: 2, labels: ['Doc'])",
+        );
+        put(&mut g, "s", &ids, &[vec![1.0, 0.0], vec![0.0, 1.0]]);
+        q(&mut g, "CALL vector.complete(space: 's')");
+        assert_eq!(current_of(&mut g, "s"), "yes", "round {round}");
+        q(&mut g, "CALL vector.drop(space: 's')");
+        assert_eq!(only_counter(&g), Vec::<Vec<u8>>::new(), "round {round}");
+        assert_eq!(
+            check_findings(&g),
+            Vec::<(String, String)>::new(),
+            "round {round}"
+        );
+    }
+    // Made again under the same name, it starts empty and unrecorded.
+    q(
+        &mut g,
+        "CALL vector.create(space: 's', dims: 2, labels: ['Doc'])",
+    );
+    assert_eq!(current_of(&mut g, "s"), "unknown");
+    put(&mut g, "s", &ids, &[vec![1.0, 0.0], vec![0.0, 1.0]]);
+    q(&mut g, "CALL vector.complete(space: 's')");
+    q(&mut g, "CLEAR");
+    assert_eq!(current_of(&mut g, "s"), "unknown");
+    assert_eq!(check_findings(&g), Vec::<(String, String)>::new());
+    q(&mut g, "DROP EXTENSION vector");
+    assert!(keyspace(&g, vector::NS).is_empty());
 }

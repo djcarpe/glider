@@ -189,7 +189,7 @@ every measurement in `MEASURES`, appending JSON lines to
 | `vector.bytes` | per `dims`: the same vectors as a list property on 10,000 nodes (`list_log_per_vector`, `list_db_growth_per_vector`, `list_per_s`), and as a space over every node (`space_bytes_per_vector`, `space_bytes_per_dim` from `vector.spaces()`, `put_log_per_vector`, `put_db_growth_per_vector`) |
 | `vector.put` | `vectors`, `per_call` (1,000, with a source hash each), `ms`, `per_s`, through statements |
 | `vector.search` | per `candidates` (`all`, or `WorkInstruction`), after `vector.complete` has recorded the space complete (`establish_ms`): `scored`, `queries`, `ms_p50`, `ms_max`, `scored_per_s` (the statement as a caller asks it, `fresh: "report"`), `counts_ms_p50` (with `counts: true`), `require_ms_p50` (with `fresh: "require"`), `scan_ms_p50` / `scan_scored_per_s` (the Rust `vector::search` scan alone), `rss_before_mb`, `rss_added_mb`. (Lines labelled `g10-vector` predate currency: their `ms_p50` counted on every search.) |
-| `vector.stale` | after a property set on 100 nodes: `search_after_change_ms` (one search, which must report the space not current, from the journal), then `rows`, `calls` (slices of 1,000), `ms` for the whole list |
+| `vector.stale` | after a property set on 100 nodes: `search_after_change_ms` (one search, which must report the space undetermined), then `rows`, `calls` (slices of 1,000), `ms` for the whole list |
 | `vector.drop` | `ms` |
 
 | `structure.templates` | over `HAS_PLANT` ... `HAS_INSTRUCTION` outwards: `what: "design recovery"` (roots of `Station`): `templates`, `designs`, `designs_eligible` (two or more stations without a deviation), `designs_recovered` (exactly one template's instances), `deviated`, `deviated_in_design` (deviated stations among a design's template's instances: must be 0), `deviation_templates`, `exact`, `instances_ms`/`instances_calls` to list every instance; `what: "all shapes"` (every root): `templates`, `by_root` as `[label, templates, instances, largest]` |
@@ -599,9 +599,14 @@ against scan: 1.6 / 1.5 ms at 10k x 64, 41 / 41 ms at 100k x 384, 424 /
 424 ms at 1M x 384 in memory, 2,822 / 2,770 at 1M x 768 from a file; the
 widest gap measured was 34 / 31 ms (100k, file, 64 dims), within a tenth.
 "After a change" is one search after properties were set on 100 nodes
-with vectors: the record no longer ends the log, so the journal's entries
-since are walked until the first changed vector, and the search reports
-`no` naming it, at the scan's cost. Counting once (`establish_ms`, the
+with vectors. In this run it walked the journal's entries since the
+record until the first changed vector, which cost nothing visible here
+but grows with the journal (the review measured 57 ms for a 10-vector
+space beside 200,000 entries). Since the review a search never reads the
+journal: once anything is written after the record it reports
+`undetermined` at a constant cost, and the scan and every other column
+are unchanged (re-measured at 100k in memory: 10.5, 50.3 and 90.5 ms
+scans at 64, 384 and 768 dimensions, with the search within 1% of them). Counting once (`establish_ms`, the
 same as `counts: true`) costs what one search used to cost, and is paid
 again only after the space changes. Resident memory did not grow during
 any search at any size. (The `before` column comes from a run some hours

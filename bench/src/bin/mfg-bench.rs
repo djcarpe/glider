@@ -1556,15 +1556,17 @@ fn vector(run: &mut Run) -> Result<(), String> {
                 .set_node_prop(ids[i * step], "touched", Value::Int(dims as i64))
                 .map_err(|e| e.to_string())?;
         }
-        // A search now finds the change from the journal, without counting.
+        // A search after a write says the space is undetermined, at a constant cost.
         let qv = rng.vector(dims);
         let (r, changed_ms) = run.run(
             &format!("CALL vector.search(space: '{name}', vector: $q, top: 10)"),
             &[("q".to_string(), float_list(&qv))],
         )?;
         let msg = r.message.unwrap_or_default();
-        if !msg.contains("space current: no") {
-            return Err(format!("the space should not be current: {msg}"));
+        if !msg.contains("space current: undetermined") {
+            return Err(format!(
+                "the space should be undetermined after a write: {msg}"
+            ));
         }
         let t = Instant::now();
         let mut after: Option<String> = None;

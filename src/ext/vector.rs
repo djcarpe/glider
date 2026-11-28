@@ -42,8 +42,10 @@
 //! whose source hash is unchanged rewrites only the 8-byte revision.
 //!
 //! **Scores** are computed in 64-bit floats, element by element in index
-//! order, with q the query (normalised to unit length when the metric is
-//! `cosine` or the space is normalised) and s the stored 32-bit floats:
+//! order from `+0.0` (never a library `sum`), with a negative zero made
+//! positive so that equal scores tie to the lower id on every toolchain,
+//! with q the query (normalised to unit length when the metric is `cosine`
+//! or the space is normalised) and s the stored 32-bit floats:
 //! `cosine` is q.s / |s| (q.s in a normalised space), `dot` is q.s, `l2` is
 //! -|q - s| (negated, so that for every metric a higher score is closer).
 //! Results come best first, ties to the lower id (or key bytes).
@@ -60,16 +62,16 @@
 //! vector is *missing*. Changes farther away than a node's own edges are
 //! not seen: that is where the engine's knowledge stops.
 //!
-//! **Whether a space is current** ([`current`]) is answered without
-//! counting: `vector.complete`, and only it, counts the space and, when
+//! **Whether a space is current** ([`current`]) is answered at a constant
+//! cost: `vector.complete`, and only it, counts the space and, when
 //! everything is fresh, records the position it counted at and where that
-//! record ends (`k<space>`). No question (search, similar, spaces, stale,
-//! get, hashes) writes anything. A search reports
-//! `yes` when nothing was written since that record, or when the journal
-//! shows no change since that made a vector stale or left a node missing;
-//! `no` naming one; `unknown` otherwise. `counts: true` counts, and with
-//! `fresh: "require"` anything but current is an error (counting first
-//! when it is not known).
+//! record ends (`k<space>`). A search says `yes` while nothing at all has
+//! been written since that record, `undetermined` once anything has
+//! (whether it touches the space is not established without reading the
+//! journal), and `unknown` with no record. `counts: true` counts; with
+//! `fresh: "require"` anything not established fresh is an error (it uses
+//! the record when it says `yes`, and counts otherwise). No question
+//! (search, similar, spaces, stale, get, hashes) writes anything.
 //!
 //! Every loop over vectors passes through [`step`], the one place the
 //! statement budget (slice G2) is to be counted.
@@ -133,7 +135,12 @@ const PROCEDURES: &[Spec] = &[
     Spec {
         name: "put",
         args: "(space, ids | keys, vectors, hashes)",
-        doc: "Store vectors (packed 32-bit floats) with the hash of their source; an unchanged hash only records that the vector is current",
+        doc: "Store vectors (packed 32-bit floats) with the hash of their source; a put always stores what it is given",
+    },
+    Spec {
+        name: "confirm",
+        args: "(space, ids | keys, hashes)",
+        doc: "Mark as current the vectors whose stored source hash equals the one given, without sending them; returns the ids that did not match or have no vector, which need new vectors",
     },
     Spec {
         name: "get",
@@ -463,8 +470,11 @@ impl Space {
     }
 
     /// Why vectors of `self` and `o` may not be compared, if they may not:
-    /// they must agree on dimensions, metric, algorithm, model and model
-    /// version.
+    /// they must agree on every field that bears on what a vector means:
+    /// dimensions, metric, normalised or not, algorithm, configuration,
+    /// model, model version and the code that computed them. (What they are
+    /// about, `of`, and what they follow may differ: a node's vector may be
+    /// compared with an edge's made the same way.)
     pub fn incomparable(&self, o: &Space) -> Option<String> {
         let mut diff = Vec::new();
         if self.dims != o.dims {
@@ -477,11 +487,20 @@ impl Space {
                 o.metric.name()
             ));
         }
+        if self.normalized != o.normalized {
+            diff.push(format!(
+                "normalized {} and {}",
+                self.normalized, o.normalized
+            ));
+        }
         let show = |s: &Option<String>| s.clone().unwrap_or_else(|| "none".into());
+        let (code_a, code_b) = (Some(self.code.clone()), Some(o.code.clone()));
         for (what, a, b) in [
             ("algorithm", &self.algorithm, &o.algorithm),
+            ("config", &self.config, &o.config),
             ("model", &self.model, &o.model),
             ("model_version", &self.model_version, &o.model_version),
+            ("code", &code_a, &code_b),
         ] {
             if a != b {
                 diff.push(format!("{what} {} and {}", show(a), show(b)));
@@ -691,12 +710,12 @@ fn unpack(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// One vector to store: `vector` may be None when `hash` equals the stored
-/// one, which then only records that the stored vector is current.
+/// One vector to store, with the hash of the source it was made from.
+/// A put always stores the vector it is given.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub target: Target,
-    pub vector: Option<Vec<f64>>,
+    pub vector: Vec<f64>,
     pub hash: Option<String>,
 }
 
@@ -705,8 +724,6 @@ pub struct Item {
 pub struct Put {
     /// Vectors written (new or replaced).
     pub written: u64,
-    /// Vectors whose hash matched: only their revision was rewritten.
-    pub current: u64,
 }
 
 /// Check one vector against a space and pack it: the right length, every
@@ -728,7 +745,7 @@ fn pack(s: &Space, what: &str, v: &[f64]) -> Result<Vec<u8>> {
             )));
         }
     }
-    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let norm = sum_in_order(v.len(), |i| v[i] * v[i]).sqrt();
     if norm == 0.0 && (s.normalized || s.metric == Metric::Cosine) {
         return Err(Error::Msg(format!(
             "{what} is all zeros, which has no direction for a {} space; give a vector with some element not zero",
@@ -770,7 +787,7 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
         )));
     }
     let mut seen = std::collections::BTreeSet::new();
-    let mut plan: Vec<(Vec<u8>, Option<Vec<u8>>, Option<String>)> = Vec::new();
+    let mut plan: Vec<(Vec<u8>, Vec<u8>, Option<String>)> = Vec::new();
     for it in items {
         let what = it.target.show(s.of);
         match (&it.target, s.of) {
@@ -813,10 +830,7 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
                 )));
             }
         }
-        let packed = match &it.vector {
-            Some(v) => Some(pack(s, &format!("the vector for {what}"), v)?),
-            None => None,
-        };
+        let packed = pack(s, &format!("the vector for {what}"), &it.vector)?;
         plan.push((it.target.bytes(), packed, it.hash.clone()));
     }
     let rev = g.log_end();
@@ -827,26 +841,11 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
         let mk = rec_key(b'm', s.sid, &tb);
         let vk = rec_key(b'v', s.sid, &tb);
         let old = g.ext_get(NS, &mk).and_then(|b| Meta::decode(&b));
-        let same = hash.is_some()
-            && old.as_ref().is_some_and(|m| m.hash == hash)
-            && g.ext_get(NS, &vk).is_some();
         let meta = Meta {
             revision: rev,
             hash: hash.clone(),
         }
         .encode();
-        if same {
-            puts.push((mk, meta));
-            done.current += 1;
-            continue;
-        }
-        let Some(packed) = packed else {
-            let t = Target::from_bytes(s.of, &tb).unwrap();
-            return Err(Error::Msg(format!(
-                "no vector given for {} and its hash does not match the stored one; pass its vector",
-                t.show(s.of)
-            )));
-        };
         match &old {
             Some(m) => {
                 st.bytes = st.bytes
@@ -900,6 +899,58 @@ pub fn delete(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
         g.ext_write(NS, vec![(stats_key(s.sid), st.encode())], dels)?;
     }
     Ok(n)
+}
+
+/// Mark as current the stored vectors whose source hash equals the one
+/// given: their revision becomes this call's, their vector is untouched.
+/// Returns how many were marked, and the targets that were not, with why:
+/// those whose hash differs or that have no vector (or no hash) stored,
+/// which is the list to make vectors for again.
+pub fn confirm(
+    g: &mut Graph,
+    s: &Space,
+    items: &[(Target, String)],
+) -> Result<(u64, Vec<(Target, &'static str)>)> {
+    if items.len() > MAX_BATCH {
+        return Err(Error::Msg(format!(
+            "{} ids in one confirm; give at most {MAX_BATCH} a call",
+            items.len()
+        )));
+    }
+    let rev = g.log_end();
+    let mut puts = Vec::new();
+    let mut not = Vec::new();
+    for (t, h) in items {
+        step(1)?;
+        let mk = rec_key(b'm', s.sid, &t.bytes());
+        match g.ext_get(NS, &mk).and_then(|b| Meta::decode(&b)) {
+            None => not.push((t.clone(), "no vector")),
+            Some(m) if m.hash.is_none() => not.push((t.clone(), "no hash stored")),
+            Some(m) if m.hash.as_deref() != Some(h.as_str()) => {
+                not.push((t.clone(), "hash differs"))
+            }
+            Some(m) => {
+                if m.revision != rev {
+                    puts.push((
+                        mk,
+                        Meta {
+                            revision: rev,
+                            hash: m.hash,
+                        }
+                        .encode(),
+                    ));
+                }
+            }
+        }
+    }
+    let n = (items.len() - not.len()) as u64;
+    if !puts.is_empty() {
+        let mut st = stats(g, s);
+        st.changed = rev;
+        puts.push((stats_key(s.sid), st.encode()));
+        g.ext_write(NS, puts, Vec::new())?;
+    }
+    Ok((n, not))
 }
 
 /// Says, vector by vector, whether a space's vectors still match their
@@ -1135,17 +1186,21 @@ fn mark_key(sid: u32) -> Vec<u8> {
     rec_key(b'k', sid, &[])
 }
 
-/// Whether a space is known to be entirely fresh, answered without counting.
+/// Whether a space is known to be entirely fresh, answered at a constant
+/// cost: from its completeness record and the log's position, never the
+/// journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Current {
-    /// Established complete (every vector fresh, no node of its labels
-    /// missing) at `since`, and nothing it follows has made a vector stale
-    /// or a node missing since.
+    /// Recorded complete (every vector fresh, no node of its labels
+    /// missing) at `since` by `vector.complete`, and nothing at all has been
+    /// written to the database since.
     Yes { since: u64 },
-    /// Established at `since`, and since then a change made a vector of
-    /// it stale or a node of its labels lack one.
-    No { since: u64, why: String },
-    /// The engine has not established it, or cannot tell.
+    /// Recorded complete at `since`, and the database has been written to
+    /// since: whether that touches this space has not been established.
+    /// Neither fresh nor stale.
+    Undetermined { since: u64 },
+    /// Never recorded complete since it last lost a vector, or the record
+    /// cannot be trusted.
     Unknown { why: String },
 }
 
@@ -1153,23 +1208,23 @@ impl Current {
     pub fn name(&self) -> &'static str {
         match self {
             Current::Yes { .. } => "yes",
-            Current::No { .. } => "no",
+            Current::Undetermined { .. } => "undetermined",
             Current::Unknown { .. } => "unknown",
         }
     }
     fn since(&self) -> Option<u64> {
         match self {
-            Current::Yes { since } | Current::No { since, .. } => Some(*since),
+            Current::Yes { since } | Current::Undetermined { since } => Some(*since),
             Current::Unknown { .. } => None,
         }
     }
     fn say(&self) -> String {
         match self {
             Current::Yes { since } => format!(
-                "space current: yes, established complete at revision {since} and nothing it follows changed it since"
+                "space current: yes, recorded complete at revision {since} and nothing written since"
             ),
-            Current::No { since, why } => format!(
-                "space current: no, established complete at revision {since}, but {why}; CALL vector.stale lists what to put again"
+            Current::Undetermined { since } => format!(
+                "space current: undetermined, recorded complete at revision {since}; the database has been written to since, and whether that touches this space has not been established: CALL vector.stale, a search with counts: true, or vector.complete establishes it"
             ),
             Current::Unknown { why } => format!(
                 "space current: unknown, {why}; counts: true counts it, and CALL vector.complete records it complete once it is fresh"
@@ -1214,79 +1269,25 @@ fn mark(g: &Graph, s: &Space) -> Option<(u64, u64)> {
     })
 }
 
-/// Whether the space is current, without counting it: from the record a
-/// full count left when it found everything fresh, and the change journal
-/// since. Free when nothing was written since that record; otherwise it
-/// reads the journal's entries of the kinds the space follows (not the
-/// space), looking up the vector of each id changed since.
+/// Whether the space is current, at a constant cost: `yes` only when the
+/// log ends where the completeness record `vector.complete` wrote ends (or
+/// one commit marker later), so nothing at all has been written since;
+/// `undetermined` when something has; `unknown` with no record, or one
+/// whose positions (or the space's) lie past the database's.
 pub fn current(g: &Graph, s: &Space) -> Result<Current> {
     let unknown = |why: &str| Ok(Current::Unknown { why: why.into() });
     let Some((since, end)) = mark(g, s) else {
-        return unknown("not established complete since the space last lost a vector or was made");
+        return unknown("not recorded complete since the space last lost a vector or was made");
     };
     let now = g.log_end();
     let st = stats(g, s);
-    if since > now || end > now || s.created > now || st.changed > now {
+    if since > now || end > now || since > end || s.created > now || st.changed > now {
         return unknown("its records lie past this database's position, so they cannot be trusted");
     }
     if at_mark_end(g, end) {
         return Ok(Current::Yes { since });
     }
-    if !changes::answers(g, since) {
-        return unknown("the change journal cannot answer for when it was established complete");
-    }
-    let kinds: &[Kind] = if s.of == Of::Key {
-        &[Kind::Node, Kind::Edge]
-    } else {
-        s.kinds()
-    };
-    let lset: Vec<u32> = s
-        .labels
-        .iter()
-        .filter_map(|l| g.strings.lookup(l))
-        .collect();
-    let mut after = None;
-    loop {
-        let (list, more) = changes::since(g, since, kinds, after, MAX_ROWS)?;
-        step(list.len() as u64)?;
-        for e in &list {
-            if e.revision > now {
-                return unknown("the change journal holds a position past this database's");
-            }
-            if s.of == Of::Key {
-                return unknown(&format!(
-                    "the graph changed at revision {} and the engine cannot tell what a key's vector was made from",
-                    e.revision
-                ));
-            }
-            let mk = rec_key(b'm', s.sid, &e.id.to_be_bytes());
-            match g.ext_get(NS, &mk).and_then(|b| Meta::decode(&b)) {
-                Some(m) if m.revision < e.revision => {
-                    return Ok(Current::No {
-                        since,
-                        why: format!(
-                            "the vector of {} is stale: its {} changed at revision {}",
-                            Target::Id(e.id).show(s.of),
-                            e.kind.name(),
-                            e.revision
-                        ),
-                    })
-                }
-                Some(_) => {}
-                None if e.kind == Kind::Node && lset.iter().any(|&l| g.has_label(e.id, l)) => {
-                    return Ok(Current::No {
-                        since,
-                        why: format!("node {} has a label of the space and no vector", e.id),
-                    })
-                }
-                None => {}
-            }
-        }
-        match (more, list.last()) {
-            (true, Some(e)) => after = Some((e.kind, e.id)),
-            _ => return Ok(Current::Yes { since }),
-        }
-    }
+    Ok(Current::Undetermined { since })
 }
 
 /// A query prepared for a space: checked and, when the metric is cosine or
@@ -1300,13 +1301,19 @@ pub fn prepare(s: &Space, q: &[f64]) -> Result<Vec<f64>> {
             s.dims
         )));
     }
-    if let Some((i, x)) = q.iter().enumerate().find(|(_, x)| !x.is_finite()) {
+    // The same rule as a stored vector's: every element a finite 32-bit
+    // float, so that no score can overflow.
+    if let Some((i, x)) = q
+        .iter()
+        .enumerate()
+        .find(|(_, x)| !(**x as f32).is_finite())
+    {
         return Err(Error::Msg(format!(
-            "the query vector has element {i} = {x}, which is not finite; give finite values"
+            "the query vector has element {i} = {x}, which is not a finite 32-bit float; give finite values within the range a stored vector may hold"
         )));
     }
     if s.metric == Metric::Cosine || s.normalized {
-        let n = q.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let n = sum_in_order(q.len(), |i| q[i] * q[i]).sqrt();
         if n == 0.0 || !n.is_finite() {
             return Err(Error::Msg(
                 "the query vector is all zeros (or too large to normalise), which has no direction; give another".into(),
@@ -1317,17 +1324,42 @@ pub fn prepare(s: &Space, q: &[f64]) -> Result<Vec<f64>> {
     Ok(q.to_vec())
 }
 
+/// A sum in index order from `+0.0`, written out so that its order and
+/// its start do not depend on how a library's `sum` is implemented (Rust
+/// 1.74 starts an `f64` sum at `+0.0`, later versions at `-0.0`).
+fn sum_in_order(n: usize, f: impl Fn(usize) -> f64) -> f64 {
+    let mut t = 0.0f64;
+    for i in 0..n {
+        t += f(i);
+    }
+    t
+}
+
 /// The score of stored vector `s` (packed) for prepared query `q`; higher
-/// is closer. See the module documentation for the definition.
+/// is closer. See the module documentation for the definition. Computed in
+/// 64-bit floats, element by element in index order, starting from `+0.0`,
+/// and with a negative zero made positive, so that scores equal as numbers
+/// are equal as bits and tie to the lower id on every toolchain. With every
+/// input finite as a 32-bit float (put and query both require it), no
+/// product, sum or square can overflow: each term is below 1.2e77, and
+/// 65,536 of them below 7.6e81.
 pub fn score(metric: Metric, normalized: bool, q: &[f64], s: &[u8]) -> f64 {
-    let x = |i: usize| f32::from_le_bytes(s[4 * i..4 * i + 4].try_into().unwrap()) as f64;
-    match metric {
-        Metric::Cosine if normalized => (0..q.len()).map(|i| q[i] * x(i)).sum(),
-        Metric::Dot => (0..q.len()).map(|i| q[i] * x(i)).sum(),
-        Metric::Cosine => {
+    let xs = s
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64);
+    // Every sum below is a loop in index order from +0.0.
+    let r = match metric {
+        Metric::L2 => {
+            let mut d = 0.0f64;
+            for (qi, xi) in q.iter().zip(xs) {
+                let e = qi - xi;
+                d += e * e;
+            }
+            -d.sqrt()
+        }
+        Metric::Cosine if !normalized => {
             let (mut dot, mut ss) = (0.0f64, 0.0f64);
-            for (i, qi) in q.iter().enumerate() {
-                let xi = x(i);
+            for (qi, xi) in q.iter().zip(xs) {
                 dot += qi * xi;
                 ss += xi * xi;
             }
@@ -1337,15 +1369,17 @@ pub fn score(metric: Metric, normalized: bool, q: &[f64], s: &[u8]) -> f64 {
                 dot / ss.sqrt()
             }
         }
-        Metric::L2 => {
-            let mut d = 0.0f64;
-            for (i, qi) in q.iter().enumerate() {
-                let e = qi - x(i);
-                d += e * e;
+        // `dot`, and `cosine` over unit vectors.
+        Metric::Dot | Metric::Cosine => {
+            let mut dot = 0.0f64;
+            for (qi, xi) in q.iter().zip(xs) {
+                dot += qi * xi;
             }
-            -d.sqrt()
+            dot
         }
-    }
+    };
+    // -0.0 + 0.0 is +0.0; every other value is unchanged.
+    r + 0.0
 }
 
 /// A candidate in the bounded heap: greater is worse, so the heap's top
@@ -1381,11 +1415,18 @@ struct Best {
     min: Option<f64>,
     heap: BinaryHeap<Cand>,
     scored: u64,
+    /// A score that was not finite, which [`score`] says cannot happen:
+    /// the search is refused rather than ranked on it.
+    nonfinite: bool,
 }
 
 impl Best {
     fn offer(&mut self, score: f64, target: &[u8]) {
         self.scored += 1;
+        if !score.is_finite() {
+            self.nonfinite = true;
+            return;
+        }
         if self.min.is_some_and(|m| score < m) || self.top == 0 {
             return;
         }
@@ -1442,6 +1483,7 @@ pub fn search(g: &Graph, s: &Space, q: &[f64], opts: &Search) -> Result<Found> {
         min: opts.min_score,
         heap: BinaryHeap::new(),
         scored: 0,
+        nonfinite: false,
     };
     let exclude = opts.exclude.as_ref().map(|t| t.bytes());
     let want = s.dims * 4;
@@ -1490,6 +1532,12 @@ pub fn search(g: &Graph, s: &Space, q: &[f64], opts: &Search) -> Result<Found> {
             }
             Ok(true)
         })?;
+    }
+    if best.nonfinite {
+        return Err(Error::Msg(format!(
+            "a score in space '{}' is not finite, which means a stored value is out of range; CALL check.run(checks: ['derived']) names it",
+            s.name
+        )));
     }
     let scored = best.scored;
     let rows = best
@@ -1659,7 +1707,11 @@ fn drop_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             g.ext_write(NS, Vec::new(), dels)?;
         }
     }
-    g.ext_write(NS, Vec::new(), vec![def_key(&name), stats_key(s.sid)])?;
+    g.ext_write(
+        NS,
+        Vec::new(),
+        vec![def_key(&name), stats_key(s.sid), mark_key(s.sid)],
+    )?;
     let mut r = QueryResult::message(format!("dropped vector space '{name}' and its {n} vectors"));
     r.touched = 1;
     Ok(r)
@@ -1828,7 +1880,7 @@ fn put_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let hashes = list_of(a.get("hashes"));
     if vectors.len() != targets.len() {
         return Err(Error::Msg(format!(
-            "{} targets and {} vectors; give one vector per target (null where the hash is unchanged)",
+            "{} targets and {} vectors; give one vector per target (for sources whose hash is unchanged, CALL vector.confirm instead)",
             targets.len(),
             vectors.len()
         )));
@@ -1843,8 +1895,12 @@ fn put_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let mut items = Vec::with_capacity(targets.len());
     for (i, t) in targets.into_iter().enumerate() {
         let vector = match &vectors[i] {
-            Value::Null => None,
-            v => Some(floats(v, &format!("vectors[{i}]"))?),
+            Value::Null => {
+                return Err(Error::Msg(format!(
+                    "vectors[{i}] is null; a put stores the vectors it is given. To mark vectors current whose source is unchanged, CALL vector.confirm(space:, ids:, hashes:)"
+                )))
+            }
+            v => floats(v, &format!("vectors[{i}]"))?,
         };
         let hash = match hashes.get(i) {
             None | Some(Value::Null) => None,
@@ -1863,13 +1919,54 @@ fn put_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     }
     let done = put(g, &s, &items)?;
     let mut r = QueryResult::message(format!(
-        "{} vectors written, {} unchanged by hash and marked current, in space '{}' at position {}",
+        "{} vectors written in space '{}' at position {}",
         done.written,
-        done.current,
         s.name,
         g.log_end()
     ));
-    r.touched = (done.written + done.current) as usize;
+    r.touched = done.written as usize;
+    Ok(r)
+}
+
+fn confirm_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
+    let s = space_or_err(g, &name_arg(a)?)?;
+    let targets = targets_arg(a, &s, false)?;
+    if a.get("vectors").is_some() {
+        return Err(Error::Msg(
+            "confirm takes ids and hashes, no vectors; to store vectors, CALL vector.put".into(),
+        ));
+    }
+    let hashes = list_of(a.get("hashes"));
+    if hashes.len() != targets.len() {
+        return Err(Error::Msg(format!(
+            "{} targets and {} hashes; give the current hash of each target's source",
+            targets.len(),
+            hashes.len()
+        )));
+    }
+    let mut items = Vec::with_capacity(targets.len());
+    for (i, t) in targets.into_iter().enumerate() {
+        match &hashes[i] {
+            Value::Text(h) if !h.is_empty() => items.push((t, h.clone())),
+            v => {
+                return Err(Error::Msg(format!(
+                    "hashes[{i}]: expected a non-empty string, got {v}"
+                )))
+            }
+        }
+    }
+    let (n, not) = confirm(g, &s, &items)?;
+    let rows = not
+        .into_iter()
+        .map(|(t, why)| vec![t.value(), Value::Text(why.into())])
+        .collect::<Vec<_>>();
+    let mut r = QueryResult::table(vec![target_col(&s), "why".into()], rows);
+    r.message = Some(format!(
+        "{n} vectors marked current in space '{}'; the {} listed need new vectors: put them",
+        s.name,
+        r.rows.len()
+    ));
+    r.touched = n as usize;
     Ok(r)
 }
 
@@ -2318,6 +2415,7 @@ impl Extension for Vector {
             "similar" => similar_proc(g, a),
             "stale" => stale_proc(g, a),
             "complete" => complete_proc(g, a),
+            "confirm" => confirm_proc(g, a),
             _ => unreachable!("dispatch checks the procedure list"),
         }
     }
@@ -2483,7 +2581,11 @@ fn check_record(
     };
     let sid = u32::from_be_bytes(sid.try_into().unwrap());
     let Some(s) = by_sid.get(&sid) else {
-        return bad(probe, "a record of a space that does not exist");
+        return probe.found(
+            "bad_record",
+            hex(k),
+            "a record of a space that does not exist (left by a drop); DROP EXTENSION vector removes it with everything else, or it can be deleted by its key",
+        );
     };
     let tb = &k[5..];
     let handle = || {

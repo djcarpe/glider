@@ -817,34 +817,39 @@ or, in a key space, `keys:`, with one vector each and optionally one source
 hash each, up to 10,000 a call. A put is all or nothing: a vector of the
 wrong length, a value that is not a finite 32-bit float, an id that does
 not exist, an id given twice, or an all-zero vector in a cosine or
-normalised space is refused and nothing is written. Pass a hash of the
-text (or whatever) you made the vector from: when it equals the stored
-one, the put only records that the vector is current (pass `null` for the
-vector to skip sending it), and `vector.hashes` gives the stored hashes so
-you can tell which sources changed without the engine seeing your text.
+normalised space is refused and nothing is written. A put always stores
+the vectors it is given. Pass a hash of the text (or whatever) you made
+each vector from: later, `CALL vector.confirm(space:, ids:, hashes:)`
+with the current hashes and no vectors marks as current the vectors
+whose stored hash matches, and lists the ids that did not match or have
+no vector: those are the ones to make vectors for again and put.
+`vector.hashes` gives the stored hashes, so you can tell which sources
+changed without the engine seeing your text.
 
 **Searching** is exact: every candidate is scored and the best returned,
 ties to the lower id. Higher scores are closer for every metric: cosine
 similarity, the dot product, or the negated Euclidean distance for `l2`
 (so `min_score: -0.5` keeps vectors within 0.5). A query of the wrong
-length is refused. `labels:` restricts a node space's candidates to nodes
+length, or with a value outside the 32-bit float range, is refused, so
+no score is ever infinite or not a number. `labels:` restricts a node space's candidates to nodes
 with one of the labels. `similar` searches from a stored vector, in its
 own space or, with `in:`, in another space whose dimensions, metric,
-algorithm, model and model version agree; vectors from different models
-are never compared. A search returns ids and scores, never a node: ask the
+normalisation, algorithm, configuration, model, model version and code
+version all agree; otherwise it is refused, naming each field that
+differs. Vectors made differently are never compared. A search returns ids and scores, never a node: ask the
 graph what a node is.
 
 **Staleness.** Each result row says whether its vector is `fresh`,
 `stale` (what the space follows changed after it was put) or `unknown`
 (the engine cannot tell: `changes` is not installed, or cannot answer for
 when the vector was put, or, for a key, anything changed since). The
-message says whether the space as a whole is current: `yes` (a count
-found every vector fresh at revision P, and nothing since made one stale
-or left a node of its labels without one), `no` (something has, and it
-names one), or `unknown` (nothing has counted it since it last lost a
-vector, or the journal cannot vouch for the time since). Saying so costs
-one record read when nothing was written since, and otherwise a walk of
-the journal's changes since P, never a count. `counts: true` counts the
+message says whether the space as a whole is current, at a constant
+cost: `yes` (recorded complete at revision P by `vector.complete`, and
+nothing at all written to the database since), `undetermined` (recorded
+at P, and the database has been written to since; whether that touches
+this space is not established until you ask `vector.stale`, a search
+with `counts: true`, or `vector.complete`), or `unknown` (not recorded
+complete since it last lost a vector). It never reads the journal. `counts: true` counts the
 stale, missing (a node of the space's labels without one) and unknown
 vectors and puts them in the message; `fresh: "require"` is an error
 unless the space is fresh, using the record when it can and counting
