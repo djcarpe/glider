@@ -451,3 +451,210 @@ fn a_kept_colouring_said_fresh_equals_a_recomputation() {
         );
     }
 }
+
+/// Rewrite a kept colouring's record as the first version wrote it: no
+/// content digest (no released build wrote one; the review's way of
+/// making one).
+fn make_version_1(g: &mut Graph, name: &str) {
+    let mut key = vec![b'm'];
+    key.extend_from_slice(name.as_bytes());
+    let mut v = g.ext_get("structure", &key).expect("a kept colouring");
+    assert_eq!(v[0], 2, "this build writes version 2");
+    v[0] = 1;
+    v.truncate(v.len() - 16);
+    g.ext_write("structure", vec![(key, v)], Vec::new())
+        .unwrap();
+}
+
+/// A caller that follows the documents reaches a whole answer or a reason
+/// that says what to do: a record whose keeping cannot be told from
+/// another is read whole when it fits in one slice, and otherwise refused
+/// at its first slice with `keep_again` and no cursor; keeping it again,
+/// as that reason says, gives an answer in slices that completes. Before,
+/// every continuation was `replaced` and starting again looped for ever.
+#[test]
+fn a_record_that_cannot_be_continued_says_so_at_its_first_slice() {
+    let mut g = Graph::memory();
+    plant(&mut g, 10);
+    q(&mut g, "CALL structure.colors(depth: 2, store: 'k')");
+    make_version_1(&mut g, "k");
+    // Whole: it works.
+    let (rows, e) = slice(&mut g, "CALL structure.read(name: 'k'{after})", None);
+    assert_eq!(rows.len(), 20);
+    assert!(e.complete_());
+    // In slices: refused at once, no cursor, its own reason.
+    let r = q(&mut g, "CALL structure.read(name: 'k', limit: 5)");
+    let (rows, e) = split(&r);
+    assert!(rows.is_empty() && e.next.is_none());
+    assert_eq!(e.reason, Some(Reason::KeepAgain), "{:?}", r.message);
+    assert!(r.message.unwrap().contains("keep it again"));
+    // Kept again, as the reason says: the answer in slices completes.
+    q(&mut g, "CALL structure.colors(depth: 2, store: 'k')");
+    let call = "CALL structure.read(name: 'k', limit: 5{after})";
+    let (first, e1) = slice(&mut g, call, None);
+    let (more, last) = rest(&mut g, call, e1.next.clone(), e1);
+    assert_eq!(first.len() + more.len(), 20);
+    assert!(last.complete_());
+}
+
+/// Every part of a cursor that decides what the next slice says is under
+/// its seal: changed in any character, cut short, or with its parts mixed
+/// with another cursor's, it is refused as an error, never continued.
+#[test]
+fn a_cursor_changed_in_any_character_is_refused() {
+    let mut g = Graph::memory();
+    plant(&mut g, 8);
+    let call = CALLS[0];
+    let (_, e1) = slice(&mut g, call, None);
+    g.begin().unwrap();
+    q(&mut g, "CREATE (:Pending)");
+    let (_, e2) = slice(&mut g, call, e1.next.as_ref());
+    g.rollback().unwrap();
+    assert_eq!(e2.fresh, Some(Freshness::Stale));
+    let Some(Value::Text(stale)) = e2.next.clone() else {
+        panic!()
+    };
+    let Some(Value::Text(fresh)) = e1.next.clone() else {
+        panic!()
+    };
+    assert!(stale.contains("-F"), "{stale}");
+    let try_after = |g: &mut Graph, c: &str| {
+        query::execute(g, &call.replace("{after}", &format!(", after: '{c}'")))
+    };
+    // The review's case: the sticky letter turned back by hand.
+    let edited = stale.replacen("-F", "-f", 1);
+    let e = match try_after(&mut g, &edited) {
+        Ok(r) => panic!("an edited cursor was continued: {:?}", split(&r).1),
+        Err(e) => e.to_string(),
+    };
+    assert!(e.contains("cut short or changed"), "{e}");
+    // Every single character changed, every prefix cut off, and the seal
+    // of one cursor on the position of another.
+    let mut altered: Vec<String> = Vec::new();
+    for (i, c) in stale.char_indices() {
+        let to = if c == '0' { '1' } else { '0' };
+        let mut s = stale.clone();
+        s.replace_range(i..i + c.len_utf8(), &to.to_string());
+        altered.push(s);
+    }
+    for n in (stale.find('@').unwrap() + 18)..stale.len() {
+        altered.push(stale[..n].to_string());
+    }
+    let (fp, _) = fresh.split_once('@').unwrap();
+    let (_, sseal) = stale.split_once('@').unwrap();
+    altered.push(format!("{fp}@{sseal}"));
+    for s in altered {
+        if s == stale {
+            continue;
+        }
+        if let Ok(r) = try_after(&mut g, &s) {
+            panic!("'{s}' (from '{stale}') was continued: {:?}", split(&r).1);
+        }
+    }
+    // As given, it continues, and stays stale.
+    let (_, e3) = split(&try_after(&mut g, &stale).unwrap());
+    assert_eq!(e3.fresh, Some(Freshness::Stale));
+}
+
+/// A statement that fails while it runs, inside a transaction that has
+/// written, takes the transaction's writes with it; an answer with a slice
+/// read in that transaction stays stale, and one whose slices all read the
+/// committed state stays fresh.
+#[test]
+fn a_statement_failing_inside_a_transaction_leaves_the_answer_true() {
+    for call in CALLS {
+        let mut g = Graph::memory();
+        plant(&mut g, 8);
+        // A slice read inside the transaction, then a failure in it.
+        let (_, e1) = slice(&mut g, call, None);
+        q(&mut g, "BEGIN");
+        q(&mut g, "MATCH (s:S) WHERE s.i = 0 SET s.v = 7");
+        let (_, e2) = slice(&mut g, call, e1.next.as_ref());
+        assert_eq!(e2.fresh, Some(Freshness::Stale), "{call}");
+        // Fails while running (the colouring named is not kept), not when
+        // parsed.
+        assert!(query::execute(&mut g, "CALL structure.read(name: 'nothing_kept_here')").is_err());
+        let _ = query::execute(&mut g, "ROLLBACK");
+        let (_, last) = rest(&mut g, call, e2.next.clone(), e2);
+        assert_eq!(
+            last.fresh,
+            Some(Freshness::Stale),
+            "{call}: after the failure"
+        );
+        // Every slice on the committed state, a failure between them.
+        let (_, e1) = slice(&mut g, call, None);
+        q(&mut g, "BEGIN");
+        q(&mut g, "MATCH (s:S) WHERE s.i = 0 SET s.v = 8");
+        assert!(query::execute(&mut g, "CALL structure.read(name: 'nothing_kept_here')").is_err());
+        let _ = query::execute(&mut g, "ROLLBACK");
+        assert_eq!(
+            g.log_end(),
+            g.revision(),
+            "the failure took the writes with it"
+        );
+        let (_, last) = rest(&mut g, call, e1.next.clone(), e1);
+        assert_eq!(
+            last.fresh,
+            Some(Freshness::Fresh),
+            "{call}: committed state throughout"
+        );
+    }
+}
+
+/// The newest position the journal keeps travels with the database: an
+/// image and a restored replica judge a kept colouring's freshness as the
+/// source does, fresh and stale.
+#[test]
+fn freshness_on_an_image_and_a_replica_is_the_sources() {
+    let root = std::env::temp_dir().join(format!("glider-identity-replica-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("db");
+    let dir = root.join("replica");
+    let tail = |db: &Path, dir: &Path| {
+        let opts = glider::wal::TailOptions {
+            once: true,
+            quiet: true,
+            ..glider::wal::TailOptions::default()
+        };
+        glider::replica::tail(db, dir, &opts).unwrap();
+    };
+    let mut g = Graph::open(&db, glider::store::Sync::Normal).unwrap();
+    q(&mut g, "CREATE EXTENSION changes");
+    plant(&mut g, 8);
+    drop(g);
+    tail(&db, &dir);
+    let about = |g: &mut Graph| {
+        let e = slice(g, "CALL structure.read(name: 'k'{after})", None).1;
+        (e.kept, e.revision, e.fresh)
+    };
+    let mut g = Graph::open(&db, glider::store::Sync::Normal).unwrap();
+    for change in [None, Some("MATCH (s:S) WHERE s.i = 3 SET s.v = 9")] {
+        q(&mut g, "MATCH (p:P) SET p.t = 1");
+        q(&mut g, "CALL structure.colors(depth: 2, store: 'k')");
+        if let Some(c) = change {
+            q(&mut g, c);
+        }
+        let want = about(&mut g);
+        assert_eq!(
+            want.2,
+            Some(if change.is_none() {
+                Freshness::Fresh
+            } else {
+                Freshness::Stale
+            })
+        );
+        g.checkpoint().unwrap();
+        // An image of the file.
+        let mut image = Graph::from_bytes(&std::fs::read(&db).unwrap()).unwrap();
+        assert_eq!(about(&mut image), want, "image, change {change:?}");
+        // A replica restored from base and log.
+        tail(&db, &dir);
+        let out = root.join(format!("restored-{}", change.is_some()));
+        glider::replica::restore(&dir, None, None, &out).unwrap();
+        let mut r = Graph::open(&out, glider::store::Sync::Normal).unwrap();
+        assert_eq!(about(&mut r), want, "replica, change {change:?}");
+    }
+    drop(g);
+    let _ = std::fs::remove_dir_all(&root);
+}

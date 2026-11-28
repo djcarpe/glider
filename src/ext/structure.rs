@@ -208,11 +208,17 @@ impl Extension for Structure {
             };
             if let Some(s) = start.filter(|s| s.kept) {
                 // A keeping that cannot be told from another is never
-                // taken to be the same one.
-                if k.as_ref().filter(|k| k.identifiable).map(|k| k.kept) != Some(s.state) {
+                // taken to be the same one: it is answered only whole.
+                if k.as_ref().is_some_and(|k| !k.identifiable) {
+                    return Ok(slices::cannot(
+                        &about(slices::Reason::KeepAgain),
+                        Some(rec.keep_again()),
+                    ));
+                }
+                if k.as_ref().map(|k| k.kept) != Some(s.state) {
                     return Ok(slices::cannot(
                         &about(slices::Reason::Replaced),
-                        Some(rec.replaced(k.as_ref().is_some_and(|k| !k.identifiable))),
+                        Some(rec.replaced()),
                     ));
                 }
             }
@@ -254,6 +260,20 @@ impl Extension for Structure {
         if sliced {
             if !r.columns.iter().any(|c| c == slices::COLUMN) {
                 slices::finish(&mut r, &End::complete());
+            }
+            if let (Some(rec), Some(Some(k))) = (&record, &keeping) {
+                // A record whose keeping cannot be told from another
+                // hands out no cursor it would refuse: an answer that
+                // does not fit in one slice is refused at once.
+                if !k.identifiable && slices::end_of(&r).is_some_and(|e| e.next.is_some()) {
+                    let end = End {
+                        kept: Some(slices::keeping_hex(k.kept)),
+                        revision: Some(k.revision),
+                        fresh: Some(slices::Freshness::of(k.fresh)),
+                        ..End::cannot(slices::Reason::KeepAgain, None)
+                    };
+                    return Ok(slices::cannot(&end, Some(rec.keep_again())));
+                }
             }
             if let Some(Some(k)) = &keeping {
                 if let Some(mut end) = slices::end_of(&r) {
@@ -604,16 +624,21 @@ impl Record {
         }
     }
 
-    fn replaced(&self, old: bool) -> String {
+    fn keep_again(&self) -> String {
+        let (what, name, how) = match self {
+            Record::Colouring(n) => ("colouring", n, "CALL structure.colors(store: '"),
+            Record::Dictionary(n) => ("dictionary", n, "CALL structure.plan(store: '"),
+        };
+        format!(
+            "the {what} kept as '{name}' was kept by an earlier version that does not record what it holds, so it is answered only whole, and this answer does not fit in one slice; keep it again with {how}{name}', ...), then read it in slices"
+        )
+    }
+
+    fn replaced(&self) -> String {
         let (what, name) = match self {
             Record::Colouring(n) => ("colouring", n),
             Record::Dictionary(n) => ("dictionary", n),
         };
-        if old {
-            return format!(
-                "the {what} kept as '{name}' was kept by an earlier version that does not record what it holds, so no slice of it can be told to come from the same keeping as the one before; keep it again, or ask from the start without after:"
-            );
-        }
         format!(
             "the {what} kept as '{name}' was kept again or dropped since this answer's first slice, so the next slice would come from another keeping; ask again from the start without after:"
         )

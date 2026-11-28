@@ -68,10 +68,15 @@ pub enum Reason {
     /// A cursor into a kept record continues a keeping that is gone: the
     /// record was kept again or dropped since the answer's first slice.
     Replaced,
+    /// The kept record was kept by an earlier version that does not record
+    /// what it holds, so no slice of it can be told to come from the same
+    /// keeping as the one before: its answer is given only whole, and this
+    /// one does not fit in one slice. Keep it again.
+    KeepAgain,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 10] = [
+    pub const ALL: [Reason; 11] = [
         Reason::NotInstalled,
         Reason::Installed,
         Reason::Released,
@@ -82,6 +87,7 @@ impl Reason {
         Reason::Restarting,
         Reason::Stale,
         Reason::Replaced,
+        Reason::KeepAgain,
     ];
 
     pub fn name(self) -> &'static str {
@@ -96,6 +102,7 @@ impl Reason {
             Reason::Restarting => "restarting",
             Reason::Stale => "stale",
             Reason::Replaced => "replaced",
+            Reason::KeepAgain => "keep_again",
         }
     }
 
@@ -437,16 +444,17 @@ pub struct Start {
 /// The cursor a call hands out for its next slice: the position `next`
 /// (what the procedure's `after:` takes), the digest of its question and
 /// what it is sealed to, as text:
-/// `<position>@<question>-<mode><state>-<revision>`, a whole number
-/// position written `#<n>`, digests as 16 hex digits, the mode `k` (a
-/// keeping) or `f` (a state), in capitals once the answer has been stale.
+/// `<position>@<question>-<mode><state>-<revision>-<check>`, a whole
+/// number position written `#<n>`, digests as 16 hex digits, the mode `k`
+/// (a keeping) or `f` (a state), in capitals once the answer has been
+/// stale, and `check` a digest of everything before it.
 pub fn seal(procedure: &str, a: &Args, next: &Value, to: &Start) -> Value {
     let pos = match next {
         Value::Int(n) => format!("#{n}"),
         Value::Text(t) => t.clone(),
         v => v.to_string(),
     };
-    Value::Text(format!(
+    let body = format!(
         "{pos}@{:016x}-{}{:016x}-{}",
         digest(procedure, a),
         match (to.kept, to.stale) {
@@ -457,7 +465,9 @@ pub fn seal(procedure: &str, a: &Args, next: &Value, to: &Start) -> Value {
         },
         to.state,
         to.revision
-    ))
+    );
+    let check = fnv(body.bytes());
+    Value::Text(format!("{body}-{check:016x}"))
 }
 
 fn hex16(d: &str) -> Option<u64> {
@@ -467,9 +477,23 @@ fn hex16(d: &str) -> Option<u64> {
     u64::from_str_radix(d, 16).ok()
 }
 
-/// A cursor's parts: position, question digest and what it is sealed to.
+/// Whether `t` is meant as a cursor [`seal`] made: after its last `@`, 16
+/// hex digits and a `-`. A position a caller builds has no such tail.
+fn looks_sealed(t: &str) -> bool {
+    t.rsplit_once('@').is_some_and(|(_, rest)| {
+        rest.len() > 17 && hex16(&rest[..16]).is_some() && &rest[16..17] == "-"
+    })
+}
+
+/// A cursor's parts: position, question digest and what it is sealed to;
+/// None unless every part is well formed and its check digest, over all of
+/// them, holds.
 fn parse_cursor(t: &str) -> Option<(&str, u64, Start)> {
-    let (pos, rest) = t.rsplit_once('@')?;
+    let (body, check) = t.rsplit_once('-')?;
+    if hex16(check)? != fnv(body.bytes()) {
+        return None;
+    }
+    let (pos, rest) = body.rsplit_once('@')?;
     let mut parts = rest.splitn(3, '-');
     let q = hex16(parts.next()?)?;
     let s = parts.next()?;
@@ -480,8 +504,11 @@ fn parse_cursor(t: &str) -> Option<(&str, u64, Start)> {
         b'F' => (false, true),
         _ => return None,
     };
-    let state = hex16(&s[1..])?;
-    let revision = parts.next()?.parse::<u64>().ok()?;
+    let state = hex16(s.get(1..)?)?;
+    let revision = parts.next()?;
+    if revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     Some((
         pos,
         q,
@@ -489,23 +516,32 @@ fn parse_cursor(t: &str) -> Option<(&str, u64, Start)> {
             kept,
             stale,
             state,
-            revision,
+            revision: revision.parse().ok()?,
         },
     ))
 }
 
 /// The arguments a procedure runs with, `after:` unsealed, and what the
 /// cursor was sealed to. A cursor [`seal`] made is honoured only for the
-/// question it was issued for: asked with other arguments it is misuse,
-/// an error. An `after:` that is not such a cursor is a position the
-/// caller chose and is taken as it is, sealed to nothing (these
-/// procedures' positions are in one database's records; see
+/// question it was issued for, and only as it was given: asked with other
+/// arguments it is misuse, and changed in any character (cut short,
+/// retyped, its parts mixed with another's) it is malformed; both are
+/// errors. Every part that decides what the next slice says (where it
+/// starts, what it is sealed to, whether the answer was already stale) is
+/// under one check digest. An `after:` that is not such a cursor is a
+/// position the caller chose and is taken as it is, sealed to nothing
+/// (these procedures' positions are in one database's records; see
 /// docs/EXTENSIONS.md, "What a cursor is good for").
 pub fn unseal(procedure: &str, a: &Args) -> crate::graph::Result<(Args, Option<Start>)> {
     let Some(Value::Text(t)) = a.get("after") else {
         return Ok((a.clone(), None));
     };
     let Some((pos, q, start)) = parse_cursor(t) else {
+        if looks_sealed(t) {
+            return Err(crate::graph::Error::Msg(format!(
+                "after: '{t}' is not a cursor this database gave as it was given (it was cut short or changed); pass back the end row's next exactly, or ask from the start without after:"
+            )));
+        }
         return Ok((a.clone(), None));
     };
     if q != digest(procedure, a) {
