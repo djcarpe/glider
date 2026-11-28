@@ -1207,3 +1207,53 @@ fn arguments_are_checked_before_anything_is_written() {
     );
     assert!(e.contains("key"), "{e}");
 }
+
+/// The vectors a fixed list of statements makes (`tests/embed_fixture.cypher`),
+/// as a checksum of each vector's target and 32-bit floats read back
+/// through `vector.get` as JSON. `bench/wasm/embed-check.mjs` runs the same
+/// statements in the WebAssembly build and prints the same checksum.
+#[test]
+fn the_fixture_statements_give_the_pinned_vectors_through_json() {
+    let mut g = Graph::memory();
+    let text = include_str!("embed_fixture.cypher");
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        glider::api::query_json(&mut g, line).unwrap_or_else(|e| panic!("{line}: {e}"));
+    }
+    let node_ids: Vec<String> = g.node_ids().iter().map(|i| i.to_string()).collect();
+    let edge_ids: Vec<String> = g.edge_ids().iter().map(|i| i.to_string()).collect();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |b: &[u8]| {
+        for x in b {
+            h ^= *x as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    };
+    for (space, targets) in [
+        ("s0", format!("ids: [{}]", node_ids.join(", "))),
+        ("s1", format!("ids: [{}]", node_ids.join(", "))),
+        ("s2", format!("ids: [{}]", node_ids.join(", "))),
+        ("s3", format!("ids: [{}]", node_ids.join(", "))),
+        ("s4", "keys: ['k=0', 'k=1', 'k=2', 'k=3']".to_string()),
+        ("s5", "keys: ['graph']".to_string()),
+        ("s6", format!("ids: [{}]", edge_ids.join(", "))),
+    ] {
+        let json = glider::api::query_json(
+            &mut g,
+            &format!("CALL vector.get(space: '{space}', {targets})"),
+        )
+        .unwrap();
+        let j = glider::value::parse_json(&json).unwrap();
+        for row in j.get("rows").unwrap().as_array().unwrap() {
+            let row = row.as_array().unwrap();
+            eat(row[0].to_value().to_string().as_bytes());
+            for x in row[4].as_array().unwrap_or(&[]) {
+                let f = x.to_value().as_f64().unwrap();
+                eat(&(f as f32).to_bits().to_le_bytes());
+            }
+        }
+    }
+    eprintln!("fixture checksum {h:016x}");
+    assert_eq!(h, FIXTURE, "the vectors changed: {h:016x}");
+}
+
+const FIXTURE: u64 = 0xf93f_4a2d_7a97_7473;

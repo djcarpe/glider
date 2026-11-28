@@ -162,7 +162,7 @@ second:
 
 ```
 mfg-bench --data DIR [--tiers memory,file] [--budgets 250,1000,4000]
-          [--only stats,retrieve,pagerank,communities,check,structure,templates,changes,vector] [--dims 64,384,768]
+          [--only stats,retrieve,pagerank,communities,check,structure,templates,changes,vector,embed] [--dims 64,384,768]
           [--out FILE] [--label NAME] [--detail]
 ```
 
@@ -191,6 +191,12 @@ every measurement in `MEASURES`, appending JSON lines to
 | `vector.search` | per `candidates` (`all`, or `WorkInstruction`), after `vector.complete` has recorded the space complete (`establish_ms`): `scored`, `queries`, `ms_p50`, `ms_max`, `scored_per_s` (the statement as a caller asks it, `fresh: "report"`), `counts_ms_p50` (with `counts: true`), `require_ms_p50` (with `fresh: "require"`), `scan_ms_p50` / `scan_scored_per_s` (the Rust `vector::search` scan alone), `rss_before_mb`, `rss_added_mb`. (Lines labelled `g10-vector` predate currency: their `ms_p50` counted on every search.) |
 | `vector.stale` | after a property set on 100 nodes: `search_after_change_ms` (one search, which must report the space undetermined), then `rows`, `calls` (slices of 1,000), `ms` for the whole list |
 | `vector.drop` | `ms` |
+| `embed.text` | the stand-in text vectors (`bench/src/embed.rs`) put as space `text`: `dims`, `vectors`, `ms`, `bytes` |
+| `embed.run` | per `procedure` and `space`, a full run (`mode`; on the file tier above 500,000 nodes in slices of 250,000 records, and `fastrp` also in slices of 100,000 everywhere, with `same_as_one_call`): `ms`, `calls`, `rss_before_mb`, `rss_added_mb`, `log_bytes` (revision moved), `vectors`, `bytes` (from `vector.spaces()`) |
+| `embed.alike` | per `space` (`shape`: `fastrp` from node starts; `shape_l`: from label starts), stations' nearest stations (`sampled` of `stations`, at most 1,000): `p_at_k` and `r_at_k` for k of 1, 5, 10, 50 (same design), `r_precision`; beside it, depth-4 colours: `colour_precision`, `colour_recall`, `colour_alone` (stations alone in their colour) |
+| `embed.found` | per `space` (`text`, `near`), `k` (10, 50) and question `kind` (and `all`): `questions`, mean `recall` and `precision` of the expected ids among the first k results that are not anchors |
+| `embed.pool` | per `of` (`station`, `line`): `probes` (a local instruction's text under it), `pooled_hit_at_10` (its pooled vector among the first 10), `text_hit_at_10` (the node itself among the first 10 of its label in `text`), `pooled_same_design_at_1` (stations: the first is of its design) |
+| `embed.update` | per `round` (`catalogue`, `local`), `procedure` and `space`: `mode`, `ms` against `full_ms`, `calls`, memory, `log_bytes`, `affected` (within reach), `recomputed`, `written`, `removed`, and to 150,000 nodes `exact` (byte for byte a full run's) |
 
 | `structure.templates` | over `HAS_PLANT` ... `HAS_INSTRUCTION` outwards: `what: "design recovery"` (roots of `Station`): `templates`, `designs`, `designs_eligible` (two or more stations without a deviation), `designs_recovered` (exactly one template's instances), `deviated`, `deviated_in_design` (deviated stations among a design's template's instances: must be 0), `deviation_templates`, `exact`, `instances_ms`/`instances_calls` to list every instance; `what: "all shapes"` (every root): `templates`, `by_root` as `[label, templates, instances, largest]` |
 | `structure.paths` | `what: "patterns"`: the first pattern (`top`, `top_hops`, `top_paths`, `top_maximal`); `what: "chains"`: chains in the first slice |

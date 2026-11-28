@@ -1226,21 +1226,21 @@ What is true now, and what this slice decided where the plan was open:
 - A vector never stands in for a node. A search returns ids and scores;
   what the node is comes from the graph.
 
-## `embed`: vectors from structure
+## `embed`: vectors from structure (fastrp, propagate, pool, edges *built*)
 
 Procedures that compute a space from the graph, with no model and no
 dependency, deterministic for a seed (D7):
 
 | procedure | what it computes | recomputes after a change |
 |---|---|---|
-| `embed.fastrp` | random projections averaged over neighbours, optionally starting from another space's vectors | the nodes within reach of the change, exactly |
-| `embed.propagate` | each node's vector blended with its neighbours' from an existing space, by edge type and distance: structure added to a text space, staying in that space | the nodes within reach, exactly |
+| `embed.fastrp` (*built*, G11) | random projections averaged over neighbours, optionally starting from another space's vectors | the nodes within reach of the change, exactly |
+| `embed.propagate` (*built*, G11) | each node's vector blended with its neighbours' from an existing space, by edge type and distance: structure added to a text space, staying in that space | the nodes within reach, exactly |
 | `embed.walks` | random walks and skip-gram training (DeepWalk; node2vec with `p` and `q`; edge types as tokens for typed graphs) | walks from the changed nodes with the rest held still; a full run when drift passes a threshold |
 | `embed.ppr` | a sketch of each node's personalised PageRank | the nodes within reach |
 | `embed.wl` | a hashed count of Weisfeiler-Lehman subtrees: for a node's surroundings, a set of nodes, a community, or the whole graph | the sets touched |
 | `embed.graph2vec` | a trained vector per set of nodes over those subtree counts | as `embed.walks` |
-| `embed.pool` | a vector for a set (surroundings, community, graph) from its members' vectors | the sets touched |
-| `embed.edges` | a vector per edge from its endpoints and its type | the edges touched |
+| `embed.pool` (*built*, G11) | a vector for a set (surroundings, community, graph) from its members' vectors | the sets touched |
+| `embed.edges` (*built*, G11) | a vector per edge from its endpoints and its type | the edges touched |
 
 Networks that are trained by gradient descent over the graph (GraphSAGE,
 graph attention) need automatic differentiation and are not built into an
@@ -1251,7 +1251,167 @@ untrained core of the mean-aggregating form.
 
 Which of these is worth using is a question for measurement, not for this
 note. The benchmark below decides, and its results are recorded in
-`docs/BENCHMARKS.md`.
+`bench/KNOWLEDGE.md` ("Embeddings").
+
+What is true now for `fastrp`, `propagate`, `pool` and `edges` (G11). The
+code is `src/ext/embed.rs` (the run, its state, the shared phases) and
+`src/ext/embed/` (`layered.rs` for `fastrp` and `propagate`, `pool.rs`,
+`edges.rs`); shown by `tests/embed.rs` and `bench/tests/mfg_embed.rs`;
+measured by `mfg-bench --only embed`; the user-facing description is in
+`docs/EXTENSIONS.md`.
+
+- **What each computes.** `fastrp` is FastRP (Chen et al. 2019): a very
+  sparse random start per node (+1 or -1 with probability 1/(2s) each),
+  drawn from the seed and the node's id, its `identity:` value or (an
+  addition, `start: "labels"`) its label names; mixed with another
+  space's vector with `from:` and `mix:`; scaled by degree^`normalization`;
+  `iterations` layers, each the sum over the followed edges of the layer
+  below at unit length; the vector the weighted sum of the layers (and
+  `self_weight` of the start) at unit length. `propagate` takes the
+  weighted mean (by `type_weights:`) over neighbours that have a vector,
+  hop by hop, and sums the hops with `weights:`, each hop at unit length
+  in a cosine or normalised source; it keeps the source's dimensions,
+  metric, model and model version. `pool` takes the mean of its members'
+  source vectors, for a node and its `radius:` neighbourhood
+  (`around:<id>`, or `around:<identity value>`), for a property value
+  (`<key>=<value>`) or for the graph (`graph`). `edges` combines the
+  endpoints' vectors (`mean`, `hadamard`, `difference`) and adds a random
+  unit vector per type. The space each writes records the algorithm, every
+  setting as canonical JSON (with the source space's name, definition and
+  creation), the code (`embed-fastrp/1`, ...), `follows: "edges"` for the
+  layered ones, and is never altered: other arguments under the same name
+  are refused, as `vector.create` refuses them.
+- **Decided here.** A node with no followed edges gets its start; a
+  propagated or pooled vector with nothing in reach, or an edge an
+  endpoint of which has none, has no vector (a cosine space cannot hold a
+  zero). Means forget multiplicity: a hub with two leaves and one with one
+  look alike two hops out under `start: "labels"`; that is the method,
+  and the test says so. The degree exponent is one of -1, -0.5, 0, 0.5, 1,
+  computed with a square root and a division, because a general power is
+  not correctly rounded on every target. With `from:`, `fastrp` keeps the
+  source's dimensions (no projection).
+- **The same bits (D7, point 2).** Every sum is a loop in a fixed order (a
+  node's adjacency: outgoing then incoming, by type then edge id), in
+  64-bit floats from +0.0; every iterate and partial sum is stored as
+  32-bit floats between layers in every kind of run, so a run in one
+  call, in pieces and an update compute the same function of the same
+  stored values. The vectors of every procedure on a fixed graph are
+  pinned by a checksum that passes on stable and on Rust 1.74
+  (`the_bytes_are_pinned_across_toolchains`), and both tiers give the
+  same bytes (`the_same_database_arguments_and_seed_give_the_same_bytes_on_both_tiers`).
+  With `identity:` (and with `start: "labels"`) the same data under other
+  ids, built in another order, gives vectors within 1e-6 an element and
+  the same five nearest neighbours of each node by code
+  (`with_identity_the_same_data_under_other_ids_gives_the_same_vectors_within_tolerance`):
+  the starts are the same and the sums differ only in order. On
+  WebAssembly: `bench/wasm/embed-check.mjs` runs the statements of
+  `tests/embed_fixture.cypher` (every procedure, a source space) in the
+  `wasm32-unknown-unknown` build under Node and prints a checksum of the
+  vectors read back as JSON; `the_fixture_statements_give_the_pinned_vectors_through_json`
+  pins the same checksum for native builds, and the two agreed. Nothing
+  here uses a function a target may round differently (only `+ - * /`,
+  `sqrt` and conversions).
+- **A run, in pieces (D6, point 4).** Every procedure is a sequence of
+  phases, each a walk in ascending order over node ids, edge ids or
+  records. Everything a run needs between two records is kept in the
+  extension's keyspace (`w<run><slot><id>`: the layered procedures' two
+  iterates and their partial sum, one 32-bit row each per node; `a`, `s`,
+  `e`: the sets an update works over; `k`, `t`: pool keys written and
+  touched; `r<space>`: the run itself, with its phase, cursor and a pool's
+  partial sum), never in memory beyond a batch, so per-node state for a
+  million nodes at any width lives in the store. `limit:` caps the
+  records one call handles; the call returns one row (`done`, `phase`,
+  `stopped_at`, `handled`, the totals) and repeating it carries the run
+  on. One call without a limit is the same walk without the stops, so the
+  slices' result is the whole run's, byte for byte
+  (`a_run_in_pieces_gives_exactly_what_one_call_gives`, every procedure in
+  slices of 1, 2, 7 and 50). The cursor is data in named columns; G18
+  settles the one shape for the branch. The run record is written last
+  in each call as its own log record knowing where it ends (as
+  `vector.complete` does), so the next call sees at once whether anything
+  at all was written since; if something was, the change journal must say
+  that no node, edge or adjacency changed and the source and target spaces
+  must not have been written by anyone else, or the call is refused ("...
+  must start again: repeat the call with restart: true") and writes
+  nothing
+  (`between_pieces_other_statements_run_and_a_change_makes_the_run_start_again`).
+  A run inside a block rolls back with it. While a run is under way the
+  target space's completeness record is removed, so searches say
+  `unknown`; a run never records a space complete; `vector.complete` does,
+  after.
+- **Decided here: the state is in the keyspace, not spilled.** Spilling
+  state (`ooc::StateVec`) dies with the statement, and a run in pieces
+  must carry its state across statements, so it lives in the store; one
+  call uses the same path. The cost is log and keyspace while a run is
+  under way: about two rows a node a layer (measured below), removed by
+  the run's last phase. Nothing is written to the graph (D1, point 6:
+  `nothing_is_written_but_vector_spaces_and_deleted_nodes_take_their_vectors`
+  compares the exported graph before and after every procedure, full and
+  update); the extension's own bookkeeping is the only thing written
+  beside vector spaces.
+- **Bringing a space up to date (point 3).** `update: true` starts from
+  the position the space's last finished run reflects (`d<space>`, kept
+  by the run's last call). For `fastrp` and `propagate` the reach set is
+  the nodes the journal names since then (kinds `node` and `adjacency`)
+  and the nodes whose source vector was put since (read from the source's
+  metadata, only when the source was put to since), widened `iterations`
+  (`hops`) times against the followed direction: a shortest path from a
+  node to a changed one runs over unchanged edges until it meets one, so
+  the old and the new graph agree on what is within reach. The layers are
+  then computed over that set widened `iterations - 1` times along the
+  followed direction, from the same per-node function, and the vectors
+  of the reach set written (those of changed nodes always, the others only
+  when their bits differ). `pool` recomputes the centres within `radius`
+  of a change, or the property groups a changed node left or joined (the
+  group each node was counted in is kept: `m<space><id>`, and each
+  group's members), or the whole graph's mean when any node changed.
+  `edges` recomputes the edges the journal names and the edges at nodes
+  whose source vector was put. Shown on random graphs with random changes
+  through every kind of write (statements, the API, `begin()` blocks,
+  batches, JSON Lines, `apply_op` with moved edges and deletes, source
+  vector puts, rolled-back blocks, index definitions, writes that change
+  nothing), for ten configurations of the four procedures, in slices of
+  1, 5, 37 and whole, against a full run into another space after every
+  round
+  (`an_update_gives_byte_for_byte_what_a_full_run_gives_after_random_changes`);
+  reaching one hop short, skipping source changes or forgetting a node's
+  old group each make it fail. On the manufacturing graph every update is
+  byte for byte the full run's at 10k and 100k nodes on both tiers.
+- **When the journal cannot answer**, the call says why and refuses, or
+  with `otherwise: "full"` makes a full run and says why in `why`
+  (`when_the_journal_cannot_answer_an_update_says_so_and_refuses_or_runs_whole`):
+  no finished run, the space made again, the journal not installed or its
+  floor past the last run (installed later, released, capped, `CLEAR`),
+  the target space written by something else, or a source vector removed
+  by `vector.delete`. For the last two the vector slice records, per
+  space, where it was last put to and where a vector was last removed
+  other than by a node's or edge's delete (`w<space>`,
+  `vector::touched`); a hook's removal is in the journal already
+  (`vector::delete_seen`). A run never leaves a space part old and part
+  new while saying it is done.
+- **Decided here: the base is the last finished run, not the completeness
+  record.** A key space (`pool`) is never fresh by `vector.complete`'s
+  count after anything changed, since the engine cannot tell what a key's
+  vector was made from; an update from the completeness record would then
+  never be possible for pools. The run's own record is exact for every
+  procedure.
+- **Every node change counts.** The journal does not say which property
+  changed, so a node whose unrelated property changed is recomputed (and,
+  being named by the journal, rewritten so that it is fresh again).
+- **The vector slice's review (point 7).** `vector.confirm` refuses an id
+  given twice, before anything is written
+  (`confirm_refuses_an_id_given_twice`). Also added to `vector` for this
+  slice: `vector::create` (a definition made from Rust), `unmark`, `has`,
+  `metas_after` (a space's targets and revisions in slices), `touched`,
+  `delete_seen`, and `Target::bytes`/`from_bytes` made public.
+- **Budgets (G2).** Every loop over nodes, edges or records passes through
+  `step(n)` in `src/ext/embed.rs`, per record handled (`Cx::take`) and
+  per node's edges.
+- **Left out, as planned:** trained embeddings (`walks`, `graph2vec`),
+  subtree counts (`wl`), networks trained by gradient descent, an
+  approximate index, text models (the benchmark's stand-in text vector is
+  in `bench/src/embed.rs`, not in the engine).
+- **On the manufacturing graph**: see `bench/KNOWLEDGE.md`, "Embeddings".
 
 ## `context`: what changes
 
@@ -1344,7 +1504,7 @@ tests, and adds its section to `docs/EXTENSIONS.md` and its numbers to
 | G8 | `structure`: templates, path patterns, plan, expand (*built*) | G7 |
 | G9 | `structure`: quotient; `louvain`, `ppr`, `steiner` | G2 |
 | G10 | `vector`: spaces, storage, exact search, staleness (*built*) | G1, G5 |
-| G11 | `embed`: fastrp, propagate, pool, edges | G10 |
+| G11 | `embed`: fastrp, propagate, pool, edges (*built*) | G10 |
 | G12 | `embed`: wl, for nodes, sets and graphs | G7, G10 |
 | G13 | `embed`: walks, ppr, graph2vec | G10 |
 | G14 | the embedding comparison, written up | G11, G12, G13 |

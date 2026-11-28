@@ -1721,6 +1721,45 @@ fn target_id(t: &glider::ext::vector::Target) -> u64 {
     }
 }
 
+/// Bring every space up to date and say what it cost against its full run,
+/// and (to 150,000 nodes) whether it is a full run's bytes.
+fn embed_updates(
+    run: &mut Run,
+    calls: &[(&str, &str, String)],
+    full_ms: &std::collections::BTreeMap<String, f64>,
+    round: &str,
+    n: usize,
+) -> Result<(), String> {
+    for (proc_, space, call) in calls {
+        let up = format!("{}, update: true)", call.trim_end_matches(')'));
+        let (r, ms, calls_n, before, added, log) = embed_call(run, &up)?;
+        let mut o = Obj::new()
+            .s("round", round)
+            .s("procedure", proc_)
+            .s("space", space)
+            .s("mode", &cell(&r, 0, "mode").to_string())
+            .i("ms", ms as i64)
+            .i("full_ms", full_ms[*space] as i64)
+            .u("calls", calls_n)
+            .u("rss_before_mb", before)
+            .u("rss_added_mb", added)
+            .u("log_bytes", log)
+            .i("affected", num(&cell(&r, 0, "affected")))
+            .i("recomputed", num(&cell(&r, 0, "recomputed")))
+            .i("written", num(&cell(&r, 0, "written")))
+            .i("removed", num(&cell(&r, 0, "removed")));
+        if n <= 150_000 {
+            let reference = call.replacen(&format!("space: '{space}'"), "space: 'reference'", 1);
+            embed_call(run, &reference)?;
+            let exact = embed_vectors(&run.g, space) == embed_vectors(&run.g, "reference");
+            run.run("CALL vector.drop(space: 'reference')", &[])?;
+            o = o.b("exact", exact);
+        }
+        run.emit("embed.update", o);
+    }
+    Ok(())
+}
+
 /// `embed`: vectors computed from the graph, scored against its truth.
 ///
 /// - `embed.text`: the stand-in text vectors (`glider_bench::embed`), one
@@ -1736,10 +1775,12 @@ fn target_id(t: &glider::ext::vector::Target) -> u64 {
 /// - `embed.pool`: a local instruction's text under a station (a line)
 ///   searched among the pooled station (line) vectors and, for comparison,
 ///   among stations (lines) in `text`;
-/// - `embed.update`: after 100 instruction texts and 100 `USES_TOOL` edges
-///   change, each space brought up to date: ms against the full run's,
-///   nodes within reach, recomputed, written, and (to 150,000 nodes)
-///   whether it is byte for byte a full run's.
+/// - `embed.update`, in two rounds: `catalogue` (100 instruction texts,
+///   standard ones among them, and 100 `USES_TOOL` edges change) and
+///   `local` (100 local instruction texts and 100 `DEPENDS_ON` edges
+///   between work elements), each space brought up to date: ms against
+///   the full run's, nodes within reach, recomputed, written, and (to
+///   150,000 nodes) whether it is byte for byte a full run's.
 fn embed(run: &mut Run) -> Result<(), String> {
     use glider::ext::vector as vx;
     use glider_bench::embed::{self as ev, Bow};
@@ -2081,32 +2122,47 @@ fn embed(run: &mut Run) -> Result<(), String> {
             .add_edge(a, b, "USES_TOOL", vec![])
             .map_err(|e| e.to_string())?;
     }
-    for (proc_, space, call) in &calls {
-        let up = format!("{}, update: true)", call.trim_end_matches(')'));
-        let (r, ms, calls_n, before, added, log) = embed_call(run, &up)?;
-        let mut o = Obj::new()
-            .s("procedure", proc_)
-            .s("space", space)
-            .s("mode", &cell(&r, 0, "mode").to_string())
-            .i("ms", ms as i64)
-            .i("full_ms", full_ms[*space] as i64)
-            .u("calls", calls_n)
-            .u("rss_before_mb", before)
-            .u("rss_added_mb", added)
-            .u("log_bytes", log)
-            .i("affected", num(&cell(&r, 0, "affected")))
-            .i("recomputed", num(&cell(&r, 0, "recomputed")))
-            .i("written", num(&cell(&r, 0, "written")))
-            .i("removed", num(&cell(&r, 0, "removed")));
-        if n <= 150_000 {
-            let reference = call.replacen(&format!("space: '{space}'"), "space: 'reference'", 1);
-            embed_call(run, &reference)?;
-            let exact = embed_vectors(&run.g, space) == embed_vectors(&run.g, "reference");
-            run.run("CALL vector.drop(space: 'reference')", &[])?;
-            o = o.b("exact", exact);
+    embed_updates(run, &calls, &full_ms, "catalogue", n)?;
+
+    // Then a hundred local instructions and a hundred dependencies between
+    // work elements: changes away from the shared catalogue.
+    let local: Vec<u64> = wis
+        .iter()
+        .copied()
+        .filter(|&id| run.g.node_prop(id, "scope") == Some(Value::from("local")))
+        .collect();
+    let mut items = Vec::new();
+    for &id in local
+        .iter()
+        .step_by((local.len() / EMBED_CHANGES).max(1))
+        .take(EMBED_CHANGES)
+    {
+        let old = run
+            .g
+            .node_prop(id, "text")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        run.g
+            .set_node_prop(id, "text", Value::Text(format!("{old} Checked twice.")))
+            .map_err(|e| e.to_string())?;
+        if let Some(v) = bow.vector(&ev::node_text(&run.g, id)) {
+            items.push(vx::Item {
+                target: vx::Target::Id(id),
+                vector: v,
+                hash: None,
+            });
         }
-        run.emit("embed.update", o);
     }
+    vx::put(&mut run.g, &text, &items).map_err(|e| e.to_string())?;
+    let step = (wes.len() / EMBED_CHANGES).max(2);
+    for i in 0..EMBED_CHANGES.min(wes.len() / 2) {
+        let a = wes[(i * step + 1).min(wes.len() - 1)];
+        let b = wes[i * step];
+        run.g
+            .add_edge(a, b, "DEPENDS_ON", vec![])
+            .map_err(|e| e.to_string())?;
+    }
+    embed_updates(run, &calls, &full_ms, "local", n)?;
     for space in [
         "shape",
         "shape_l",
