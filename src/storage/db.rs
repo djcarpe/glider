@@ -163,8 +163,33 @@ pub struct Db {
     /// what the open transaction would add to it. This is its revision.
     unlogged: u64,
     unlogged_pending: u64,
+    /// A digest of the open transaction's records, in order (`PENDING_EMPTY`
+    /// when it has logged nothing): equal for equal writes, never a
+    /// position, so a rollback followed by other writes that reach the
+    /// same positions gives another ([`Db::pending_digest`]).
+    pending: u64,
     /// Declared last so it is dropped last.
     _lock: Option<Lock>,
+}
+
+/// [`Db::pending_digest`] with nothing pending.
+pub const PENDING_EMPTY: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Fold one record into a pending digest: its length and bytes, FNV-1a
+/// style, then a final mix so that records do not run together.
+fn pending_step(h: u64, payload: &[u8]) -> u64 {
+    let mut h = h ^ (payload.len() as u64);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in payload {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    // splitmix64's finaliser.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }
 
 /// What opening found.
@@ -192,6 +217,7 @@ impl Db {
             opened_epoch: 0,
             unlogged: 0,
             unlogged_pending: 0,
+            pending: PENDING_EMPTY,
             _lock: None,
         }
     }
@@ -214,6 +240,7 @@ impl Db {
             opened_epoch: 0,
             unlogged,
             unlogged_pending: 0,
+            pending: PENDING_EMPTY,
             _lock: None,
         })
     }
@@ -260,6 +287,7 @@ impl Db {
             opened_epoch: 0,
             unlogged: 0,
             unlogged_pending: 0,
+            pending: PENDING_EMPTY,
             _lock: None,
         };
         Ok((db, rec))
@@ -336,6 +364,7 @@ impl Db {
             opened_epoch,
             unlogged: 0,
             unlogged_pending: 0,
+            pending: PENDING_EMPTY,
             _lock: Some(lock),
         };
         db.poll_pin(true)?;
@@ -431,6 +460,7 @@ impl Db {
     /// Log a record of the open transaction: to the file's log, or a memory
     /// database's if it has one (a no-op otherwise).
     pub fn log(&mut self, payload: &[u8]) -> SResult<()> {
+        self.pending = pending_step(self.pending, payload);
         if let Some(w) = &mut self.wal {
             w.append(payload)?;
         } else if let Some(m) = &mut self.mem_log {
@@ -455,6 +485,7 @@ impl Db {
             self.unlogged += self.unlogged_pending + log::FRAME_BYTES;
             self.unlogged_pending = 0;
         }
+        self.pending = PENDING_EMPTY;
         self.pager.commit();
         if let Some(w) = &self.wal {
             if w.bytes_since(self.ckpt_lsn) >= self.checkpoint_bytes {
@@ -514,6 +545,7 @@ impl Db {
             m.rollback();
         }
         self.unlogged_pending = 0;
+        self.pending = PENDING_EMPTY;
         self.pager.rollback();
         Ok(())
     }
@@ -623,6 +655,16 @@ impl Db {
         } else {
             self.unlogged + self.unlogged_pending
         }
+    }
+
+    /// A digest of what the open transaction has logged: its records'
+    /// bytes, in order, folded into 64 bits. Two open transactions over one
+    /// committed state that logged the same records have the same digest;
+    /// any other two differ (but by a 64-bit collision), whatever positions
+    /// they reached. [`PENDING_EMPTY`] when nothing is pending. Not
+    /// durable: an open transaction is not either.
+    pub fn pending_digest(&self) -> u64 {
+        self.pending
     }
 
     /// Log bytes a crash right now would replay.

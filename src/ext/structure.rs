@@ -207,10 +207,12 @@ impl Extension for Structure {
                 ..End::cannot(reason, None)
             };
             if let Some(s) = start.filter(|s| s.kept) {
-                if k.as_ref().map(|k| k.kept) != Some(s.state) {
+                // A keeping that cannot be told from another is never
+                // taken to be the same one.
+                if k.as_ref().filter(|k| k.identifiable).map(|k| k.kept) != Some(s.state) {
                     return Ok(slices::cannot(
                         &about(slices::Reason::Replaced),
-                        Some(rec.replaced()),
+                        Some(rec.replaced(k.as_ref().is_some_and(|k| !k.identifiable))),
                     ));
                 }
             }
@@ -223,6 +225,10 @@ impl Extension for Structure {
                 }
             }
         }
+        let _known = match &keeping {
+            Some(Some(k)) => Some(Known::set(k.at, k.fresh)),
+            _ => None,
+        };
         let memory = (g.algorithm_memory() / 2).max(64 << 10);
         let dir = g.temp_dir();
         let r = ooc::with_budget(memory, dir, || match procedure {
@@ -598,11 +604,16 @@ impl Record {
         }
     }
 
-    fn replaced(&self) -> String {
+    fn replaced(&self, old: bool) -> String {
         let (what, name) = match self {
             Record::Colouring(n) => ("colouring", n),
             Record::Dictionary(n) => ("dictionary", n),
         };
+        if old {
+            return format!(
+                "the {what} kept as '{name}' was kept by an earlier version that does not record what it holds, so no slice of it can be told to come from the same keeping as the one before; keep it again, or ask from the start without after:"
+            );
+        }
         format!(
             "the {what} kept as '{name}' was kept again or dropped since this answer's first slice, so the next slice would come from another keeping; ask again from the start without after:"
         )
@@ -628,8 +639,14 @@ fn record_of(procedure: &str, a: &Args) -> Result<Option<Record>> {
 
 /// One keeping of a kept record, as this statement sees it.
 struct Keeping {
-    /// [`slices::keeping`] of its metadata record.
+    /// [`slices::keeping`] of its metadata record, which holds a digest of
+    /// its content.
     kept: u64,
+    /// Whether `kept` tells this keeping from every other that can differ:
+    /// not for a colouring kept before its record held its content.
+    identifiable: bool,
+    /// The position it was kept at.
+    at: u64,
     /// The revision it reflects ([`shown_at`]).
     revision: u64,
     fresh: bool,
@@ -638,19 +655,23 @@ struct Keeping {
 /// The keeping of `r`; None when nothing is kept under its name (or its
 /// record does not decode, which the procedure then reports).
 fn keeping_of(g: &Graph, r: &Record) -> Option<Keeping> {
-    let (kind, name, raw, at) = match r {
+    let (kind, name, raw, at, identifiable) = match r {
         Record::Colouring(name) => {
             let raw = g.ext_get(NS, &meta_key(name))?;
-            let at = Meta::decode(&raw)?.at;
-            ("colouring", name, raw, at)
+            let m = Meta::decode(&raw)?;
+            ("colouring", name, raw, m.at, m.content.is_some())
         }
+        // A dictionary's record holds the hash of its text, which is the
+        // whole of it.
         Record::Dictionary(name) => {
             let (raw, at) = plan::raw_meta(g, name)?;
-            ("dictionary", name, raw, at)
+            ("dictionary", name, raw, at, true)
         }
     };
     Some(Keeping {
         kept: slices::keeping(kind, name, &raw),
+        identifiable,
+        at,
         revision: shown_at(g, at),
         fresh: is_fresh(g, at),
     })
@@ -1101,11 +1122,17 @@ struct Meta {
     colors: u64,
     code: String,
     args: String,
+    /// A digest of what was kept: every (id, colour) in id order. Two
+    /// keepings that can differ have different ones, wherever in the log
+    /// they were made (a keeping rolled back and another made at the same
+    /// position over other data included). None for a record written
+    /// before it was kept (version 1).
+    content: Option<u128>,
 }
 
 impl Meta {
     fn encode(&self) -> Vec<u8> {
-        let mut out = vec![1u8];
+        let mut out = vec![if self.content.is_some() { 2u8 } else { 1u8 }];
         out.extend_from_slice(&self.at.to_be_bytes());
         out.extend_from_slice(&self.depth.to_be_bytes());
         out.extend_from_slice(&self.stable.map(|s| s as i64).unwrap_or(-1).to_be_bytes());
@@ -1113,6 +1140,9 @@ impl Meta {
         out.extend_from_slice(&self.colors.to_be_bytes());
         put_str(&mut out, &self.code);
         put_str(&mut out, &self.args);
+        if let Some(c) = self.content {
+            out.extend_from_slice(&c.to_be_bytes());
+        }
         out
     }
 
@@ -1130,7 +1160,8 @@ impl Meta {
             String::from_utf8(take(b, n)?.to_vec()).ok()
         }
         let mut b = b;
-        if take(&mut b, 1)? != [1] {
+        let version = take(&mut b, 1)?[0];
+        if version != 1 && version != 2 {
             return None;
         }
         let at = u64::from_be_bytes(take(&mut b, 8)?.try_into().ok()?);
@@ -1140,6 +1171,10 @@ impl Meta {
         let colors = u64::from_be_bytes(take(&mut b, 8)?.try_into().ok()?);
         let code = s(&mut b)?;
         let args = s(&mut b)?;
+        let content = match version {
+            2 => Some(u128::from_be_bytes(take(&mut b, 16)?.try_into().ok()?)),
+            _ => None,
+        };
         b.is_empty().then_some(Meta {
             at,
             depth,
@@ -1148,8 +1183,19 @@ impl Meta {
             colors,
             code,
             args,
+            content,
         })
     }
+}
+
+/// The running digest of a colouring's content: each (id, colour) folded
+/// in, in id order.
+fn fold_content(h: u128, id: u64, c: Colour) -> u128 {
+    let mut b = [0u8; 40];
+    b[..16].copy_from_slice(&h.to_be_bytes());
+    b[16..24].copy_from_slice(&id.to_be_bytes());
+    b[24..].copy_from_slice(&colour_bytes(c));
+    sip128(&b)
 }
 
 fn meta_key(name: &str) -> Vec<u8> {
@@ -1189,23 +1235,49 @@ fn at_chain_end(g: &Graph, end: u64) -> bool {
 /// otherwise, whether nothing but this extension's own writes came since.
 /// Never when it was computed at a position past the database's.
 fn is_fresh(g: &Graph, at: u64) -> bool {
-    use super::changes::{changed_any, Kind};
+    // Worked out once a call: the dispatcher's answer for the record the
+    // call reads, which the procedure asks again.
+    if let Some((known, fresh)) = KNOWN.with(|k| k.get()) {
+        if known == at {
+            return fresh;
+        }
+    }
     // A position past the database's: positions went back (a copy of a
     // later state); what was kept then cannot describe this graph.
     if at > g.log_end() {
         return false;
     }
     // A node's labels and properties and its edges are all a colour reads;
-    // every adjacency change is an edge change too.
-    if let (Some(n), Some(e)) = (
-        changed_any(g, at, Kind::Node),
-        changed_any(g, at, Kind::Edge),
-    ) {
-        return !n && !e;
+    // every adjacency change is an edge change too. One lookup, however
+    // long the journal.
+    if let Some(changed) = super::changes::changed_since(g, at) {
+        return !changed;
     }
     match chain(g) {
         Some((from, end)) => from <= at && at_chain_end(g, end),
         None => false,
+    }
+}
+
+thread_local! {
+    /// The freshness the dispatcher worked out for the kept record a call
+    /// reads: (its position, fresh), for the length of the call.
+    static KNOWN: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Holds [`KNOWN`] for one call, and clears it however the call ends.
+struct Known;
+
+impl Known {
+    fn set(at: u64, fresh: bool) -> Known {
+        KNOWN.with(|k| k.set(Some((at, fresh))));
+        Known
+    }
+}
+
+impl Drop for Known {
+    fn drop(&mut self) {
+        KNOWN.with(|k| k.set(None));
     }
 }
 
@@ -1290,14 +1362,17 @@ fn keep(g: &mut Graph, name: &str, ca: &ColorArgs, col: &mut Colouring) -> Resul
     let prefix = colour_prefix(name);
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut kept = 0u64;
+    let mut content = 0u128;
     for v in 0..col.len {
         step(1)?;
         if !col.selected.get(v) {
             continue;
         }
         let mut k = prefix.clone();
-        k.extend_from_slice(&col.ids.get(v).to_be_bytes());
-        puts.push((k, colour_bytes(col.colors.get(v)).to_vec()));
+        let (id, c) = (col.ids.get(v), col.colors.get(v));
+        content = fold_content(content, id, c);
+        k.extend_from_slice(&id.to_be_bytes());
+        puts.push((k, colour_bytes(c).to_vec()));
         kept += 1;
         if puts.len() == WRITE_BATCH {
             g.ext_write(NS, std::mem::take(&mut puts), Vec::new())?;
@@ -1312,6 +1387,7 @@ fn keep(g: &mut Graph, name: &str, ca: &ColorArgs, col: &mut Colouring) -> Resul
         colors: col.counts.last().map(|c| c.1).unwrap_or(0),
         code: CODE.into(),
         args: ca.json(),
+        content: Some(content),
     };
     seal(g, from, vec![(meta_key(name), meta.encode())], Vec::new())?;
     Ok(kept + 1)
@@ -2128,9 +2204,17 @@ mod tests {
             colors: 4,
             code: CODE.into(),
             args: "{}".into(),
+            content: Some(7 << 100),
         };
         assert_eq!(Meta::decode(&m.encode()), Some(m.clone()));
-        let none = Meta { stable: None, ..m };
+        let none = Meta {
+            stable: None,
+            ..m.clone()
+        };
         assert_eq!(Meta::decode(&none.encode()), Some(none));
+        // A record of the first version, without the content digest.
+        let old = Meta { content: None, ..m };
+        assert_eq!(old.encode()[0], 1);
+        assert_eq!(Meta::decode(&old.encode()), Some(old));
     }
 }

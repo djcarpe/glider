@@ -383,10 +383,14 @@ pub fn keeping_hex(k: u64) -> String {
 }
 
 /// The database as an answer in slices sees it at the start of a call:
-/// its committed revision and a digest of the state it reads (the
-/// revision, the end of its log, so the open transaction's own writes
-/// count, and its lineage). Only the digest of a position of the open
-/// transaction leaves the database, never the position.
+/// its committed revision and a digest of the state it reads: its lineage
+/// and committed revision, which name one committed state of one database
+/// (D2), and a digest of the open transaction's records
+/// ([`Graph::pending_digest`](crate::graph::Graph::pending_digest)), which
+/// tells its pending writes from any others. Never positions alone: a
+/// rollback hands the open transaction's positions out again, to other
+/// writes, but not its records' content. Only the digest leaves the
+/// database.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Now {
     pub revision: u64,
@@ -396,7 +400,8 @@ pub struct Now {
 pub fn now(g: &crate::graph::Graph) -> Now {
     let revision = g.revision();
     let mut b = revision.to_be_bytes().to_vec();
-    b.extend_from_slice(&g.log_end().to_be_bytes());
+    b.extend_from_slice(&g.pending_digest().to_be_bytes());
+    b.extend_from_slice(&(g.log_end() - revision).to_be_bytes());
     b.extend_from_slice(&g.generation());
     Now {
         revision,
@@ -407,10 +412,12 @@ pub fn now(g: &crate::graph::Graph) -> Now {
 /// What a sealed cursor says beside its position: whether it is sealed to
 /// a keeping of a kept record (`kept`, `state` its [`keeping`]) or to the
 /// state its answer's first slice read (`state` that [`Now`]'s digest),
-/// and the revision its end row reported.
+/// whether an end row of the answer has already said `stale` (which every
+/// later one then says too), and the revision its end row reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Start {
     pub kept: bool,
+    pub stale: bool,
     pub state: u64,
     pub revision: u64,
 }
@@ -418,8 +425,9 @@ pub struct Start {
 /// The cursor a call hands out for its next slice: the position `next`
 /// (what the procedure's `after:` takes), the digest of its question and
 /// what it is sealed to, as text:
-/// `<position>@<question>-<k|f><state>-<revision>`, a whole number
-/// position written `#<n>`, digests as 16 hex digits.
+/// `<position>@<question>-<mode><state>-<revision>`, a whole number
+/// position written `#<n>`, digests as 16 hex digits, the mode `k` (a
+/// keeping) or `f` (a state), in capitals once the answer has been stale.
 pub fn seal(procedure: &str, a: &Args, next: &Value, to: &Start) -> Value {
     let pos = match next {
         Value::Int(n) => format!("#{n}"),
@@ -429,7 +437,12 @@ pub fn seal(procedure: &str, a: &Args, next: &Value, to: &Start) -> Value {
     Value::Text(format!(
         "{pos}@{:016x}-{}{:016x}-{}",
         digest(procedure, a),
-        if to.kept { 'k' } else { 'f' },
+        match (to.kept, to.stale) {
+            (true, false) => 'k',
+            (true, true) => 'K',
+            (false, false) => 'f',
+            (false, true) => 'F',
+        },
         to.state,
         to.revision
     ))
@@ -448,9 +461,11 @@ fn parse_cursor(t: &str) -> Option<(&str, u64, Start)> {
     let mut parts = rest.splitn(3, '-');
     let q = hex16(parts.next()?)?;
     let s = parts.next()?;
-    let kept = match s.as_bytes().first()? {
-        b'k' => true,
-        b'f' => false,
+    let (kept, stale) = match s.as_bytes().first()? {
+        b'k' => (true, false),
+        b'K' => (true, true),
+        b'f' => (false, false),
+        b'F' => (false, true),
         _ => return None,
     };
     let state = hex16(&s[1..])?;
@@ -460,6 +475,7 @@ fn parse_cursor(t: &str) -> Option<(&str, u64, Start)> {
         q,
         Start {
             kept,
+            stale,
             state,
             revision,
         },
@@ -518,24 +534,36 @@ pub fn close(r: &mut QueryResult, procedure: &str, a: &Args, start: Option<Start
     if !end.answered() {
         return;
     }
+    // Once an end row of the answer said stale, every later one does: a
+    // slice that read another state stays in the answer whatever the state
+    // is now.
+    let was_stale = start.is_some_and(|s| s.stale);
     let to = match &end.kept {
-        Some(k) => Start {
-            kept: true,
-            state: hex16(k).unwrap_or(0),
-            revision: end.revision.unwrap_or(0),
-        },
+        Some(k) => {
+            if was_stale && start.is_some_and(|s| s.kept) {
+                end.fresh = Some(Freshness::Stale);
+            }
+            Start {
+                kept: true,
+                stale: end.fresh != Some(Freshness::Fresh),
+                state: hex16(k).unwrap_or(0),
+                revision: end.revision.unwrap_or(0),
+            }
+        }
         None => {
             let first = match start {
                 Some(s) if !s.kept => s,
                 _ => Start {
                     kept: false,
+                    stale: false,
                     state: now.state,
                     revision: now.revision,
                 },
             };
+            let stale = first.stale || first.state != now.state;
             end.revision = Some(first.revision);
-            end.fresh = Some(Freshness::of(first.state == now.state));
-            first
+            end.fresh = Some(Freshness::of(!stale));
+            Start { stale, ..first }
         }
     };
     if let Some(next) = end.next.clone() {
@@ -626,6 +654,7 @@ mod tests {
                 Value::Int(42),
                 Start {
                     kept: true,
+                    stale: false,
                     state: 7,
                     revision: 3,
                 },
@@ -634,6 +663,7 @@ mod tests {
                 Value::Text("p-q@r".into()),
                 Start {
                     kept: false,
+                    stale: true,
                     state: u64::MAX,
                     revision: 0,
                 },
