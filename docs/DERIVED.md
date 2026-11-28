@@ -174,10 +174,17 @@ data. What is guaranteed around a restore:
   treat a restored database as a new source, and must not assume a pair it
   has seen on one copy means the same state on another.
 
-Left open: a restored database could take a new generation at its first
-change, which would make the pair unique across copies. That changes what
-replication does after a restore and is a decision for the owner, not for
-this slice.
+Decided: a restored database keeps its generation. Taking a new one at its
+first change would make the pair unique across copies, but replication lays
+out what it ships by generation, so a copy that was restored and then
+written would have to ship a whole base before it could ship anything else.
+The pair therefore stays what the list above says it is, and a cursor
+continued on a copy of the same lineage that has been written differently
+from its source is not caught ("What a cursor is good for" in
+`docs/EXTENSIONS.md`). If something outside a database ever needs to tell
+such copies apart, the way to do it without touching replication is a
+second id, minted when a restored copy is first written, beside the
+generation.
 
 ## Positions handed out, and the shape of answers in slices (*built*)
 
