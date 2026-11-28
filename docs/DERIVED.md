@@ -581,8 +581,28 @@ What is true now:
     the procedure's own check costs nothing. Shown by
     `a_kept_colouring_said_fresh_equals_a_recomputation` (the review's
     model, extended with rolled-back writes and keepings and `CLEAR`) and
-    measured below. The newest record adds about 13 bytes to each record
-    the journal writes; no record or frame is added.
+    measured below. The newest record adds about 16 bytes to each record
+    the journal writes; no record or frame is added. One consequence: a
+    journal reaches its first sweep after fewer entries than before
+    (`look_at` is a bound in log bytes), so the fixture of
+    `review_g5_cap.rs` that filled to the edge of a sweep now waits for
+    the journal to be idle.
+  - *Measured* (`bench` `kept-cost`, the 1,023,660-node manufacturing
+    graph in memory; a long journal is 300,000 nodes changed and changed
+    back, so the graph and what is kept are the same in both phases; best
+    of fifteen calls in ms; base the merge base, runs alternated, on a
+    loaded machine; the second pair below is the quieter):
+
+    | build | journal | station, kept dictionary | `structure.read`, one slice of 1,000 | `vector.search`, 20k x 32 |
+    |---|---|---|---|---|
+    | base | 0 | 4.07 / 4.04 | 0.48 / 0.47 | 1.95 / 1.93 |
+    | base | 300,000 | 12.44 / 10.18 | 8.76 / 8.29 | 1.34 / 1.17 |
+    | head | 0 | 3.28 / 2.47 | 0.32 / 0.20 | 1.90 / 1.31 |
+    | head | 300,000 | 3.88 / 2.11 | 0.33 / 0.20 | 1.91 / 1.24 |
+
+    Before, a long journal cost a slice of `read` 8 ms (two walks of
+    300,000 entries) and the station 6-8 ms; now a long journal costs what
+    an empty one does, and head is at or below base with an empty one.
 - **`structure.expand` answers in slices (D6).** Positions are
   `<root index>:<row>` (a chain: a row offset). A slice holds whole
   instances unless one alone has more rows than the slice takes; every

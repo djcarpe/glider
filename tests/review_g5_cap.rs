@@ -22,7 +22,10 @@ fn fill_to_the_edge(g: &mut Graph) {
         let s = changes::state_of(g).unwrap();
         let n = changes::status(g).unwrap().entries;
         let before = g.log_end();
-        if n > s.cap / 2 && before + 200_000 >= s.look_at {
+        // Idle: a sweep already under way has a look_at behind it (the
+        // journal's own records grew by its newest position since this
+        // was written, so a sweep may come before half the cap).
+        if s.mode == changes::Mode::Idle && n > s.cap / 2 && before + 200_000 >= s.look_at {
             return;
         }
         g.begin().unwrap();
