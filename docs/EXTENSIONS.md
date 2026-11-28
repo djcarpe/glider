@@ -284,6 +284,10 @@ nothing to set up for either.
   the stop sticks, so the next `steps` returns the error. A scan that is
   long but not counted step by step calls `glider::meter::poll()` every few
   thousand entries, and `glider::meter::sort` sorts a long list the same way.
+  To pay nothing at all when no budget is set, write the loop against
+  `glider::meter::Count` and pick the counter once:
+  `if meter::active() { run(g, Tally::new()) } else { run(g, Free) }`; with
+  `Free` every count compiles away, as the built-in algorithms do.
 - **Functions** cannot return an error. Each evaluation counts one step by
   itself; one that does more counts it with `ext::spent(n)`, and the
   statement stops at its next step.

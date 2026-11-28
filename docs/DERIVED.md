@@ -582,6 +582,16 @@ thread; the statement nesting and the inner-failure record had to become
 per database, and the hook state, autocommit and blocks already were
 (`tests/two_databases.rs`, `tests/cross_database.rs`).
 
+**Three more things inside a statement** (`tests/inside_statement.rs`). A
+replication poll does nothing while the statement holds writes, and a
+snapshot taken inside one is the committed state without them: neither
+makes any of the statement durable or visible to a replica. A legacy import
+is refused, as everything that commits on its own is. A block that a
+statement wrote in and that fails at its COMMIT (the log cannot open the
+segment its commit marker needs) ends rolled back: COMMIT is the error, the
+block is over, nothing of it is visible or durable after a reopen, and the
+handle works on.
+
 **Transaction control inside a statement.** `BEGIN`, `COMMIT` and `ROLLBACK`
 run as a statement by a procedure on the database its statement runs on,
 and `Graph::begin`, `commit` and `rollback` called on it, are refused with
@@ -622,32 +632,38 @@ time budget stops it within 4,096 edges.
 
 **Without a budget** nothing changes: no result differs (every existing test
 passes untouched, and every algorithm on every tier answers byte for byte the
-same under a budget it does not reach), and counting costs one thread-local
-decrement per count. Measured with `bench/src/bin/algobench.rs` on a shared,
-busy machine, the algorithms themselves (`CORE=1`: the engine's code against
-a copy of the code before this slice, on one in-memory projection,
-interleaved run by run, fastest of 40 runs, pinned to one core; the same code
-raced against itself differs by under 2%):
+same under a budget it does not reach), and counting costs nothing that can
+be measured. Each algorithm is written once against `meter::Count` and
+compiled twice: with `Tally` when a metered statement is running on the
+thread (`meter::active()`, asked once per call), and with `Free`, whose
+counts are constant `false` and compile away, when not. The in-memory arms of
+the projection's `each` and `degree` are inlined into the algorithm's loop
+and the paged arms kept out of line, so the callback is devirtualised as it
+was before counting; that, not the counting, was most of what the fifth
+review measured.
 
-| graph | pagerank (20 iterations) | BFS, whole graph | components |
-|---|---|---|---|
-| 200,000 nodes, 1,200,000 edges | −2.2 to −2.9% | +0.1 to +3.1% | +5.0 to +7.9% |
+Measured with `bench/src/bin/algobench.rs` (`CORE=1 AA=1`, 200,000 nodes and
+1,200,000 edges, pinned with `taskset -c 3`, fastest of 40 runs, the old code
+copied into the same build and raced run by run against the engine's, with
+two controls that race the old code against itself), five runs in a row in
+which both controls stayed within 1.2%:
 
-That race runs a copy of the old code inside the new build. Across builds
-(the base engine and this one, the same harness, interleaved, best of 20)
-the numbers move more than the change does: the old code's copy, the same
-source in both, ran pagerank in 129 ms in both builds but BFS in 43 ms in
-one and 23 to 31 ms in the other. Read that way, base → head: pagerank over
-a `Csr` 120 → 126 ms (+5%), over the projection a `CALL` uses 224 → 231 ms
-(+3%), BFS 43 → 23 to 32 ms, components 28 → 27 to 38 ms.
+| path | slower than before counting, five runs | median |
+|---|---|---|
+| pagerank on a raw `Csr` | +0.8 to +1.8 | +1.0% |
+| pagerank through the projection a `CALL` uses | −2.6 to −0.9 | −1.5% |
+| BFS, raw / through the projection | −0.3 to +2.6 / −2.0 to +3.1 | −0.1% / +0.2% |
+| components, raw / through the projection | −1.7 to +3.3 / +0.6 to +5.7 | −0.3% / +1.3% |
+| k-core through the projection | −3.2 to −1.3 | −2.6% |
+| control: the old code against itself (raw / projection) | −0.1 to +0.3 / −0.1 to +1.2 | |
 
-End to end through `CALL` (projection build included), the before and after
-builds differ by less than the machine's noise (±10% between runs). Two
-things the first version got wrong, for whoever counts in a hot loop next:
-giving `Tally` a `Drop` that passed on its remainder made pagerank 2.3 times
-slower (the drop flag and the call kept the count out of registers), and
-counting each node of a pass that does a constant amount per node cost
-pagerank 4 to 7%; such passes are counted at once.
+Under a budget the `Tally` version runs exactly as before: a step is one
+node or one edge, the same on both tiers, and every bound and test above
+holds. Things learnt on the way, for whoever counts in a hot loop next: a
+`Drop` on `Tally` made pagerank 2.3 times slower; counting each node of a
+pass that does a constant amount per node cost 4 to 7%; and an out-of-line
+call in a view's `each` (a hub check, the paged arm) cost about a tenth by
+keeping the callback from being devirtualised.
 
 **wasm.** There is no clock on wasm32, so `max_millis` is not kept there, for
 procedures as for queries; `max_steps` is kept everywhere.
