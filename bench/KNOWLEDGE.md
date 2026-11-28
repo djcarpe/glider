@@ -715,8 +715,10 @@ its state lives in the keyspace (two 32-bit rows a node a layer for
 `fastrp` and `propagate`), so the log moves about 2,050 bytes a node for
 `fastrp` (2.09 GB at 1M) and 1,680 for `propagate` (1.72 GB), all of it
 removed by the run's last phase. In memory that is resident while the
-run lasts: `fastrp` at 1M added 2.0 GB at its peak (the graph and the
-text space held 5.7 GB before it). On the file tier the database file
+run lasts: `fastrp` at 1M added 2.0 GB at its peak (1.7 GB resident
+before it, the graph and the text space), and the process stayed at
+3.7 GB after it and 6.1 GB after `propagate`: the memory tier keeps the
+pages a run freed for reuse rather than returning them. On the file tier the database file
 grew from 0.66 GB to 8.3 GB over the whole measurement at 1M (pages
 copied by the runs' writes and freed again, not given back to the file
 system). `fastrp` in slices of 100,000 records gave the same bytes as one
