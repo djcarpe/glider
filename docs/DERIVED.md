@@ -311,14 +311,19 @@ What is true now:
 - **Cost.** The committed read is the same tree walk at another root; the
   end row is one row and one null a data row (rows are built with room for
   it). `since` and `check.run` look at the same records as before.
-  Measured with `mfg-bench --only check,changes` on the 100k-node
-  manufacturing graph in memory, the build before and after alternated
-  four times on a busy machine: `since` for the last commit 7.7-13 ms
-  before and 7.9-9.8 ms after; a whole pass of 300,667 entries in 31
-  slices 43-72 ms before (median 47) and 51-63 ms after (median 53), the
-  difference within the run-to-run spread but pointing one way, about
-  0.2 ms a slice of 10,000 rows; `check.run()` 1.20-1.23 s before and
-  1.21-1.32 s after.
+  Measured again after merging the vector slice, on a busy machine.
+  `mfg-bench --only check,changes`, 100k-node manufacturing graph in
+  memory, base and branch alternated four times (min, median, max):
+  `since` for the last commit 7.5/8.0/9.0 ms before and 7.7/8.1/12.5 ms
+  after; a whole pass of 300,667 entries 35/39/47 ms before and
+  50/50/70 ms after; `check.run()` 1.16/1.31/1.46 s before and
+  1.22/1.28/1.29 s after. The whole pass spread widely, so it was
+  measured once more in one process, 300,000 entries, three runs each:
+  the journal walk itself (`changes::since`, now reading the committed
+  tree) 8.7-9.0 ms on both; by statement, 47-50 ms in 30 calls before and
+  51-53 ms in 31 calls after. That is about 5%: one more call (a slice
+  is 9,999 rows, not 10,000) and the end row. The committed read costs
+  nothing.
 
 ## Budgets for procedures
 
