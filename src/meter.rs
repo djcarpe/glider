@@ -208,11 +208,18 @@ pub fn poll() -> bool {
 /// long (a hub's neighbours): runs of `SCAN` sorted, then merged pairwise.
 /// Once the statement is stopped the list is left part-sorted; nothing
 /// uses it then. Short lists are sorted as `sort_unstable` would.
+#[inline]
 pub fn sort<T: Ord + Copy>(list: &mut Vec<T>) {
     if list.len() <= SCAN {
         list.sort_unstable();
         return;
     }
+    sort_long(list)
+}
+
+#[cold]
+#[inline(never)]
+fn sort_long<T: Ord + Copy>(list: &mut Vec<T>) {
     for (i, run) in list.chunks_mut(SCAN).enumerate() {
         if i > 0 && poll() {
             return;
@@ -304,6 +311,78 @@ impl Tally {
             self.0 = CHUNK;
         }
         stop
+    }
+}
+
+/// Whether a metered statement is running on this thread. A procedure can
+/// ask once, before a long computation, and run a version that counts
+/// nothing when nobody asked for a budget ([`Count`]).
+#[inline]
+pub fn active() -> bool {
+    CREDIT.with(|c| c.get()) != u64::MAX
+}
+
+/// How a computation counts its steps: [`Tally`] when a statement is
+/// metered, [`Free`] when not. Code written against `Count` and chosen by
+/// [`active`] costs nothing for counting when there is no budget: with
+/// `Free` every count is a constant `false` and compiles away, and loops cut
+/// into pieces of [`Count::PIECE`] are one piece.
+pub trait Count {
+    /// The pieces a pass over every node is cut into, between two counts.
+    const PIECE: usize;
+    /// Whether it counts at all: code may take a plainer path when not.
+    const COUNTS: bool;
+    /// Counts `n` steps; true once the statement must stop.
+    fn spent(&mut self, n: u64) -> bool;
+    /// Counts `n` steps where nothing can stop on the answer.
+    fn add(&mut self, n: u64);
+    /// Passes on what is counted; true once the statement must stop.
+    fn flush(&mut self) -> bool;
+    /// [`poll`]: looks at the meter and the clock without counting.
+    fn poll(&self) -> bool;
+}
+
+impl Count for Tally {
+    const PIECE: usize = SCAN;
+    const COUNTS: bool = true;
+    #[inline]
+    fn spent(&mut self, n: u64) -> bool {
+        Tally::spent(self, n)
+    }
+    #[inline]
+    fn add(&mut self, n: u64) {
+        Tally::add(self, n)
+    }
+    #[inline]
+    fn flush(&mut self) -> bool {
+        Tally::flush(self)
+    }
+    #[inline]
+    fn poll(&self) -> bool {
+        poll()
+    }
+}
+
+/// Counts nothing: for a computation run outside any metered statement.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Free;
+
+impl Count for Free {
+    const PIECE: usize = usize::MAX;
+    const COUNTS: bool = false;
+    #[inline(always)]
+    fn spent(&mut self, _: u64) -> bool {
+        false
+    }
+    #[inline(always)]
+    fn add(&mut self, _: u64) {}
+    #[inline(always)]
+    fn flush(&mut self) -> bool {
+        false
+    }
+    #[inline(always)]
+    fn poll(&self) -> bool {
+        false
     }
 }
 

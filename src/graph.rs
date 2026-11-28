@@ -3861,12 +3861,17 @@ impl crate::algo::Adjacency for Projection<'_> {
             Projection::Paged(p) => p.len,
         }
     }
+    // The in-memory arms stay small enough to inline into an algorithm's
+    // loop (and its callback to devirtualise); the paged arms, which read
+    // the tree a piece at a time, are kept out of line.
+    #[inline]
     fn degree(&self, v: usize) -> usize {
         match self {
             Projection::Mem(c, _) => c.degree(v),
             Projection::Paged(p) => p.degree(v),
         }
     }
+    #[inline]
     fn each(&self, v: usize, f: &mut dyn FnMut(usize, f64, u64)) {
         match self {
             Projection::Mem(c, _) => c.each(v, f),
@@ -3979,6 +3984,7 @@ impl<'g> PagedView<'g> {
         None
     }
 
+    #[inline(never)]
     fn degree(&self, v: usize) -> usize {
         let id = self.ids.borrow_mut().get(v);
         let scan = crate::meter::SCAN;
@@ -3991,6 +3997,7 @@ impl<'g> PagedView<'g> {
         n
     }
 
+    #[inline(never)]
     fn each(&self, v: usize, f: &mut dyn FnMut(usize, f64, u64)) {
         let id = self.ids.borrow_mut().get(v);
         // A hub's list is read and handed on a piece at a time, looking at
