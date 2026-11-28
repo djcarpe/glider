@@ -731,8 +731,12 @@ comparison:
 | n100000-s1 | 31.3 MB | 31.8 MB | 63.2 MB | 105.6 MB | 210.8 MB |
 | n1000000-s1 | 311.2 MB | 316.4 MB | 628.0 MB | 1,048 MB | 2,094.7 MB |
 
-The log is 1.02 times the vectors' bytes at every size and for every
-procedure (`propagate` 578 MB for 573 MB of vectors at 1M, `edges` 268
+The log is 1.02 times the vectors' bytes as the vector extension counts
+them (`bytes` of `vector.spaces()`: the floats, both records' keys with
+their namespace, and the metadata) at every size and for every procedure,
+and 1.21 times the raw floats alone (64 dimensions: 256 bytes a vector,
+for 304 counted and 309 logged); the counted bytes are the honest
+comparison, since they are what the space holds (`propagate` 578 MB for 573 MB of vectors at 1M, `edges` 268
 MB for 263 MB, the pools 1.01). The database grows about twice the
 vectors' bytes, which is what putting the same vectors with `vector.put`
 in one transaction costs as well
@@ -749,6 +753,25 @@ keyspace: a run logged about 6.7 times its vectors, sent them to replicas,
 and over the whole measurement at 1M the database file grew from 0.66
 GB to 8.3 GB; the same measurement now ends at 5.3 GB, all of it the
 vectors the spaces hold (2.4 GB of them, at twice their bytes in pages).
+
+**Rerun after the independent review** (label `g11-fix2`, every size and
+tier, the code with tombstones, the busy mark and the unfinished-run
+record, and the harness following the cursor through the end row). Every
+count and score above reproduced exactly (stations alike, questions,
+pools, nodes within reach, and every update compared at 10k and 100k on
+both tiers was a full run's bytes); a full run's log grew by the
+`p<space>` and `r<space>` records, about 70 bytes a run (316,394,587
+bytes at 1M for `fastrp`); times moved within the machine's noise (a
+full `fastrp` at 1M: 18.4 s in memory, 36.1 s from a file). **Memory at
+1M nodes against `algorithm_memory()` (256 MiB):** a full `fastrp` run in
+memory added 694 MB of resident memory at its peak, of which 628 MB is
+the memory database's own pages for the 1,023,660 vectors it now holds
+(the same growth as putting them, above); what the run itself holds is
+its scratch page cache, at most half of `algorithm_memory()` (128 MiB),
+and a batch of 1,000 vectors being put. `propagate` (128 dimensions)
+added 1,072 MB, of which 1,118 MB of growth is its vectors' pages (the
+cache's pages are reused once the batch is written). On the file tier
+the process's resident size did not grow measurably during any run.
 
 **Built alike: stations' nearest stations.** For every station (at most
 1,000 sampled), its nearest stations under `fastrp`, scored by whether
@@ -770,7 +793,11 @@ neighbours as the design has other stations, at most 10,000.)
 What this says. FastRP as published, from a random start per node, is a
 proximity embedding: a station lies near the stations it shares tools
 and parts with, which is only partly its design (p@1 0.6 at 100k and
-1M); it does not find stations built alike. From label starts the
+1M); it does not find stations built alike. Its p@1 also depends on how
+ties are broken: at 10k, 80 of the 328 stations have their first place
+tied exactly with a station of another design (vectors equal to the bit),
+and `vector.search` breaks ties to the lower id, so another order would
+give another figure; label starts have no such ties. From label starts the
 vectors depend on structure alone and rank a station's design first at
 every size (p@10 0.98-1.00, R-precision 0.95-0.96). Colours are exact,
 never wrong (precision 1), but a deviation (one station in eight) puts a
@@ -818,8 +845,10 @@ pooled vectors, and is the station itself among the first 10 stations of
 | n100000-s1 | 21 of 102 | 0 | 50 | 36 of 144 | 2 |
 | n1000000-s1 | 6 of 101 | 0 | 43 | 5 of 103 | 1 |
 
-Pooling is what lets a question about what is under a station reach the
-station at all: its own text (a name and a code) is never found. The
+This asks with the very text of an instruction that is itself in the
+pool, so it is an upper bound: it shows that a pooled vector carries what
+is under it, not that a question worded differently would find it.
+Pooling is what lets such a question reach the station at all: its own text (a name and a code) is never found. The
 station itself is found less often as the graph grows because the
 instruction's text is the same at every station of its design (6 of 101
 at 1M), but the first pooled vector is of a station of the right design
