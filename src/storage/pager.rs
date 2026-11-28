@@ -853,6 +853,13 @@ impl Pager {
     pub fn root(&self, i: usize) -> u64 {
         self.lock().roots[i]
     }
+    /// The root of tree `i` as the last commit left it, whatever the open
+    /// transaction has done: its pages are never written in place and are
+    /// freed only when the transaction commits, so they can be read while
+    /// it is open.
+    pub fn committed_root(&self, i: usize) -> u64 {
+        self.lock().committed_roots[i]
+    }
     pub fn set_root(&self, i: usize, pno: u64) {
         self.lock().roots[i] = pno;
     }

@@ -66,13 +66,23 @@
 //! is `ooc::StateVec`s inside half of `algorithm_memory()`, spilling past
 //! it; distinct colours are counted, and classes are formed, by external
 //! sorts in a quarter of it. Rows come in slices (`after:`, `limit:`, at
-//! most [`MAX_ROWS`] a call). A colouring is a whole-graph computation, so
+//! most [`MAX_ROWS`] a call, the end row of [`super::slices`] included,
+//! whose `next` is the `after:` to continue with). A colouring is a whole-graph computation, so
 //! a slice of a colouring computed in the call bounds what it returns, not
 //! what it reads; a kept colouring is read in true slices.
 //!
 //! Every loop over nodes or edges passes through [`step`], the one place
 //! the statement budget (slice G2) is to be counted.
 
+mod notation;
+mod paths;
+mod plan;
+mod templates;
+
+pub use notation::NOTATION;
+pub use plan::{CODE as TEMPLATES_CODE, LEGEND};
+
+use super::slices::{self, End};
 use super::{Args, Extension, Spec};
 use crate::graph::{Dir, Error, Graph, Result};
 use crate::ooc::{self, SpillQueue, StateVec};
@@ -125,8 +135,33 @@ const PROCEDURES: &[Spec] = &[
     },
     Spec {
         name: "drop",
-        args: "(name)",
-        doc: "Forget a kept colouring",
+        args: "(name, dictionary)",
+        doc: "Forget a kept colouring (name:) or a kept dictionary (dictionary:)",
+    },
+    Spec {
+        name: "templates",
+        args: "(types, dir, labels, min_nodes, min_count, max_nodes, identity, instances, grouped, dictionary, fresh, after, limit)",
+        doc: "Shapes that repeat along a hierarchy: id, root label, nodes, edges, slots, instances, estimated saving and definition; instances: <id> (or '*') lists instances and their slot values; dictionary: a kept dictionary's templates instead",
+    },
+    Spec {
+        name: "expand",
+        args: "(of, root, dictionary, fresh, types, dir, labels, min_nodes, min_count, max_nodes, identity)",
+        doc: "Exactly the nodes, edges and values of a template's instance (of: template id, root: its root) or of a chain's interior (of: 'chain:<id>'), rebuilt from the definition",
+    },
+    Spec {
+        name: "paths",
+        args: "(kind, types, dir, labels, min_count, max_hops, after, limit)",
+        doc: "Label and edge-type sequences many paths follow, with counts (kind: 'patterns'), or runs of nodes with one way in and one way out (kind: 'chains')",
+    },
+    Spec {
+        name: "plan",
+        args: "(types, dir, labels, nodes, min_nodes, min_count, max_nodes, identity, by, lambda, store, dictionary, fresh, text, after, limit)",
+        doc: "Which templates and chain patterns make the text of the graph (or of nodes:) shorter, measured by writing it both ways; store: keeps the chosen dictionary, dictionary: uses a kept one",
+    },
+    Spec {
+        name: "dictionaries",
+        args: "()",
+        doc: "The kept dictionaries: name, revision, fresh, hash, templates, patterns, bytes, tokens, code, args",
     },
 ];
 
@@ -144,16 +179,43 @@ impl Extension for Structure {
         PROCEDURES
     }
     fn call(&self, g: &mut Graph, procedure: &str, a: &Args) -> Result<QueryResult> {
+        let asked = a;
+        let unsealed;
+        let a = if SLICED.contains(&procedure) {
+            unsealed = slices::unseal(procedure, asked)?;
+            &unsealed
+        } else {
+            asked
+        };
         let memory = (g.algorithm_memory() / 2).max(64 << 10);
         let dir = g.temp_dir();
-        ooc::with_budget(memory, dir, || match procedure {
+        let r = ooc::with_budget(memory, dir, || match procedure {
             "colors" => colors(g, a),
             "classes" => classes(g, a),
             "read" => read(g, a),
             "stored" => stored(g),
-            "drop" => drop_colouring(g, a),
+            "drop" => match store_name(a, "dictionary")? {
+                Some(d) => plan::drop_dictionary(g, &d),
+                None => drop_colouring(g, a),
+            },
+            "templates" => templates::templates(g, a),
+            "expand" => expand(g, a),
+            "paths" => paths::paths(g, a),
+            "plan" => plan::plan(g, a),
+            "dictionaries" => plan::dictionaries(g),
             _ => unreachable!("dispatch checks the procedure list"),
-        })
+        });
+        // Every procedure that answers in slices ends with the end row
+        // (docs/EXTENSIONS.md, "Answers in slices"); one that said nothing
+        // of a next slice has given the whole answer.
+        let mut r = r?;
+        if SLICED.contains(&procedure) {
+            if !r.columns.iter().any(|c| c == slices::COLUMN) {
+                slices::finish(&mut r, &End::complete());
+            }
+            slices::seal_result(&mut r, procedure, asked);
+        }
+        Ok(r)
     }
     fn check(&self, g: &Graph, probe: &mut super::check::Probe) -> Result<bool> {
         // A kept colouring is not maintained as the graph changes: going
@@ -180,10 +242,10 @@ impl Extension for Structure {
                     Some(b'n') => k.len() > 9 && v.len() == 16,
                     Some(b'm') => Meta::decode(&v).is_some(),
                     Some(b'w') => k == CHAIN && v.len() == 16,
-                    _ => false,
+                    _ => plan::sound(&k, &v),
                 };
                 if !sound {
-                    probe.found("bad_record", hex(&k), "a kept colouring's record that does not decode; drop the colouring and compute it again");
+                    probe.found("bad_record", hex(&k), "a kept colouring's or dictionary's record that does not decode; drop it and compute it again");
                 }
                 after = Some(k);
             }
@@ -469,11 +531,21 @@ impl ColorArgs {
     }
 }
 
+/// The procedures that answer in slices, and so end with the end row.
+const SLICED: &[&str] = &["colors", "classes", "read", "templates", "paths", "plan"];
+
+/// End a slice-taking procedure's table: the next slice starts from
+/// `next` (what `after:` takes), or there is none.
+fn end(r: &mut QueryResult, next: Option<u64>) {
+    slices::finish(r, &End::more(next.map(|n| Value::Int(n as i64))));
+}
+
+/// Rows of a call's own, at most: one of [`MAX_ROWS`] is the end row.
 fn limit_arg(a: &Args) -> Result<usize> {
     match a.get("limit") {
-        None | Some(Value::Null) => Ok(MAX_ROWS),
+        None | Some(Value::Null) => Ok(MAX_ROWS - 1),
         Some(v) => match v.as_i64() {
-            Some(n) if n >= 1 => Ok((n as usize).min(MAX_ROWS)),
+            Some(n) if n >= 1 => Ok((n as usize).min(MAX_ROWS - 1)),
             _ => Err(Error::Msg(format!(
                 "limit: {v} is not a number of rows; give 1 or more"
             ))),
@@ -881,6 +953,7 @@ fn colors(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let mut r = QueryResult::table(columns, rows);
     r.message = Some(msg);
     r.touched = touched as usize;
+    end(&mut r, next);
     Ok(r)
 }
 
@@ -1014,6 +1087,17 @@ fn is_fresh(g: &Graph, at: u64) -> bool {
     }
 }
 
+/// The revision a kept record is said to be computed at: its position,
+/// or the committed revision when it was kept by the open transaction.
+/// A position handed to a caller is never past the committed revision, so
+/// no rollback can take it back and leave the caller ahead of the
+/// database; a record kept and committed by one transaction says the
+/// position inside it where it was made, below the revision it committed
+/// at, from which `changes.since` lists exactly what it does not reflect.
+fn shown_at(g: &Graph, at: u64) -> u64 {
+    at.min(g.revision())
+}
+
 fn full_key(key: &[u8]) -> Vec<u8> {
     let mut k = NS.as_bytes().to_vec();
     k.push(0);
@@ -1132,7 +1216,7 @@ fn open_kept(g: &Graph, name: &str, fresh: Fresh) -> Result<(Meta, bool)> {
     if !ok && fresh == Fresh::Require {
         return Err(Error::Msg(format!(
             "the colouring kept as '{name}' was computed at revision {} and the database has changed since; compute it again with CALL structure.colors(store: '{name}', ...), or read it with fresh: \"report\"",
-            m.at
+            shown_at(g, m.at)
         )));
     }
     Ok((m, ok))
@@ -1181,22 +1265,25 @@ fn read(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         m.nodes,
         m.colors,
         m.depth,
-        m.at,
+        shown_at(g, m.at),
         if fresh {
             "fresh: nothing has changed since"
         } else {
             "stale: the database has changed since"
         }
     );
+    let mut next = None;
     if more {
         if let Some((last, _)) = got.last() {
             msg.push_str(&format!(
                 "; more: CALL structure.read again with after: {last}"
             ));
+            next = Some(*last);
         }
     }
     let mut r = QueryResult::table(columns, rows);
     r.message = Some(msg);
+    end(&mut r, next);
     Ok(r)
 }
 
@@ -1224,7 +1311,7 @@ fn stored(g: &mut Graph) -> Result<QueryResult> {
         };
         rows.push(vec![
             Value::Text(name),
-            Value::Int(m.at as i64),
+            Value::Int(shown_at(g, m.at) as i64),
             Value::Bool(is_fresh(g, m.at)),
             Value::Int(m.depth as i64),
             m.stable
@@ -1260,6 +1347,41 @@ fn drop_colouring(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let mut r = QueryResult::message(format!("dropped the colouring '{name}' ({gone} colours)"));
     r.touched = 1;
     Ok(r)
+}
+
+// ---------------------------------------------------------------- expand
+
+fn expand(g: &mut Graph, a: &Args) -> Result<QueryResult> {
+    let of = a.str("of").ok_or_else(|| {
+        Error::Msg("expand needs of: a template id (with root:) or 'chain:<id>'".into())
+    })?;
+    if let Some(head) = of.strip_prefix("chain:") {
+        let head: u64 = head.trim().trim_start_matches('n').parse().map_err(|_| {
+            Error::Msg(format!(
+                "of: '{of}' does not name a chain; chains are 'chain:<first interior id>'"
+            ))
+        })?;
+        let h = templates::Hier::from(g, a)?;
+        return paths::expand_chain(g, &h, head);
+    }
+    let roots = a.ids("root")?;
+    if roots.is_empty() {
+        return Err(Error::Msg(format!(
+            "expand of a template needs root: the id of the instance's root (or a list of them); CALL structure.templates(instances: '{of}', ...) lists them"
+        )));
+    }
+    if let Some(d) = store_name(a, "dictionary")? {
+        return plan::expand_kept(g, &d, &of, &roots, fresh_arg(a)?);
+    }
+    let h = templates::Hier::from(g, a)?;
+    let found = templates::find(g, &h)?;
+    let i = templates::named(&found, &of).ok_or_else(|| {
+        Error::Msg(format!(
+            "no template '{of}' among those these arguments find; CALL structure.templates with the same arguments lists them, or give dictionary: a kept one"
+        ))
+    })?;
+    let t = found.templates[i].clone();
+    templates::expand_template(g, &h, &t, &roots)
 }
 
 // ---------------------------------------------------------------- classes
@@ -1469,7 +1591,7 @@ fn classes(g: &mut Graph, a: &Args) -> Result<QueryResult> {
                 note = format!(
                     "; by the colouring kept as '{name}' (depth {}, revision {}, {})",
                     m.depth,
-                    m.at,
+                    shown_at(g, m.at),
                     if fresh { "fresh" } else { "stale" }
                 );
                 let prefix = colour_prefix(&name);
@@ -1774,14 +1896,17 @@ fn emit(
     let mut msg = format!(
         "{classes} classes of {min_size} or more interchangeable nodes hold {in_classes} of the {nodes} nodes looked at{note}; members are distinct nodes that the structure cannot tell apart, not one thing, and nothing was merged"
     );
+    let mut next = None;
     if more {
         let last = rows.last().and_then(|r| r[0].as_i64()).unwrap_or(0);
         msg.push_str(&format!(
             "; more: CALL structure.classes again with after: {last} and the same arguments"
         ));
+        next = Some(last as u64);
     }
     let mut r = QueryResult::table(columns, rows);
     r.message = Some(msg);
+    end(&mut r, next);
     Ok(r)
 }
 

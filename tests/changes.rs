@@ -344,6 +344,20 @@ fn rows(list: &[changes::Entry]) -> Vec<Vec<Value>> {
         .collect()
 }
 
+/// A `changes.since` answer's own rows and its end row.
+fn own(r: &QueryResult) -> (Vec<Vec<Value>>, glider::ext::slices::End) {
+    glider::ext::slices::split(r).expect("the end row")
+}
+
+/// The message of a `changes.since` that cannot answer, which says so in
+/// its end row (and is not an error).
+fn refused(g: &mut Graph, src: &str) -> String {
+    let r = q(g, src);
+    let (rows, end) = own(&r);
+    assert!(rows.is_empty() && !end.answered(), "{src}: {end:?}");
+    r.message.unwrap()
+}
+
 /// `CALL changes.since` in slices of `limit`, following the cursor its
 /// message gives.
 fn statement_since(g: &mut Graph, rev: u64, limit: usize, extra: &str) -> Vec<Vec<Value>> {
@@ -354,13 +368,17 @@ fn statement_since(g: &mut Graph, rev: u64, limit: usize, extra: &str) -> Vec<Ve
             g,
             &format!("CALL changes.since({extra}revision: {rev}, limit: {limit}{after})"),
         );
-        assert!(r.rows.len() <= limit);
-        out.extend(r.rows);
+        let (rows, end) = own(&r);
+        assert!(rows.len() <= limit);
+        out.extend(rows);
         let msg = r.message.unwrap();
+        // The message and the end row say the same.
+        assert_eq!(msg.contains("after: '"), end.next.is_some(), "{msg}");
         match msg.split("after: '").nth(1) {
             Some(rest) => after = format!(", after: '{}'", rest.trim_end_matches('\'')),
             None => {
                 assert!(msg.contains("complete up to revision"), "{msg}");
+                assert!(end.complete_());
                 return out;
             }
         }
@@ -894,8 +912,8 @@ fn rolled_back_work_leaves_no_entry_including_a_block_the_engine_rolled_back() {
     assert_eq!(g.revision(), rev);
     assert_eq!(keyspace(&g, changes::NS), journal);
     assert_eq!(
-        q(&mut g, &format!("CALL changes.since(revision: {rev})"))
-            .rows
+        own(&q(&mut g, &format!("CALL changes.since(revision: {rev})")))
+            .0
             .len(),
         0
     );
@@ -912,9 +930,7 @@ fn since_says_plainly_when_it_cannot_answer_and_from_where_it_can() {
     // revision before it: nothing else was written in between.
     assert_eq!(changes::oldest(&g), Some((r0, changes::Floor::Installed)));
     assert!(changes::answers(&g, r0) && !changes::answers(&g, r0 - 1));
-    let e = query::execute(&mut g, &format!("CALL changes.since(revision: {})", r0 - 1))
-        .err()
-        .unwrap();
+    let e = refused(&mut g, &format!("CALL changes.since(revision: {})", r0 - 1));
     assert!(
         e.to_string()
             .contains(&format!("installed at revision {r0}")),
@@ -941,10 +957,10 @@ fn since_says_plainly_when_it_cannot_answer_and_from_where_it_can() {
     assert!(!changes::answers(&h, before));
     let now = h.revision();
     let list = q(&mut h, &format!("CALL changes.since(revision: {now})"));
-    assert!(list.rows.is_empty());
+    assert!(own(&list).0.is_empty());
     let floor = changes::oldest(&h).unwrap().0;
     let late = q(&mut h, &format!("CALL changes.since(revision: {floor})"));
-    assert_eq!(late.rows.len(), 1, "{:?}", late.rows);
+    assert_eq!(own(&late).0.len(), 1, "{:?}", late.rows);
 
     // Released.
     for i in 0..5 {
@@ -954,15 +970,13 @@ fn since_says_plainly_when_it_cannot_answer_and_from_where_it_can() {
     q(&mut g, "MATCH (n:N {i: 0}) SET n.j = 1");
     q(&mut g, &format!("CALL changes.release(below: {mid})"));
     assert_eq!(changes::oldest(&g), Some((mid, changes::Floor::Released)));
-    let e = query::execute(
+    let e = refused(
         &mut g,
         &format!("CALL changes.since(revision: {installed})"),
-    )
-    .err()
-    .unwrap();
+    );
     assert!(e.to_string().contains("were released"), "{e}");
     let left = q(&mut g, &format!("CALL changes.since(revision: {mid})"));
-    assert_eq!(left.rows.len(), 1);
+    assert_eq!(own(&left).0.len(), 1);
     // A release in slices ends where one whole release would.
     for i in 0..20 {
         q(&mut g, &format!("CREATE (:M {{i: {i}}})"));
@@ -990,15 +1004,13 @@ fn since_says_plainly_when_it_cannot_answer_and_from_where_it_can() {
     let pre = g.revision();
     q(&mut g, "CLEAR");
     let post = g.revision();
-    let e = query::execute(&mut g, &format!("CALL changes.since(revision: {pre})"))
-        .err()
-        .unwrap();
+    let e = refused(&mut g, &format!("CALL changes.since(revision: {pre})"));
     assert!(e.to_string().contains("cleared"), "{e}");
     assert!(changes::answers(&g, post));
     q(&mut g, "CREATE (:AfterClear)");
     assert_eq!(
-        q(&mut g, &format!("CALL changes.since(revision: {post})"))
-            .rows
+        own(&q(&mut g, &format!("CALL changes.since(revision: {post})")))
+            .0
             .len(),
         1
     );

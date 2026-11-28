@@ -103,6 +103,112 @@ functions work in any expression as `<extension>.<function>(...)`.
   state; if it is the same later, nothing has changed since
   ([`DERIVED.md`](DERIVED.md), "Revision").
 
+### Answers in slices
+
+> **Read the end row.** Before this, `changes.since` failed the statement
+> when it could not answer for a revision. It now succeeds and says so in
+> its end row (`answered: false`). A caller that reads only rows and
+> columns and never the end row must change: such a result has **no
+> column but `slice`** and no row but the end row, so a caller that looks
+> up `revision`, `kind`, `id` or `change` by name finds no such column
+> rather than an empty list; and every answer, empty or not, ends with the
+> end row, a row of nulls in the procedure's own columns. The end row is
+> the contract; the message is not.
+
+A procedure that answers a piece at a time (`changes.since`, `check.run`,
+`structure.colors`, `classes`, `read`, `templates`, `paths` and `plan`,
+and `vector.stale` and `vector.spaces`) gives the facts a caller needs to
+go on as data, in one shape for all of them. Procedures that answer one
+row an id or a bounded `top` (`vector.get`, `hashes`, `confirm`,
+`search`, `similar`) end with the same end row, always complete. This is part of the contract; the message beside the table says the
+same in words, but its wording is not, and may change.
+
+- The table has the procedure's own columns and then one more, `slice`.
+- The last row is the **end row**: its `slice` is the only one that is not
+  null, and all its other columns are null. Every other row has `slice`
+  null.
+- The end row's `slice` is a JSON object with these fields, always all of
+  them, in this order:
+
+  | field | value |
+  |---|---|
+  | `answered` | `false` when the procedure cannot answer the question (there are then no other rows); `true` otherwise |
+  | `complete` | `true` when this slice ends the answer: with the slices before it, it is the whole answer |
+  | `next` | what to pass as `after:`, with the same other arguments, for the next slice; `null` when there is none |
+  | `reason` | `null` when answered; otherwise why not, one of the reasons below |
+  | `oldest` | `changes.since` only: the oldest revision the journal answers for, where there is one; `null` otherwise |
+  | `watermark` | `changes.since` only: the committed revision the answer is complete up to; `null` otherwise |
+
+  ```
+  {"answered":true,"complete":false,"next":"node:7:1042","reason":null,"oldest":900,"watermark":1042}
+  ```
+
+- A call returns at most 10,000 rows, the end row included.
+- An empty answer (`answered: true, complete: true`, the procedure's
+  columns and no other rows) and a question that cannot be answered
+  (`answered: false` with a reason, and `slice` the only column) differ
+  in the data. "Cannot answer" is an answer, not an error: it does not fail
+  the statement, so inside `BEGIN ... COMMIT` or a `begin()` block it costs
+  nothing. A bad argument is still an error.
+- The reasons are a fixed set:
+
+  | reason | the journal cannot answer for the revision because |
+  |---|---|
+  | `not_installed` | there is no journal in the committed state: it is not installed, or is installed only by the open transaction |
+  | `installed` | the revision is before the journal was installed |
+  | `released` | `release` forgot the changes at or below `oldest` |
+  | `cap` | the cap pushed out the changes at or below `oldest` |
+  | `cleared` | the graph was cleared (or written in bulk) at `oldest`: everything before it must be rebuilt |
+  | `reset` | the journal's state was lost and started again at `oldest` |
+  | `ahead` | the revision is past the committed revision (inside an open transaction too, whatever the end of its log) |
+  | `restarting` | positions went back (a copy of a later state, another line of history): the journal is forgetting what it holds and answers nothing until it starts again |
+
+  For every reason but `ahead`, rebuild what was derived from a scan of the
+  graph, then ask from a revision at or above `oldest` (or, without one,
+  from the revision `STATS` reports once the journal answers again).
+- **What a cursor is good for.** Pass `next` back as it was given, with
+  the same other arguments, to the database that gave it. A cursor is
+  opaque text: pass it back as given and do not read it or build one; what
+  is inside it may change.
+  - A cursor is good only for the question it was issued for: it carries
+    the journal's revision and kinds, or for the other procedures a
+    digest of every argument but `after:` and `limit:`. Continued with
+    other arguments, either is refused as an error. An `after:` you build
+    yourself for `check.run`, `structure` or `vector` (a bare id or
+    number) is a position you chose and is taken as it is, unchecked; the
+    journal takes no position it did not give.
+  - A cursor is good only on the database that issued it, at or past the
+    revision it carries. `changes.since` checks both: a database behind
+    the cursor's watermark answers `ahead`; a database of another
+    lineage, or one without a lineage given a cursor that names one,
+    refuses it as an error. In Rust, `changes::After` can only come from
+    `changes::answer` or `After::parse` of such a text: every one carries
+    its first slice's watermark.
+  - Two databases without a lineage (memory graphs without a log, images
+    loaded with `from_bytes`) cannot be told apart: a cursor from one,
+    continued on another that is past its watermark, is not caught.
+  - A copy of the same lineage written differently from its source and
+    moved past the cursor's watermark passes both checks. This is the
+    limit of rule D2 for a restored copy (`docs/DERIVED.md`), and
+    `since(W)` with W from the source has it too: treat a restored copy as
+    a new source.
+  - The cursors of `check.run`, `structure` and `vector` are positions in
+    one database's records and carry no lineage. Continuing one on
+    another database is misuse: it gives a mix of the two whose end row
+    still says `complete`.
+- `glider::ext::slices::split(&result)` gives a Rust caller the own rows
+  and the end row read back (`End`); `glider::ext::changes::answer` gives
+  the journal's answer as a value (`Answer::Changes` or `Answer::Cannot`).
+
+**Positions handed out are committed ones.** A watermark, a cursor's
+watermark and a kept colouring's or dictionary's `revision` are never past
+the committed revision (and nor are a vector's `revision` and a space's
+`created`, `revision` and `current_since`), so a rollback cannot take one
+back and leave a caller ahead of the database. Inside an open transaction, `changes.since`
+and `changes.status` answer about the committed journal: pending changes
+are not listed, and the watermark is the committed revision. A colouring
+or dictionary kept by the open transaction says the committed revision.
+
 ### Writing one
 
 Implement `glider::ext::Extension` and register it once per process:
@@ -351,27 +457,37 @@ CALL changes.release(below: 1500)                          forget changes at or 
 CALL changes.cap(entries: 100000)                          the most entries it holds (default 1,000,000)
 ```
 
-Rows of `since` are `revision, kind, id, change`: `kind` is `node`, `edge`
+Rows of `since` are `revision, kind, id, change`, then `slice` and the end
+row ("Answers in slices", above): `kind` is `node`, `edge`
 or `adjacency` (the edges at a node: one added, removed or altered at either
 end), `change` is what happened to it last, `put` (it exists, with what the
 graph holds now) or `drop` (it is gone). An id appears once per kind, with
 its latest change; old values are not kept. Rows come by kind (node,
-edge, adjacency), then id; at most 10,000 a call (`limit:` lowers it), and the
-message gives the `after:` to continue with.
+edge, adjacency), then id; at most 9,999 and the end row a call (`limit:`
+lowers it). The end row's `next` is the `after:` to continue with
+(an opaque cursor, the same one the message gives; pass it back
+unchanged, to the same database: see "What a cursor is good for"; a
+bare `kind:id` is refused as an error), and
+its `watermark` is the committed revision the whole answer is complete up
+to: that of the answer's first slice, so a change committed between two
+slices to an id already passed is listed by the next question from it.
 
 **How to use it.** Read `revision` (from `STATS` or `Graph::revision()`)
 when you derive something, and keep it beside what you derived. Later, ask
 `since` for that revision: what it lists is exactly what was written by the
 transactions committed since, by any path (statements, the API, imports,
 replayed operations), and nothing else. Recompute those ids, and keep the
-revision you did it at. Rolled-back work never appears.
+end row's `watermark` as the revision to ask from next time. Rolled-back
+work never appears, and neither does the open transaction's: inside one,
+`since` answers about what is committed.
 
 **When it cannot answer.** The journal is bounded: the cap forgets the
 oldest entries, `release` forgets entries at or below a revision, and it
 knows nothing from before it was installed or before a `CLEAR`. Asking for
-an older revision is an error that says why and names the oldest revision
-it answers for: rebuild from a scan of the graph, then carry on from that
-revision. It never returns a partial list as if it were whole. To set the
+an older revision is answered "cannot answer" (`answered: false`, with the
+reason and `oldest`, the oldest revision it answers for; not an error):
+rebuild from a scan of the graph, then carry on from that revision. It
+never returns a partial list as if it were whole. To set the
 cap from the start, run `CALL changes.cap(entries: N)` in the same
 `BEGIN ... COMMIT` as `CREATE EXTENSION changes`.
 
@@ -379,7 +495,10 @@ cap from the start, run `CALL changes.cap(entries: N)` in the same
 Kind::Node, &ids)` says which of the ids changed, `changed_any(g, since,
 kind)` whether anything of that kind did, `answers(g, since)` whether the
 journal can say; each returns `None` when it cannot, which means "assume
-everything changed". `structure` uses it: with the journal installed, a
+everything changed". `changed` and `changed_any` see the open
+transaction's own writes (they answer about positions recorded inside the
+database, which go with a rollback); `answer`, `since`, `status`,
+`oldest` and `answers` read the committed journal. `structure` uses it: with the journal installed, a
 kept colouring is stale only when a node or an edge changed since it was
 computed.
 
@@ -453,12 +572,16 @@ name in `kind` (`context.stale_node`). An extension that does not implement
 `severity: "summary"`, `kind: "done"` (or `"partial"`), `detail`
 `{"records":N,"problems":M}`. Checks run in the order of the table, each
 walking its trees in key order, so the same database gives the same rows
-every time and on both tiers.
+every time and on both tiers. The table ends with the `slice` column and
+the end row ("Answers in slices", above).
 
 **Slices.** `limit:` caps the records one call looks at; a call also stops
-once it holds 10,000 rows. A call that stops ends with a `partial` summary
-whose `id` is a cursor: call again with `after:` set to it and the same
-other arguments, and the next call carries on from the next record. Slices
+once it holds 9,990 rows of findings (so that with a summary for each check
+and the end row it stays within 10,000). A call that stops ends with a
+`partial` summary whose `id` is the same cursor as the end row's `next`
+(opaque: pass it back as given): call again with `after:` set to it and
+the same other arguments,
+and the next call carries on from the next record. Slices
 together report exactly the rows of one whole run, and their counts add up
 to it. A call holds a few batches of records, plus an external sort within
 `algorithm_memory()` for the parallel edges of a hub and for node
@@ -576,9 +699,9 @@ move. A kept colouring is derived data: `CLEAR` and `DROP EXTENSION` remove
 it, and `check.run` reports only records of it that do not decode (going
 stale is expected, and reported by `read`).
 
-**Slices and memory.** At most 10,000 rows a call (`limit:` lowers it);
-continue with `after:` (the last id for colours, the last class number for
-classes), as the message says. Colours are a whole-graph computation, so a
+**Slices and memory.** At most 9,999 rows and the end row a call
+(`limit:` lowers it; "Answers in slices", above); continue with `after:`
+set to the end row's `next`, an opaque cursor passed back as given. Colours are a whole-graph computation, so a
 slice of a colouring computed in the call bounds what it returns, not the
 work; read a kept colouring to slice the work too. Per-node state (41 bytes
 a node) is held within half of `algorithm_memory()` and spills to temporary
@@ -597,3 +720,391 @@ rows, byte for byte, in memory and from a file.
 - The edges of one node are read once per round; a colouring at depth `d`
   reads the adjacency `d` times.
 - Measured on the manufacturing graph: `bench/KNOWLEDGE.md`, "Structure".
+
+### Templates: a repeated shape said once
+
+A model given a plant as text spends its budget on the same station written
+out forty times. Templates write each repeated shape once and each
+occurrence as a short reference with only what is its own. A template is a
+way of writing nodes down, never a replacement for them: every instance
+keeps every node, edge and value it has, and `expand` gives them back.
+
+```
+CALL structure.templates(types: ["HAS_LINE", "HAS_STATION", "HAS_SIDE", "HAS_LOCATION", "HAS_ELEMENT", "HAS_INSTRUCTION"], labels: ["Station"])
+CALL structure.templates(types: [...], instances: "<template id>", after: 0, limit: 100)
+CALL structure.templates(types: [...], instances: "*")             every instance of every template
+CALL structure.expand(of: "<template id>", root: [242, 282], types: [...])
+CALL structure.paths(types: [...])                                 label and type sequences, with counts
+CALL structure.paths(types: [...], kind: "chains")                 runs with one way in and one way out
+CALL structure.expand(of: "chain:1705", types: [...])
+CALL structure.plan(types: [...], text: "compact", store: "plant")
+CALL structure.plan(dictionary: "plant", nodes: [242, 243, ...], text: "compact")
+CALL structure.dictionaries()
+CALL structure.drop(dictionary: "plant")
+```
+
+**What a template is.** The edges of `types:`, followed in `dir:` (`out`,
+from parent to child, by default; or `in`), make a hierarchy: a node
+belongs to the node that one such edge comes from, when exactly one does.
+The *shape* under a node is the node and everything that belongs to it,
+down the hierarchy, with every edge going out of those nodes. An edge to a
+node of the shape is internal and is written by position (`.4`); any other
+is a reference to a shared node and is written by its handle (`n83`), so a
+tool used by forty stations is referred to, not copied. Roots are nodes of
+`labels:` (every node when not given) whose shape has `min_nodes:` (2) to
+`max_nodes:` (4096) nodes; a template is a shape that `min_count:` (2) or
+more roots have exactly: the same labels, property keys, positions, edges
+and referred nodes, compared in full. Across its instances, a property that
+always has the same value is a constant; a text value that is always the
+root's value of the same key (or its first N bytes) followed by the same
+text is derived (`code=~"-WE01"`); anything else is a slot (`$`), which each
+use fills, in the order the definition is read. Values are compared exactly
+(`1` and `1.0` differ, unlike colours): a template gives back what was
+stored.
+
+`structure.templates` rows: `rank, template, root` (its root's label),
+`nodes, edges, slots, instances, plain_tokens` (of its instances written
+plainly), `saving_bytes, saving_tokens` (estimated, as if it were used for
+all its instances alone) and `definition`, largest estimated saving first.
+`instances:` lists a template's instances (`template, root, handle,
+slots`), or with `"*"` every template's (with `grouped: true`, one row
+per template, `template, instances, roots`, up to 100,000 roots a call);
+`dictionary:` lists a kept
+dictionary's templates as the graph has them now. A template id is a hash
+of its definition, with referred nodes by identity value or content, so the
+same data under other ids has the same templates.
+
+**Expansion.** `structure.expand(of: <template>, root: <id or list>)`
+rebuilds each instance from the definition and its slot values alone,
+after checking in full that the root has exactly the template's shape,
+constants and derivations; a root that does not is refused ("is not an
+instance of template ..."). Rows are `kind` (`node` or `edge`), `id`,
+`labels`, `type`, `from`, `to`, `props` (a list of `[key, value]`) and
+`root`. Without `dictionary:` the templates are found again with the same
+arguments as `templates`; with it, they are the kept dictionary's. At most
+1,000 roots a call.
+
+**Deviations.** A station that differs from its design (a tool missing,
+an element more) has another shape, so it is never an instance of the
+design's template. It is written plainly, with the smaller templates of
+the parts it shares with its design (a side, a location, an element) used
+where they make it shorter. Stations that deviate in the same way are
+instances of a template of their own.
+
+**Paths.** `structure.paths` counts the label and type sequences that
+paths follow from the nodes of `labels:` (or from the nodes no followed
+edge reaches), up to `max_hops:` (12): rows `rank, pattern, path, hops,
+paths, ends, maximal`, longest maximal patterns first. Counting merges the
+paths that reach one node along one sequence, so it costs nodes times
+sequences, not paths. `kind: "chains"` lists runs of nodes that each have
+one followed edge in and one out, between two that do not: `chain` (named
+`chain:<first interior id>`), `pattern, path, hops, from, to, interior,
+nodes`; `expand(of: "chain:<id>")` gives the interior nodes and the run's
+edges.
+
+**The notation, `glider-compact/1`.** This is the whole of it: a reader
+with a text and, when the text names one, its dictionary needs nothing
+else (`tests/structure_notation.rs` decodes from this description alone).
+
+*Lines.* A text is lines. The first is the header:
+`# glider-compact/1`, then ` dictionary <hash>` when the text is written
+with a dictionary, then ` identity <k1>, <k2>` when nodes are named by
+identity. Other lines starting with `#` are comments (the legend, `# body`).
+A dictionary is a legend line, definitions and patterns; a text that
+carries its dictionary has it after the header and before `# body`, and a
+text written with a kept dictionary has only the header and the body.
+
+*Names and values.* A label, key or type is bare when it is `[A-Za-z_]`
+then `[A-Za-z0-9_]*`, otherwise in backticks with a backtick doubled. A
+value is `null`, `true`, `false`, an integer in digits, a float with a point
+or an exponent (`1.0`, `-0.5`, `1e300`, `NaN`, `inf`, `-inf`), a JSON string,
+or a list `[a, b]` (comma and one space).
+
+*Handles.* `n12` is the node with id 12. With `identity` in the header,
+`@code="P01-S1"` is the one node whose identity key `code` has that value:
+its identity key is the first of the header's keys it has, the handle names
+it with its value, and its card leaves that property off (the handle
+carries it). A node that has none of the keys, or whose value another node
+of the text has under the same key, is written `n<id>` and keeps every
+property on its card, so a handle names exactly one node.
+
+*Plain blocks.* One per node: a card `handle:Label:Other k=v ...` (labels
+sorted, properties by key rank then name), then its outgoing edges, by
+type: `handle -TYPE-> h1, h2` for the edges without properties (targets
+sorted by handle), then `handle -TYPE{k=v, ...}-> h` one line per edge with
+properties. Parallel edges are listed as often as they exist.
+
+*Definitions.* `Tn #<16 hex>` and then lines that start with a space. A
+node line is ` .k:Label k=spec ...` (positions in preorder, `.1` the root,
+numbered consecutively). A spec is a value (a constant), `$` (a slot), or a
+derivation `~"x"` (the value of the same key at the root of the definition
+the line belongs to, then `x`) or `~N"x"` (its first N bytes, then `x`). A
+nested line ` .k=Tm` says that positions `.k` to `.k+size(Tm)-1` are `Tm`'s
+nodes in `Tm`'s order, with `Tm`'s edges between them and from them (its
+targets shifted by `k-1`); `k=spec` pairs after it give values of `Tm`'s
+root where `Tm` has a slot, and a `~` there refers to the root of the
+definition the line is in, while every derivation inside `Tm` refers to
+`Tm`'s root (here, `.k`). Edge lines ` .k -TYPE-> t1, t2` and
+` .k -TYPE{k=spec, ...}-> t` follow the node lines; a target is a position
+`.m` or a handle. A definition writes every edge of its nodes that no nested
+template it uses has: under `dir: "in"` that includes a nested root's edge
+to its owner.
+
+*Slots.* A definition's slots, in order: its node lines top to bottom, each
+line's `$` left to right, where a nested line contributes the nested
+template's slots in that template's own order, less those the line gives;
+then its edge lines top to bottom, each line's `$` left to right.
+
+*Uses.* `Tn ids v1 v2 ...`: the template's name, then which nodes these
+are, then one value per slot, separated by single spaces. Without
+`identity`, ids are every position's node id in position order, as `n`
+followed by comma-separated ids and runs (`n242..244,247` is 242, 243, 244,
+247). With `identity`, only the positions whose node is written by id are
+listed, as `.k=n<id>` separated by commas (`.5=n246,.7=n248`), or nothing
+when there are none; every other node's handle is `@key=value` from its
+values as the use gives them. Edges of the use's nodes that are not the
+template's (under `dir: "in"`, the root's edge to its owner) are written
+after the use line as plain edge lines.
+
+*Chains and patterns.* `Pn #<16 hex> -T1-> (:L1) -T2-> ... -Tk->` (or
+`<-T-` steps under `dir: "in"`) is a pattern: edge types with the labels
+of the nodes between them. `a -Pn-> b [x y]` in a node's block is the run
+`a -T1-> x -T2-> y -T3-> b` (for a `<-T-` step the edge goes the other
+way), every edge without properties; those edges are not written again.
+
+```
+# glider-compact/1 dictionary 0f472ec37f752451c3de9ff727ef1bcb
+# .k: a template's k-th node in preorder, ...
+T1 #1a78f86e1f72f9c0
+ .1:WorkElement name="Check tailgate fit" code=$ seq=12 std_time_seconds=$
+ .2:WorkInstruction title="Examine tailgate fit" number=$ revision="A" scope="local" text="Examine the tailgate fit to 9 mm. ..."
+ .1 -FOLLOWS-> n179
+ .1 -HAS_INSTRUCTION{from=$}-> .2
+ .1 -USES_TOOL-> n24, n59
+T36 #ea11ab640dbe7e2c
+ .1:Side name="Left" code=$
+ .2=T31 code=~"1"
+ .11:WorkLocation name="Tailgate post" code=~"3"
+ .12=T11 code=~16"WE08"
+ ...
+P1 #3b1c... -HAS_ELEMENT-> (:WorkElement) -HAS_INSTRUCTION->
+# body
+n241:Line name="Line 1 Battery tray" code="P01-S1-L1" rate_per_hour=26
+n241 -HAS_STATION-> n242, n282, n322
+T39 n242..244,247..248,... "Station 010 Battery tray torque cell" "P01-S1-L1-ST010" "2024-01-30" 1 50 22 "WI-000001-02A" ...
+n1459 -P1-> n1707 [n1705 n1706]
+```
+
+Here `.2=T31 code=~"1"` says positions `.2` on are `T31`'s and gives
+`T31`'s root `code` as `T36`'s root code followed by `1`. With every node
+identified, a text is the same for the same data under other ids.
+
+**The plan.** `structure.plan` writes the part of the graph asked for (the
+whole graph, or `nodes:`) plainly and with templates and chain patterns, and
+keeps what makes it shorter in tokens (`by: "bytes"` to count bytes).
+Larger templates are chosen first, each when its uses save more than its
+definition costs; then templates are nested in chosen definitions where
+that is shorter; then further uses are added where a use is shorter than
+what it replaces; then chains. Both texts are then written and measured,
+and when the compact one is not shorter nothing is chosen. Rows: first the
+`total` (`id` the dictionary's hash; `define_*` the dictionary,
+`use_*` the compact text, `plain_*` the plain text, `saving_*` their
+difference, exactly; `text` the text asked for with `text: "compact"`,
+`"plain"` or `"dictionary"`), then each candidate (`kind` `template` or
+`pattern`, `chosen`, `uses`, `nested_in`, the cost of defining it once,
+of its uses, of the plain text they replace, and its saving). `lambda:` is
+accepted for candidates that leave something out; there are none, so it
+weighs nothing and nothing is ever left out.
+
+**Kept dictionaries.** `store: "<name>"` keeps the chosen dictionary in the
+extension's keyspace: its definitions, its text, the revision it was made
+at, the arguments, the code version (`structure-templates/1`) and the hash
+that names its text. `plan(dictionary: "<name>")` writes with it without
+repeating it (the text's first line names it by hash), so many answers can
+share one dictionary given to a model once. An occurrence is written as a
+use only when it agrees with the definition in everything the definition
+says, including the handles of the nodes it refers to, so a stale
+dictionary costs uses, never truth. `structure.dictionaries()` lists them (`name,
+revision, fresh, hash, templates, patterns, bytes, tokens, code, args`);
+`fresh: "require"` refuses a stale one; `structure.drop(dictionary:)`
+forgets one; `stored_bytes` counts every record kept for one. Freshness
+works as for colourings: with the `changes` journal installed, a
+dictionary is stale only when a node or an edge changed since; without it,
+any write but the extension's own makes it stale. Keeping or dropping
+either leaves the other fresh. With nothing chosen, `store:` keeps a
+dictionary of the legend alone, and `text: "dictionary"` returns it.
+
+Which nodes are instances is never kept: a selection works it out from the
+graph as it is now (ownership from each node's own edges, each candidate
+root's shape hashed and matched in full against the kept definition), so a
+node changed since the dictionary was made is written plainly unless it
+still matches exactly, and nothing is written from a membership that may
+no longer hold. A definition also says how it names the nodes it refers
+to; an occurrence whose referred node is named otherwise now (a tool whose
+code changed) is written plainly. Beside the definitions a dictionary keeps an index of each
+template's root shape and id (about 50 bytes a template), so a selection
+reads only the definitions its shapes can use.
+
+**Bounds.** The hierarchy's state is 56 bytes a node, within half of
+`algorithm_memory()` and spilling past it; candidates are grouped by
+external sorts; only roots whose shape repeats are walked, each at most
+`max_nodes:` nodes. At most 100,000 templates a call (narrow with
+`labels:`, `types:` or larger `min_count:`/`min_nodes:`), and 9,999 rows
+and the end row a call, continued with `after:` set to the end row's `next`
+(`templates`, `paths` and `plan` all end with it).
+
+### Limits of templates
+
+- Finding templates reads the whole graph (a template's constants are what
+  is the same across all its instances), so `templates`, `plan` without a
+  kept dictionary, `plan(dictionary:)` without `nodes:`, `expand` without
+  `dictionary:` and `templates(dictionary:)` are whole-graph calls. A
+  selection written with a kept dictionary, `plan(dictionary:, nodes:)`,
+  reads only the selection, the owners above it and the definitions it can
+  use: milliseconds at a million nodes. `expand(dictionary:)` reads only the
+  shapes under its roots. `find: "graph"` makes a selection's plan find its
+  instances over the whole graph instead (the same text, for checking).
+- A deviating station is written plainly with its parts' templates; a
+  template plus a list of differences is not built.
+- Sibling nodes are numbered by content, not by id, so a use's id list
+  folds into runs only where the two orders agree.
+- Measured on the manufacturing graph: `bench/KNOWLEDGE.md`, "Templates".
+
+## `vector`: vectors beside the graph
+
+To find things by meaning rather than by words, an application gives nodes
+a vector (from a text model over a node's description, or computed from
+the graph) and looks for the nearest ones to a question's vector. `vector`
+keeps those vectors beside the graph, in named spaces, as packed 32-bit
+floats, and says which of them no longer match what they were made from.
+
+```
+CREATE EXTENSION changes        so that staleness can be known (recommended)
+CREATE EXTENSION vector
+CALL vector.create(space: "text", dims: 384, metric: "cosine", labels: ["WorkInstruction"],
+                   model: "my-model", model_version: "3", at: "2026-11-28")
+CALL vector.put(space: "text", ids: [12, 13], vectors: [[...], [...]], hashes: ["9f2c", "41aa"])
+CALL vector.search(space: "text", vector: [...], top: 10)                     id, score, state
+CALL vector.search(space: "text", vector: [...], top: 10, labels: ["WorkInstruction"], min_score: 0.4)
+CALL vector.similar(space: "text", id: 12, top: 10)                          from a stored vector
+CALL vector.stale(space: "text")                                             what to put again
+CALL vector.complete(space: "text")                                          record it complete, if it is
+CALL vector.hashes(space: "text", ids: [12, 13])                             the stored source hashes
+CALL vector.get(space: "text", ids: [12])     CALL vector.delete(space: "text", ids: [12])
+CALL vector.spaces()                          CALL vector.drop(space: "text")
+```
+
+Every answer but those of `create`, `put`, `delete`, `drop` and
+`complete` ends with the end row ("Answers in slices", above): `stale`
+and `spaces` (`limit:`, `after:` set to the end row's `next`) in slices;
+`get`, `hashes` and `confirm` (at most 9,999 ids a call) and `search` and
+`similar` (`top:` at most 9,999) whole.
+
+**A space** is made once with everything that decides whether two vectors
+may be compared and where they came from: `dims`, `metric` (`cosine`,
+`dot` or `l2`; default `cosine`), `normalized` (store unit vectors; a put
+normalises them), `of` (`node`, `edge`, or `key` for vectors about a group
+or a whole graph that you name with a string; default `node`), `follows`
+(`self`, the default: a vector goes stale when its node or edge changes;
+`edges`, for node vectors computed from their surroundings: also when an
+edge at the node is added, removed or changed), `labels`
+(the nodes expected to have a vector), `algorithm`, `config`, `model`,
+`model_version`, `code` (your application's version) and `at` (a time you
+supply; the engine records none). It cannot be changed: a different
+definition under the same name is refused, so drop the space and make it
+again. `vector.spaces()` lists every space with its definition, how many
+vectors it holds, their bytes and the revision it last changed at.
+
+**Putting vectors.** `ids:` (node or edge ids, or `n12` / `e12` handles)
+or, in a key space, `keys:`, with one vector each and optionally one source
+hash each, up to 10,000 a call. A put is all or nothing: a vector of the
+wrong length, a value that is not a finite 32-bit float, an id that does
+not exist, an id given twice, or an all-zero vector in a cosine or
+normalised space is refused and nothing is written. A put always stores
+the vectors it is given. Pass a hash of the text (or whatever) you made
+each vector from: later, `CALL vector.confirm(space:, ids:, hashes:)`
+with the current hashes and no vectors marks as current the vectors
+whose stored hash matches, and lists the ids that did not match or have
+no vector: those are the ones to make vectors for again and put.
+`vector.hashes` gives the stored hashes, so you can tell which sources
+changed without the engine seeing your text.
+
+**Searching** is exact: every candidate is scored and the best returned,
+ties to the lower id. Higher scores are closer for every metric: cosine
+similarity, the dot product, or the negated Euclidean distance for `l2`
+(so `min_score: -0.5` keeps vectors within 0.5). A query of the wrong
+length, or with a value outside the 32-bit float range, is refused, so
+no score is ever infinite or not a number. `labels:` restricts a node space's candidates to nodes
+with one of the labels. `similar` searches from a stored vector, in its
+own space or, with `in:`, in another space whose dimensions, metric,
+normalisation, algorithm, configuration, model, model version and code
+version all agree; otherwise it is refused, naming each field that
+differs. Vectors made differently are never compared. A search returns ids and scores, never a node: ask the
+graph what a node is.
+
+**Staleness.** Each result row says whether its vector is `fresh`,
+`stale` (what the space follows changed after it was put) or `unknown`
+(the engine cannot tell: `changes` is not installed, or cannot answer for
+when the vector was put, or, for a key, anything changed since). The
+message says whether the space as a whole is current, at a constant
+cost: `yes` (recorded complete at revision P by `vector.complete`, and
+nothing at all written to the database since), `undetermined` (recorded
+at P, and the database has been written to since; whether that touches
+this space is not established until you ask `vector.stale`, a search
+with `counts: true`, or `vector.complete`), or `unknown` (not recorded
+complete since it last lost a vector). It never reads the journal. `counts: true` counts the
+stale, missing (a node of the space's labels without one) and unknown
+vectors and puts them in the message; `fresh: "require"` is an error
+unless the space is fresh, using the record when it can and counting
+when it has to (the message says which). Only `CALL
+vector.complete(space: "text")` records a space complete: it counts and,
+if everything is fresh, writes that down, so later searches can say `yes`
+without counting; otherwise it reports what stands in the way and writes
+nothing. Run it after bringing a space up to date. Questions (`search`,
+`similar`, `spaces`, `stale`, `get`, `hashes`) never write. `vector.spaces()` shows
+`current` and `current_since` for every space, and the counts with
+`counts: true`. `vector.stale` lists them, in slices (`limit:`, then
+`after:` set to the end row's `next`), with why.
+
+**Inside a transaction.** A vector whose node or edge the open
+transaction has changed is `stale` to that transaction: staleness sees its
+own pending writes. Whether the space is current is the committed claim,
+and never `yes` while the transaction has pending writes: `undetermined`
+if it was recorded complete before, `unknown` if not. `vector.complete`
+inside a transaction with pending writes records the space complete as
+that transaction sees it, gives no revision for it, and the record goes
+with a rollback; once committed, searches can say `yes` again. Install `changes` before putting
+vectors: a vector put before the journal existed stays unknown until it is
+put again. The usual round: `vector.stale`, recompute those ids'
+sources' hashes, `vector.hashes` to see which differ, put those again with
+their vectors and the rest with `null` and their unchanged hash.
+
+**What happens to vectors when the graph changes.** A deleted node's
+vectors go with it, and a deleted edge's, in the same transaction. `CLEAR`
+removes every vector and keeps the spaces, empty. `DROP EXTENSION vector`
+removes everything. Images, replicas and crash recovery hold the same
+vectors and give the same answers as their source. `check.run` checks the
+vectors (an id that does not exist, a wrong length, a value that is not
+finite, a revision past the database's, a count that disagrees).
+
+**What it costs.** 4 bytes a dimension and 48 bytes a vector beside (plus
+its hash), against 9 a dimension as a list property; a search reads every
+candidate's floats, and counting how fresh the space is reads every
+vector's metadata and journal entry as well. Measured in
+`bench/KNOWLEDGE.md`, "Vectors". A database with the extension and no
+space pays nothing on writes; with a space, node deletes (and edge
+deletes, with an edge space) look up and remove their vectors.
+
+### Limits
+
+- Exact search only: its time grows with the space. There is no
+  approximate index yet.
+- `labels:` applies to node spaces; an edge space cannot say which edges
+  should have a vector.
+- With `follows: "self"` a node's vector is stale when the node's labels
+  or properties change, not its edges; with `follows: "edges"` also when
+  an edge at it changes. A change two hops away is never seen: what
+  computes such vectors must work out its own reach.
+- A space cannot be altered, only dropped and made again.
+- Staleness needs `changes`, and is as good as what it can answer for
+  (its cap and `release` push old changes out: such vectors turn unknown).

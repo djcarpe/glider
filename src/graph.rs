@@ -2771,6 +2771,16 @@ impl Graph {
         self.note(EXT.get(self.pager(), &Self::ext_full_key(ns, key)))
     }
 
+    /// [`Graph::ext_get`] in the committed state: the value as the last
+    /// commit left it, not seeing the open transaction's writes. Outside a
+    /// transaction the two are the same. For an answer that hands a caller
+    /// a position (a revision it is complete up to), which must not
+    /// depend on writes a rollback can take back.
+    pub fn ext_get_committed(&self, ns: &str, key: &[u8]) -> Option<Vec<u8>> {
+        let p = self.pager();
+        self.note(EXT.get_at(p, EXT.committed_root(p), &Self::ext_full_key(ns, key)))
+    }
+
     /// Keys of extension `ns` starting with `prefix`, in order, until `f`
     /// returns false. Keys are passed without the namespace.
     pub fn ext_scan(&self, ns: &str, prefix: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
@@ -2787,6 +2797,29 @@ impl Graph {
         after: Option<&[u8]>,
         f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) {
+        self.ext_scan_in(ns, prefix, after, false, f)
+    }
+
+    /// [`Graph::ext_scan_after`] in the committed state (see
+    /// [`Graph::ext_get_committed`]).
+    pub fn ext_scan_after_committed(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) {
+        self.ext_scan_in(ns, prefix, after, true, f)
+    }
+
+    fn ext_scan_in(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        committed: bool,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) {
         let full = Self::ext_full_key(ns, prefix);
         let from = match after {
             // The least key greater than `a` is `a` followed by a zero.
@@ -2800,7 +2833,12 @@ impl Graph {
         let skip = ns.len() + 1;
         self.note((|| -> SResult<()> {
             let p = self.pager();
-            let mut c = EXT.seek(p, &from)?;
+            let root = if committed {
+                EXT.committed_root(p)
+            } else {
+                EXT.root(p)
+            };
+            let mut c = EXT.seek_at(p, root, &from)?;
             while let Some((k, v)) = c.next()? {
                 if !k.starts_with(&full) {
                     break;
