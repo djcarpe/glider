@@ -672,3 +672,172 @@ uniquely), decoded with the decoder written from the documented notation
 (`tests/structure_notation.rs`), is exactly the graph at 10k, 100k and 1M
 (1,023,660 nodes and 2,435,930 edges; the 1M check is run on demand with
 `GLIDER_NOTATION_SIZES=n1000000-s1`, 267 s).
+
+## Embeddings: `embed`
+
+`mfg-bench --only embed`, release build, one run each on a shared, busy
+machine (other builds and benchmarks ran beside it; times are
+indicative, every count and score is the same on both tiers); lines
+labelled `g11-embed` in `bench/results/mfg.jsonl`. The change journal is
+installed first.
+
+**The stand-in text vectors.** No text model is used anywhere: the
+harness gives every node a hashed bag of words over its text properties
+(`bench/src/embed.rs`: lowercased words, codes as each of their prefixes
+at a `-`, (1 + ln tf) idf weights over 2^20 hashed buckets, 128
+dimensions, unit length), and every question the same of its `query`.
+It is a stand-in, measured as such, and weaker than the engine's own
+text search (below). Making them for every node and putting them takes
+0.2 s at 10k, 1.3-2.2 s at 100k, 13-26 s at 1M.
+
+**Full runs**, in ms, memory / file (1M on the file tier in slices of
+250,000 records, the calls in brackets). `fastrp`: 64 dimensions, four
+iterations over the design edge types (the hierarchy and what work
+elements use) outwards, from node starts (`shape`) and from label starts
+(`shape_l`); `propagate` (`near`): the text vectors over every edge type
+both ways, two hops, weights 1, 0.5, 0.25; `pool`: the text vectors of a
+station's subtree (`HAS_SIDE` ... `HAS_INSTRUCTION`, radius 4) and of a
+line's (radius 5); `edges` (`uses`): from `shape`, over `USES_TOOL` and
+`CONSUMES`.
+
+| dataset | `fastrp` node | `fastrp` labels | `propagate` | `pool` stations | `pool` lines | `edges` |
+|---|---|---|---|---|---|---|
+| n10000-s1 | 292 / 309 | 349 / 306 | 367 / 351 | 49 / 30 | 32 / 26 | 65 / 134 |
+| n100000-s1 | 3,608 / 3,188 | 3,444 / 2,627 | 3,007 / 4,628 | 275 / 266 | 247 / 199 | 700 / 680 |
+| n1000000-s1 | 23,117 / 57,015 (29) | 22,102 / 62,174 (29) | 23,206 / 53,752 (17) | 2,156 / 3,555 (5) | 2,063 / 2,993 (5) | 6,369 / 16,066 (10) |
+
+About 22 µs a node for `fastrp` at four layers in memory, 23 µs for
+`propagate` at two layers of 128 dimensions. What a run stores: the
+spaces cost what `vector` says (304 bytes a 64-dimension vector, 560 a
+128-dimension one; 311 MB for `shape` at 1M, 573 MB for `text` and
+`near`, 263 MB for 866,378 edge vectors). What a run writes on the way:
+its state lives in the keyspace (two 32-bit rows a node a layer for
+`fastrp` and `propagate`), so the log moves about 2,050 bytes a node for
+`fastrp` (2.09 GB at 1M) and 1,680 for `propagate` (1.72 GB), all of it
+removed by the run's last phase. In memory that is resident while the
+run lasts: `fastrp` at 1M added 2.0 GB at its peak (the graph and the
+text space held 5.7 GB before it). On the file tier the database file
+grew from 0.66 GB to 8.3 GB over the whole measurement at 1M (pages
+copied by the runs' writes and freed again, not given back to the file
+system). `fastrp` in slices of 100,000 records gave the same bytes as one
+call at every size (`same_as_one_call`), in 1, 8 and 72 calls, at about
+the time of one call in memory (30.9 s against 23.1 s at 1M) and 73.3 s
+against 57.0 s on the file tier.
+
+**Built alike: stations' nearest stations.** For every station (at most
+1,000 sampled), its nearest stations under `fastrp`, scored by whether
+they share its design; beside it, depth-4 colours (`structure`), the
+exact class.
+
+| dataset | space | p@1 | p@10 | p@50 | R-precision | colours: precision / recall |
+|---|---|---|---|---|---|---|
+| n10000-s1 | node starts | 0.756 | 0.652 | 0.527 | 0.491 | 1.000 / 0.777 |
+| n10000-s1 | label starts | 1.000 | 0.982 | 0.853 | 0.961 | |
+| n100000-s1 | node starts | 0.592 | 0.539 | 0.478 | 0.343 | 1.000 / 0.782 |
+| n100000-s1 | label starts | 0.997 | 0.990 | 0.979 | 0.959 | |
+| n1000000-s1 | node starts | 0.600 | 0.555 | 0.508 | 0.304 | 1.000 / 0.765 |
+| n1000000-s1 | label starts | 1.000 | 0.999 | 0.991 | 0.946 | |
+
+(R-precision: the share of a station's design among its first as many
+neighbours as the design has other stations, at most 10,000.)
+
+What this says. FastRP as published, from a random start per node, is a
+proximity embedding: a station lies near the stations it shares tools
+and parts with, which is only partly its design (p@1 0.6 at 100k and
+1M); it does not find stations built alike. From label starts the
+vectors depend on structure alone and rank a station's design first at
+every size (p@10 0.98-1.00, R-precision 0.95-0.96). Colours are exact,
+never wrong (precision 1), but a deviation (one station in eight) puts a
+station in a colour of its own or its deviation's, so a colour holds 77%
+of a design; the vectors keep deviating stations near their design and
+can be ranked, and in exchange 4-5% of the first neighbours are of
+another design. So: colours to say "these are the same", label-start
+vectors to say "these are nearly the same", node-start vectors not for
+this.
+
+**Found by its surroundings: the questions.** Recall / precision of the
+expected ids among the first 10 results that are not anchors, every
+question kind together, and `similarity` alone (the other kinds score 0
+or nearly 0 for both spaces at every size; `near` at k = 50 found one
+temporal answer at 10k), beside text search (`context.retrieve` from the
+words, budget 1,000, from the baseline above):
+
+| dataset | `text` all | `near` all | `text` similarity | `near` similarity | text search all |
+|---|---|---|---|---|---|
+| n10000-s1 | 0.099 / 0.037 | 0.094 / 0.033 | 0.496 / 0.188 | 0.471 / 0.163 | 0.28 / 0.05 |
+| n100000-s1 | 0.037 / 0.015 | 0.006 / 0.003 | 0.185 / 0.075 | 0.031 / 0.013 | 0.28 / 0.05 |
+| n1000000-s1 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.19 / 0.02 |
+
+Propagation does not help these questions, and hurts from 100k on: over
+every edge type, two hops from an instruction reach the catalogue's
+shared tools and standards, whose vectors average thousands of
+instructions, so every vector drifts towards the same few directions.
+The questions' answers are tools of a station (four hops below the code
+asked about), standards on a line, stations of a design, an instruction
+in effect on a date: none of them is near the words asked in any space
+built here. The stand-in itself is weaker than text search and falls to
+nothing at 1M, where 454,546 instructions share sixteen vocabularies in
+128 hashed dimensions. A real text model would change the first and
+third columns, not the reach problem.
+
+**Pooled vectors found by what is under them.** For a hundred stations
+(and lines), the text of one local instruction under it is the question:
+is the station's pooled vector (its subtree's mean) among the first 10
+pooled vectors, and is the station itself among the first 10 stations of
+`text`?
+
+| dataset | stations: pooled hit@10 | stations: text hit@10 | pooled first is of the design | lines: pooled hit@10 | lines: text hit@10 |
+|---|---|---|---|---|---|
+| n10000-s1 | 44 of 110 | 3 | 66 | 24 of 33 | 6 |
+| n100000-s1 | 21 of 102 | 0 | 50 | 36 of 144 | 2 |
+| n1000000-s1 | 6 of 101 | 0 | 43 | 5 of 103 | 1 |
+
+Pooling is what lets a question about what is under a station reach the
+station at all: its own text (a name and a code) is never found. The
+station itself is found less often as the graph grows because the
+instruction's text is the same at every station of its design (6 of 101
+at 1M), but the first pooled vector is of a station of the right design
+43-66% of the time.
+
+**Bringing spaces up to date.** Two rounds after the full runs:
+`catalogue`, 100 instruction texts (standard ones among them) and 100
+`USES_TOOL` edges; `local`, 100 local instruction texts and 100
+`DEPENDS_ON` edges between work elements. The changed instructions' text
+vectors are put again, then each space is brought up to date. Nodes
+within reach, ms, against the full run's ms (memory tier; the file tier
+is in the results file and in proportion):
+
+| dataset | round | `fastrp` | `propagate` | `pool` stations | `pool` lines | `edges` |
+|---|---|---|---|---|---|---|
+| n10000-s1 | catalogue | 5,381: 466 / 292 | 8,901: 361 / 367 | 931: 20 / 49 | 932: 26 / 32 | 4,159: 43 / 65 |
+| n10000-s1 | local | 1,134: 125 / 292 | 4,241: 320 / 367 | 843: 16 / 49 | 843: 27 / 32 | 760: 11 / 65 |
+| n100000-s1 | catalogue | 48,803: 4,593 / 3,608 | 76,347: 2,641 / 3,007 | 1,092: 24 / 275 | 1,149: 106 / 247 | 29,269: 214 / 700 |
+| n100000-s1 | local | 1,815: 227 / 3,608 | 34,365: 2,070 / 3,007 | 1,143: 27 / 275 | 1,162: 104 / 247 | 1,073: 15 / 700 |
+| n1000000-s1 | catalogue | 425,029: 23,524 / 23,117 | 680,945: 28,940 / 23,206 | 1,096: 121 / 2,156 | 1,191: 222 / 2,063 | 222,391: 1,770 / 6,369 |
+| n1000000-s1 | local | 1,736: 250 / 23,117 | 311,075: 19,044 / 23,206 | 1,140: 85 / 2,156 | 1,187: 152 / 2,063 | 1,124: 70 / 6,369 |
+
+At 10k and 100k on both tiers every update was compared with a full run
+into another space: byte for byte the same, every time (`exact`).
+
+What this says. An update costs what lies within reach of the change,
+and on this graph that is either very little or most of it. Changes
+away from the catalogue cost in proportion: `fastrp` after 200 local
+changes recomputes 1,736 nodes in 250 ms at 1M against 23 s for a full
+run (1%), `edges` 70 ms against 6.4 s, pools a twentieth of a full run.
+A change at the catalogue reaches everything that uses it: 100 new
+`USES_TOOL` edges put 425,029 nodes within four hops at 1M, and the
+update costs a full run. Most of that is caution: under `dir: "out"` an
+edge into a tool changes only its source's vector (881 vectors changed
+of the 425,029 recomputed), but the journal keeps no removed edge's ends,
+so both ends of every changed edge count. `propagate` over every edge
+type both ways reaches the catalogue in two hops even from a local
+instruction (311,075 nodes at 1M), so for it the update is never much
+cheaper than a full run here. `edges` after the catalogue round
+recomputes 222,391 edge vectors because the update of `shape` rewrote
+every tool the journal named (so that `shape` can be recorded complete),
+which `edges` must take as changed source vectors.
+
+Where a procedure does not help, plainly: node-start `fastrp` for
+finding stations built alike; `propagate` over every edge type for any
+question here; any of these spaces for the lookup, multihop, aggregate
+and temporal questions; and an update after a change at a hub.

@@ -1010,7 +1010,14 @@ with `otherwise: "full"` makes a full run and says why in `why`.
   keyspace and the log; a file database in one call holds all of it in
   one transaction. Use `limit:` on large graphs.
 - Every node change is taken as a change, even a property the vectors do
-  not depend on (the journal does not say which property changed).
+  not depend on (the journal does not say which property changed), and
+  an edge change as a change at both its ends, whichever direction is
+  followed (the journal does not keep a removed edge's ends): a new
+  `USES_TOOL` edge puts every user of the tool within reach.
+- An update rewrites every node the journal names, even when its bits
+  are the same, so that the space can be recorded complete; a space made
+  from it (`edges` from a `fastrp` space, say) then takes those as
+  changed source vectors.
 - Means forget how many: a hub with two leaves and one with one look
   alike two hops out.
 - Trained embeddings (random walks, graph2vec), subtree counts and text

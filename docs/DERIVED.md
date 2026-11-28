@@ -1395,9 +1395,18 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   vector was made from; an update from the completeness record would then
   never be possible for pools. The run's own record is exact for every
   procedure.
-- **Every node change counts.** The journal does not say which property
-  changed, so a node whose unrelated property changed is recomputed (and,
-  being named by the journal, rewritten so that it is fresh again).
+- **Every node change counts, and an edge counts at both ends.** The
+  journal does not say which property changed, so a node whose unrelated
+  property changed is recomputed (and, being named by the journal,
+  rewritten so that it is fresh again); nor does it keep a removed edge's
+  ends, so the adjacency entries of both ends are taken, whichever
+  direction is followed. Under `dir: "out"` an edge added into a catalogue
+  tool changes only its source's vector, but every user of the tool is
+  within reach and recomputed (measured below: 425,000 nodes for 100
+  such edges at 1M, of which 881 vectors changed). A downstream space
+  then sees the rewritten nodes as changed source vectors. Keeping the
+  old ends of removed edges in the journal would let reach follow the
+  direction; that is the journal's to decide.
 - **The vector slice's review (point 7).** `vector.confirm` refuses an id
   given twice, before anything is written
   (`confirm_refuses_an_id_given_twice`). Also added to `vector` for this
