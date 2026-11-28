@@ -167,10 +167,11 @@ same in words, but its wording is not, and may change.
   graph, then ask from a revision at or above `oldest` (or, without one,
   from the revision `STATS` reports once the journal answers again).
 - **What a cursor is good for.** Pass `next` back as it was given, with
-  the same other arguments, to the database that gave it.
-  - A cursor is good only for the question it was issued for. The
-    journal's names its revision and kinds; the others
-    (`<position>@<digest>`, a whole-number position written `#n`) carry a
+  the same other arguments, to the database that gave it. A cursor is
+  opaque text: pass it back as given and do not read it or build one; what
+  is inside it may change.
+  - A cursor is good only for the question it was issued for: it carries
+    the journal's revision and kinds, or for the other procedures a
     digest of every argument but `after:` and `limit:`. Continued with
     other arguments, either is refused as an error. An `after:` you build
     yourself for `check.run`, `structure` or `vector` (a bare id or
@@ -391,8 +392,8 @@ graph holds now) or `drop` (it is gone). An id appears once per kind, with
 its latest change; old values are not kept. Rows come by kind (node,
 edge, adjacency), then id; at most 9,999 and the end row a call (`limit:`
 lowers it). The end row's `next` is the `after:` to continue with
-(`kind:id:watermark:question:lineage`, the same cursor the message gives; pass it
-back unchanged, to the same database: see "What a cursor is good for"; a
+(an opaque cursor, the same one the message gives; pass it back
+unchanged, to the same database: see "What a cursor is good for"; a
 bare `kind:id` is refused as an error), and
 its `watermark` is the committed revision the whole answer is complete up
 to: that of the answer's first slice, so a change committed between two
@@ -504,8 +505,9 @@ the end row ("Answers in slices", above).
 **Slices.** `limit:` caps the records one call looks at; a call also stops
 once it holds 9,990 rows of findings (so that with a summary for each check
 and the end row it stays within 10,000). A call that stops ends with a
-`partial` summary whose `id` is a cursor, which is also the end row's
-`next`: call again with `after:` set to it and the same other arguments,
+`partial` summary whose `id` is the same cursor as the end row's `next`
+(opaque: pass it back as given): call again with `after:` set to it and
+the same other arguments,
 and the next call carries on from the next record. Slices
 together report exactly the rows of one whole run, and their counts add up
 to it. A call holds a few batches of records, plus an external sort within
@@ -626,8 +628,7 @@ stale is expected, and reported by `read`).
 
 **Slices and memory.** At most 9,999 rows and the end row a call
 (`limit:` lowers it; "Answers in slices", above); continue with `after:`
-set to the end row's `next` (the last id for colours, the last class
-number for classes). Colours are a whole-graph computation, so a
+set to the end row's `next`, an opaque cursor passed back as given. Colours are a whole-graph computation, so a
 slice of a colouring computed in the call bounds what it returns, not the
 work; read a kept colouring to slice the work too. Per-node state (41 bytes
 a node) is held within half of `algorithm_memory()` and spills to temporary

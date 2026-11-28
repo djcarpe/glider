@@ -455,3 +455,79 @@ fn release_after_a_cap_in_the_same_transaction_names_a_position_of_it() {
         "release named {p}, past the committed revision {r0}"
     );
 }
+
+// Fourth pass: the reviewer's test of the partial summary row's cursor
+// (it now carries the sealed cursor, so continuing it with other checks
+// is refused).
+
+fn checks_db() -> Graph {
+    let mut g = Graph::memory();
+    q(&mut g, "CREATE EXTENSION check");
+    q(&mut g, "CREATE EXTENSION structure");
+    for i in 0..30 {
+        q(
+            &mut g,
+            &format!("CREATE (:N {{i: {i}}})-[:R]->(:M {{i: {i}}})"),
+        );
+    }
+    g
+}
+
+/// `check.run`'s partial summary row hands out its cursor bare (the id of
+/// the `partial` row). A caller who takes it from there, the place the
+/// module's documentation names, and continues with other `checks:`, gets
+/// no refusal and an end row that says complete.
+#[test]
+fn the_partial_summary_row_hands_out_a_cursor_that_bypasses_the_digest() {
+    let mut g = checks_db();
+    let r1 = q(
+        &mut g,
+        "CALL check.run(checks: ['endpoints', 'adjacency', 'counters'], limit: 7)",
+    );
+    let (rows1, end1) = split(&r1);
+    let partial = rows1
+        .iter()
+        .find(|r| r[2] == Value::Text("partial".into()))
+        .expect("a partial summary")
+        .clone();
+    println!(
+        "partial row: {partial:?}; end row next: {:?}; message: {:?}",
+        end1.next, r1.message
+    );
+    let bare = partial[3].clone();
+    // With the end row's sealed cursor and other checks: refused.
+    let sealed = query::execute(
+        &mut g,
+        &format!(
+            "CALL check.run(checks: ['counters'], after: {})",
+            lit(end1.next.as_ref().unwrap())
+        ),
+    );
+    println!(
+        "sealed cursor, other checks: {:?}",
+        sealed.as_ref().err().map(|e| e.to_string())
+    );
+    assert!(sealed.is_err());
+    // With the partial row's bare cursor and other checks: accepted.
+    let r2 = query::execute(
+        &mut g,
+        &format!(
+            "CALL check.run(checks: ['endpoints'], after: {})",
+            lit(&bare)
+        ),
+    );
+    match r2 {
+        Err(e) => println!("bare cursor, other checks: refused: {e}"),
+        Ok(r2) => {
+            let (_, end2) = split(&r2);
+            println!(
+                "bare cursor, checks: ['endpoints'] only: answered, end {end2:?}, message {:?}",
+                r2.message
+            );
+            assert!(
+                !end2.complete_(),
+                "an answer to another question, marked complete"
+            );
+        }
+    }
+}

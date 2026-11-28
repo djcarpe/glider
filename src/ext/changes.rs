@@ -1147,6 +1147,15 @@ fn answer_text(
 /// of `kinds` (all when empty), at most `limit`; and whether more follow.
 /// An error when the journal is not installed or cannot answer for
 /// `since` ([`answer`] says so as data instead).
+///
+/// **A walk, not an answer.** It gives no watermark and makes no claim to
+/// be complete up to any revision. A caller who needs "complete up to"
+/// uses [`answer`], whose cursor carries its first slice's watermark. A
+/// caller who slices with this and must take its own watermark takes the
+/// committed revision ([`Graph::revision`]) read *before the first slice*,
+/// never after the last: a change committed between slices to an id
+/// already passed is listed by the next question from the earlier
+/// revision, and lost from the later one.
 pub fn since(
     g: &Graph,
     since: u64,

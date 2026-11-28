@@ -356,8 +356,8 @@ What is true now:
   but `after:` and `limit:` (`<position>@<digest>`, sealed in the end row
   and the message by `slices::seal_result`, checked by `slices::unseal`);
   continued with other arguments, either is misuse, an error (L1). A
-  hand-built position for those procedures (a bare id or number, as the
-  partial summary row of `check.run` still gives) is taken unchecked, as
+  hand-built position for those procedures (a bare id or number; since the
+  fourth pass no row of `check.run` gives one) is taken unchecked, as
   before: it is a position the caller chose, not a cursor. `release` says
   a floor of the open transaction (left there by a `cap` in it) in words
   (L2); no message of these extensions prints a number read from the open
@@ -368,6 +368,16 @@ What is true now:
   `release_after_a_cap_in_the_same_transaction_names_a_position_of_it`
   (adapted to a floor said in words), all three failing before, and
   `a_cursor_is_honoured_only_for_the_question_it_was_issued_for`.
+
+  Fourth pass. `check.run`'s partial summary row now carries the same
+  sealed cursor as the end row's `next` (it handed out the bare position,
+  which skipped the question check; the reviewer's
+  `the_partial_summary_row_hands_out_a_cursor_that_bypasses_the_digest`
+  failed before), so an answer offers one place to continue from. The
+  Rust `changes::since` is documented as a walk, not an answer: a caller
+  who must take its own watermark reads the revision before the first
+  slice, never after the last. The documents describe a cursor only as
+  opaque text, passed back as given.
 
   **What a cursor is good for** (also in `docs/EXTENSIONS.md`, where a
   caller reads it). Only the database that issued it, at or past the
@@ -850,7 +860,8 @@ What is true now, and what this slice decided where the plan was open:
   more than two is reported as each later member against the first.
 - **Slices (D6).** `limit:` caps the records a call looks at and 10,000 the
   rows it returns; past either the call ends with a `partial` summary whose
-  `id` is a cursor (`check:phase:key:carry`), which `after:` takes back.
+  `id` is the same cursor as the end row's `next` (G18: sealed with the
+  question; opaque to a caller), which `after:` takes back.
   Running counts (members of the label being counted, entries of the index
   being counted, the text index's totals) travel in the cursor, so a call
   holds nothing between slices, and the slices' rows together are exactly

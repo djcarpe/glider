@@ -76,13 +76,8 @@ fn rows(r: &QueryResult) -> Vec<Row> {
         .iter()
         .find(|r| r[2] == Value::from("partial"))
         .map(|r| r[3].clone());
-    // The end row's next is the partial summary's position, sealed with
-    // the question it continues.
-    let unsealed = end.next.as_ref().map(|n| match n {
-        Value::Text(t) => Value::Text(t.rsplit_once('@').map_or(t.as_str(), |x| x.0).to_string()),
-        v => v.clone(),
-    });
-    assert_eq!(unsealed, partial);
+    // The partial summary offers the same sealed cursor as the end row.
+    assert_eq!(end.next, partial);
     assert!(end.answered());
     own.iter()
         .map(|r| {

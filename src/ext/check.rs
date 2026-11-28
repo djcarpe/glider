@@ -42,7 +42,9 @@
 //! rows it returns at 10,000, summaries and the end row of
 //! [`super::slices`] included). A call that stops early ends with the summary
 //! of the check it stopped in, `kind: "partial"`, and its `id` is the
-//! cursor: pass it back as `after:` with the same arguments and the next
+//! cursor, the same as the end row's `next` (sealed with the question by
+//! [`super::slices::seal_result`]; opaque): pass it back as `after:` with
+//! the same arguments and the next
 //! call carries on from the next record. The pieces' rows together are
 //! exactly a whole run's, and their records and problems add up to it.
 //! State that a check carries from one record to the next (a running count)
@@ -117,6 +119,17 @@ impl Extension for Check {
             "run" => {
                 let mut r = run(g, &slices::unseal("check.run", a)?)?;
                 slices::seal_result(&mut r, "check.run", a);
+                // The partial summary offers the same place to continue
+                // from as the end row: one cursor an answer, sealed.
+                if let Some((_, end)) = slices::split(&r) {
+                    if let Some(next) = end.next {
+                        for row in r.rows.iter_mut() {
+                            if row.get(2) == Some(&Value::Text("partial".into())) {
+                                row[3] = next.clone();
+                            }
+                        }
+                    }
+                }
                 Ok(r)
             }
             _ => unreachable!("dispatch checks the procedure list"),
