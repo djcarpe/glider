@@ -1768,15 +1768,29 @@ pub fn load(g: &Graph, name: &str, fresh: Fresh) -> Result<Kept> {
     load_with(g, name, meta, ok, None, true)
 }
 
+pub fn stale_dictionary(name: &str, revision: u64) -> String {
+    format!(
+        "the dictionary kept as '{name}' was made at revision {revision} and the database has changed since; plan again with store: '{name}', or use it with fresh: \"report\""
+    )
+}
+
+/// A kept dictionary's metadata record as stored, and the position it was
+/// made at; None when there is none or it does not decode.
+pub fn raw_meta(g: &Graph, name: &str) -> Option<(Vec<u8>, u64)> {
+    let raw = g.ext_get(NS, &key(b'd', name))?;
+    let at = DictMeta::decode(&raw)?.at;
+    Some((raw, at))
+}
+
 /// A kept dictionary's metadata, refusing it when stale and `fresh:
 /// "require"` was asked for.
 pub fn open_dict(g: &Graph, name: &str, fresh: Fresh) -> Result<(DictMeta, bool)> {
     let meta = find_meta(g, name)?;
     let ok = is_fresh(g, meta.at);
     if !ok && fresh == Fresh::Require {
-        return Err(Error::Msg(format!(
-            "the dictionary kept as '{name}' was made at revision {} and the database has changed since; plan again with store: '{name}', or use it with fresh: \"report\"",
-            super::shown_at(g, meta.at)
+        return Err(Error::Msg(stale_dictionary(
+            name,
+            super::shown_at(g, meta.at),
         )));
     }
     Ok((meta, ok))
@@ -2029,10 +2043,13 @@ pub fn dictionaries(g: &mut Graph) -> Result<QueryResult> {
                 Value::Null,
                 Value::Null,
                 Value::Null,
+                Value::Null,
             ]);
             continue;
         };
         let stored = stored_bytes(g, &name);
+        let kept =
+            crate::ext::slices::keeping_hex(crate::ext::slices::keeping("dictionary", &name, &v));
         rows.push(vec![
             Value::Text(name),
             Value::Int(super::shown_at(g, m.at) as i64),
@@ -2045,6 +2062,7 @@ pub fn dictionaries(g: &mut Graph) -> Result<QueryResult> {
             Value::Text(m.code),
             Value::Text(m.args),
             Value::Int(stored as i64),
+            Value::Text(kept),
         ]);
     }
     let n = rows.len();
@@ -2061,6 +2079,7 @@ pub fn dictionaries(g: &mut Graph) -> Result<QueryResult> {
             "code",
             "args",
             "stored_bytes",
+            "kept",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -2105,6 +2124,7 @@ pub fn expand_kept(
     of: &str,
     roots: &[u64],
     fresh: Fresh,
+    w: &tp::Window,
 ) -> Result<QueryResult> {
     let k = load(g, name, fresh)?;
     let h = k.hier(g);
@@ -2125,5 +2145,5 @@ pub fn expand_kept(
                 "the dictionary '{name}' has no template '{of}'; give its id, the 16 digits its definition shows, or its name (T1, T2, ...)"
             ))
         })?;
-    tp::expand_template(g, &h, &k.dict.templates[i], roots)
+    tp::expand_template(g, &h, &k.dict.templates[i], roots, w)
 }

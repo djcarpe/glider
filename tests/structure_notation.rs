@@ -2212,13 +2212,19 @@ fn a_kept_dictionary_is_stale_only_when_a_node_or_an_edge_changed_given_the_jour
     // A node change makes it stale.
     q(&mut g, "MATCH (n:Loc) SET n.x = 1");
     assert!(!fresh(&mut g));
-    let e = match query::execute(
+    // Refused as data (docs/EXTENSIONS.md, "Answers in slices").
+    let r = query::execute(
         &mut g,
         "CALL structure.plan(dictionary: 'd', fresh: 'require')",
-    ) {
-        Ok(_) => panic!("a stale dictionary was accepted"),
-        Err(e) => e.to_string(),
-    };
+    )
+    .unwrap();
+    let (_, end) = glider::ext::slices::split(&r).unwrap();
+    assert_eq!(
+        end.reason,
+        Some(glider::ext::slices::Reason::Stale),
+        "a stale dictionary was accepted"
+    );
+    let e = r.message.unwrap();
     assert!(e.contains("has changed since"), "{e}");
     // Without the journal, the conservative answer: an index makes it stale.
     let mut h = Graph::memory();

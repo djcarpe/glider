@@ -50,6 +50,19 @@ fn err(g: &mut Graph, src: &str, params: &[(&str, Value)]) -> String {
     }
 }
 
+/// The message of a question refused as data under `fresh: "require"`
+/// (docs/EXTENSIONS.md, "Answers in slices").
+fn refused(g: &mut Graph, src: &str) -> String {
+    let r = query::execute(g, src).unwrap_or_else(|e| panic!("{src}: {e}"));
+    let (_, end) = glider::ext::slices::split(&r).expect("an end row");
+    assert_eq!(
+        end.reason,
+        Some(glider::ext::slices::Reason::Stale),
+        "{src}"
+    );
+    r.message.unwrap()
+}
+
 fn temp(name: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!("glider-vector-{}-{}.db", name, std::process::id()));
@@ -1046,10 +1059,9 @@ fn staleness_is_reported_from_the_journal_and_never_hidden() {
         r.message
     );
     assert!(r.rows.iter().all(|row| row[2] == Value::from("unknown")));
-    let e = err(
+    let e = refused(
         &mut g,
         "CALL vector.search(space: 's', vector: [1, 0], fresh: 'require')",
-        &[],
     );
     assert!(e.contains("not fresh") && e.contains("vector.stale"), "{e}");
 
@@ -1129,18 +1141,16 @@ fn staleness_is_reported_from_the_journal_and_never_hidden() {
         };
         assert_eq!(s, want, "{id}");
     }
-    err(
+    refused(
         &mut g,
         "CALL vector.search(space: 's', vector: [1, 0], fresh: 'require')",
-        &[],
     );
-    let e = err(
+    let e = refused(
         &mut g,
         &format!(
             "CALL vector.similar(space: 's', id: {}, fresh: 'require')",
             docs[3]
         ),
-        &[],
     );
     assert!(e.contains("searched from is stale"), "{e}");
 
@@ -1659,10 +1669,9 @@ fn a_search_says_cheaply_whether_its_space_is_current_and_never_claims_what_it_h
     assert!(m.contains("space current: undetermined"), "{m}");
     let m = search_msg(&mut g, "s", ", counts: true");
     assert!(m.contains("counted: stale 1, missing 0, unknown 0"), "{m}");
-    let e = err(
+    let e = refused(
         &mut g,
         "CALL vector.search(space: 's', vector: [1, 0], fresh: 'require')",
-        &[],
     );
     assert!(e.contains("stale 1"), "{e}");
     let r = q(&mut g, "CALL vector.complete(space: 's')");
@@ -1677,10 +1686,9 @@ fn a_search_says_cheaply_whether_its_space_is_current_and_never_claims_what_it_h
         &format!("CALL vector.delete(space: 's', ids: [{}])", docs[3]),
     );
     assert!(search_msg(&mut g, "s", "").contains("space current: unknown"));
-    let e = err(
+    let e = refused(
         &mut g,
         "CALL vector.search(space: 's', vector: [1, 0], fresh: 'require')",
-        &[],
     );
     assert!(e.contains("missing 1"), "{e}");
     // spaces() counts on request.
@@ -1725,10 +1733,9 @@ fn the_record_that_a_space_is_current_is_not_trusted_where_it_must_not_be() {
     let now = g.revision();
     q(&mut g, &format!("CALL changes.release(below: {now})"));
     assert_eq!(current_of(&mut g, "s"), "undetermined");
-    err(
+    refused(
         &mut g,
         "CALL vector.search(space: 's', vector: [1, 0], fresh: 'require')",
-        &[],
     );
 
     // The journal dropped, a change made, the journal installed again.
@@ -1740,10 +1747,9 @@ fn the_record_that_a_space_is_current_is_not_trusted_where_it_must_not_be() {
     q(&mut g, "CREATE EXTENSION changes");
     let m = search_msg(&mut g, "s", "");
     assert!(m.contains("space current: undetermined"), "{m}");
-    err(
+    refused(
         &mut g,
         "CALL vector.search(space: 's', vector: [1, 0], fresh: 'require')",
-        &[],
     );
 
     // CLEAR: the record goes with the vectors.

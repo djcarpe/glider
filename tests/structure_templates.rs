@@ -60,6 +60,19 @@ fn own(mut r: QueryResult) -> QueryResult {
     r
 }
 
+/// The message of a question refused as data because the kept record is
+/// stale under `fresh: "require"` (docs/EXTENSIONS.md, "Answers in slices").
+fn refused(g: &mut Graph, src: &str) -> String {
+    let r = query::execute(g, src).unwrap_or_else(|e| panic!("{src}: {e}"));
+    let (_, end) = glider::ext::slices::split(&r).expect("an end row");
+    assert_eq!(
+        end.reason,
+        Some(glider::ext::slices::Reason::Stale),
+        "{src}"
+    );
+    r.message.unwrap()
+}
+
 fn err(g: &mut Graph, src: &str) -> String {
     match query::execute(g, src) {
         Ok(_) => panic!("{src}: expected an error"),
@@ -1796,7 +1809,7 @@ fn a_kept_dictionary_is_named_by_its_hash_and_says_when_the_database_moved() {
         q(&mut g, "CALL structure.dictionaries()").rows[0][2],
         Value::Bool(false)
     );
-    let e = err(
+    let e = refused(
         &mut g,
         "CALL structure.plan(dictionary: 'plant', fresh: 'require')",
     );
@@ -2150,7 +2163,7 @@ fn a_selection_written_with_a_kept_dictionary_is_the_text_the_whole_graph_path_w
         got.nodes[&format!("n{}", selections[0][1])],
         snapshot(&g, None).nodes[&format!("n{}", selections[0][1])]
     );
-    let e = err(
+    let e = refused(
         &mut g,
         &format!("CALL structure.plan({args}, fresh: 'require')"),
     );

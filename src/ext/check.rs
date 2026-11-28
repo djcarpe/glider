@@ -117,8 +117,10 @@ impl Extension for Check {
     fn call(&self, g: &mut Graph, procedure: &str, a: &Args) -> Result<QueryResult> {
         match procedure {
             "run" => {
-                let mut r = run(g, &slices::unseal("check.run", a)?)?;
-                slices::seal_result(&mut r, "check.run", a);
+                let now = slices::now(g);
+                let (args, start) = slices::unseal("check.run", a)?;
+                let mut r = run(g, &args)?;
+                slices::close(&mut r, "check.run", a, start, now);
                 // The partial summary offers the same place to continue
                 // from as the end row: one cursor an answer, sealed.
                 if let Some((_, end)) = slices::split(&r) {

@@ -486,7 +486,13 @@ fn chains(g: &Graph, h: &Hier, a: &Args) -> Result<QueryResult> {
 }
 
 /// `expand(of: "chain:<id>")`: the interior nodes and the edges of the run.
-pub fn expand_chain(g: &Graph, h: &Hier, head: u64) -> Result<QueryResult> {
+pub fn expand_chain(
+    g: &Graph,
+    h: &Hier,
+    head: u64,
+    after: usize,
+    limit: usize,
+) -> Result<QueryResult> {
     let c = chain_at(g, h, head)?.ok_or_else(|| {
         Error::Msg(format!(
             "node {head} does not start a chain along these types: it needs one followed edge in from a node that is not in a chain and one out; CALL structure.paths(kind: 'chains', ...) lists them"
@@ -512,14 +518,27 @@ pub fn expand_chain(g: &Graph, h: &Hier, head: u64) -> Result<QueryResult> {
             props,
         });
     }
+    // In slices: the interior nodes, then the run's edges, from `after`.
+    let total = parts.len();
+    let from = after.min(total);
+    let to = from.saturating_add(limit).min(total);
+    let parts: Vec<Part> = parts.into_iter().skip(from).take(to - from).collect();
     let mut r = QueryResult::table(part_columns(), part_rows(parts));
-    r.message = Some(format!(
+    let mut msg = format!(
         "chain:{head} from node {} to node {}: {} interior nodes and {} edges ({})",
         c.from,
         c.to,
         c.interior.len(),
         c.edges.len(),
         c.pattern(h.dir)
-    ));
+    );
+    let next = (to < total).then_some(to);
+    if let Some(n) = next {
+        msg.push_str(&format!(
+            "; more: CALL structure.expand again with after: {n} and the same arguments"
+        ));
+    }
+    r.message = Some(msg);
+    super::end(&mut r, next.map(|n| n as u64));
     Ok(r)
 }

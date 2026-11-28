@@ -416,8 +416,12 @@ fn assert_honest(g: &mut Graph, what: &str) {
             g,
             &format!("CALL vector.search(space: '{s}', vector: [1, 0], fresh: 'require')"),
         );
+        let refused = r.as_ref().is_ok_and(|r| {
+            glider::ext::slices::split(r)
+                .is_some_and(|(_, e)| e.reason == Some(glider::ext::slices::Reason::Stale))
+        });
         assert!(
-            r.is_err() || clean,
+            refused || clean,
             "{what}: space {s} passed fresh: require with stale {st}, missing {mi}, unknown {un}"
         );
     }

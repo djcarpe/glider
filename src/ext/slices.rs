@@ -16,6 +16,9 @@
 //! | `reason` | null when answered; otherwise one of [`Reason`]'s names |
 //! | `oldest` | the journal only: the oldest revision it can answer for, where there is one; null otherwise |
 //! | `watermark` | the journal only: the committed revision the answer is complete up to; null otherwise |
+//! | `kept` | the keeping of the kept record the answer read (16 hex digits, new whenever it is kept again); null for an answer not about one |
+//! | `revision` | the revision the kept record reflects; for another answer in slices, the committed revision at its first slice; null where neither applies |
+//! | `fresh` | `"fresh"`, `"stale"` or `"unknown"`: whether what the answer describes still holds now; null where it does not apply |
 //!
 //! An empty answer is `answered: true, complete: true` with no other rows;
 //! a question that cannot be answered is `answered: false` with a reason,
@@ -59,10 +62,16 @@ pub enum Reason {
     /// history): the journal is forgetting what it holds and answers
     /// nothing until it starts again.
     Restarting,
+    /// `fresh: "require"` was asked and the kept record (or the vector
+    /// space) is not known to be fresh; the end row's `fresh` says which.
+    Stale,
+    /// A cursor into a kept record continues a keeping that is gone: the
+    /// record was kept again or dropped since the answer's first slice.
+    Replaced,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 8] = [
+    pub const ALL: [Reason; 10] = [
         Reason::NotInstalled,
         Reason::Installed,
         Reason::Released,
@@ -71,6 +80,8 @@ impl Reason {
         Reason::Reset,
         Reason::Ahead,
         Reason::Restarting,
+        Reason::Stale,
+        Reason::Replaced,
     ];
 
     pub fn name(self) -> &'static str {
@@ -83,11 +94,50 @@ impl Reason {
             Reason::Reset => "reset",
             Reason::Ahead => "ahead",
             Reason::Restarting => "restarting",
+            Reason::Stale => "stale",
+            Reason::Replaced => "replaced",
         }
     }
 
     pub fn parse(s: &str) -> Option<Reason> {
         Reason::ALL.into_iter().find(|r| r.name() == s)
+    }
+}
+
+/// Whether what an answer describes still holds for the database now
+/// (the end row's `fresh`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freshness {
+    /// Nothing that matters to it has changed.
+    Fresh,
+    /// Something that matters to it has changed (or, for an answer in
+    /// slices not about a kept record, the database moved during it).
+    Stale,
+    /// The engine cannot tell.
+    Unknown,
+}
+
+impl Freshness {
+    pub fn name(self) -> &'static str {
+        match self {
+            Freshness::Fresh => "fresh",
+            Freshness::Stale => "stale",
+            Freshness::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Freshness> {
+        [Freshness::Fresh, Freshness::Stale, Freshness::Unknown]
+            .into_iter()
+            .find(|f| f.name() == s)
+    }
+
+    pub fn of(fresh: bool) -> Freshness {
+        if fresh {
+            Freshness::Fresh
+        } else {
+            Freshness::Stale
+        }
     }
 }
 
@@ -100,6 +150,15 @@ pub struct End {
     pub next: Option<Value>,
     pub oldest: Option<u64>,
     pub watermark: Option<u64>,
+    /// The keeping of the kept record (a colouring, a dictionary, a vector
+    /// space) the answer read: 16 hex digits that change whenever it is
+    /// kept again ([`keeping`]); None for an answer not about one.
+    pub kept: Option<String>,
+    /// For a kept record, the revision it reflects; for another answer in
+    /// slices, the committed revision at its first slice.
+    pub revision: Option<u64>,
+    /// Whether what the answer describes still holds now.
+    pub fresh: Option<Freshness>,
 }
 
 impl End {
@@ -110,6 +169,9 @@ impl End {
             next: None,
             oldest: None,
             watermark: None,
+            kept: None,
+            revision: None,
+            fresh: None,
         }
     }
 
@@ -157,10 +219,20 @@ impl End {
             None => out.push_str("null"),
         }
         out.push_str(&format!(
-            ",\"oldest\":{},\"watermark\":{}}}",
+            ",\"oldest\":{},\"watermark\":{},\"kept\":",
             num(self.oldest),
             num(self.watermark)
         ));
+        match &self.kept {
+            Some(k) => write_json_string(k, &mut out),
+            None => out.push_str("null"),
+        }
+        out.push_str(&format!(",\"revision\":{},\"fresh\":", num(self.revision)));
+        match self.fresh {
+            Some(f) => write_json_string(f.name(), &mut out),
+            None => out.push_str("null"),
+        }
+        out.push('}');
         out
     }
 
@@ -176,6 +248,10 @@ impl End {
             Json::Int(n) if *n >= 0 => Some(*n as u64),
             _ => None,
         };
+        let text = |k: &str| match get(k)? {
+            Json::Text(s) => Some(s.clone()),
+            _ => None,
+        };
         let reason = match get("reason")? {
             Json::Null => None,
             Json::Text(s) => Some(Reason::parse(s)?),
@@ -185,11 +261,23 @@ impl End {
             Json::Null => None,
             j => Some(j.to_value()),
         };
+        // Every field is present, null where it does not apply.
+        for k in ["oldest", "watermark", "kept", "revision", "fresh"] {
+            get(k)?;
+        }
+        let fresh = match get("fresh")? {
+            Json::Null => None,
+            Json::Text(s) => Some(Freshness::parse(s)?),
+            _ => return None,
+        };
         let end = End {
             reason,
             next,
             oldest: num("oldest"),
             watermark: num("watermark"),
+            kept: text("kept"),
+            revision: num("revision"),
+            fresh,
         };
         let flag = |k: &str| match get(k)? {
             Json::Bool(b) => Some(*b),
@@ -264,43 +352,135 @@ pub fn digest(procedure: &str, a: &Args) -> u64 {
         text.push('=');
         v.write_json(&mut text);
     }
+    fnv(text.bytes())
+}
+
+fn fnv(bytes: impl Iterator<Item = u8>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.bytes() {
+    for b in bytes {
         h ^= b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
 }
 
+/// The identity of one keeping of a kept record: a digest of what kind
+/// it is, its name and its metadata record exactly as stored, which holds
+/// the position it was kept at, so keeping it again (even with the same
+/// content) gives another. As the end row's `kept`, 16 hex digits.
+pub fn keeping(kind: &str, name: &str, record: &[u8]) -> u64 {
+    fnv(kind
+        .bytes()
+        .chain([0])
+        .chain(name.bytes())
+        .chain([0])
+        .chain(record.iter().copied()))
+}
+
+/// [`keeping`] as the end row writes it.
+pub fn keeping_hex(k: u64) -> String {
+    format!("{k:016x}")
+}
+
+/// The database as an answer in slices sees it at the start of a call:
+/// its committed revision and a digest of the state it reads (the
+/// revision, the end of its log, so the open transaction's own writes
+/// count, and its lineage). Only the digest of a position of the open
+/// transaction leaves the database, never the position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Now {
+    pub revision: u64,
+    pub state: u64,
+}
+
+pub fn now(g: &crate::graph::Graph) -> Now {
+    let revision = g.revision();
+    let mut b = revision.to_be_bytes().to_vec();
+    b.extend_from_slice(&g.log_end().to_be_bytes());
+    b.extend_from_slice(&g.generation());
+    Now {
+        revision,
+        state: fnv(b.into_iter()),
+    }
+}
+
+/// What a sealed cursor says beside its position: whether it is sealed to
+/// a keeping of a kept record (`kept`, `state` its [`keeping`]) or to the
+/// state its answer's first slice read (`state` that [`Now`]'s digest),
+/// and the revision its end row reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Start {
+    pub kept: bool,
+    pub state: u64,
+    pub revision: u64,
+}
+
 /// The cursor a call hands out for its next slice: the position `next`
-/// (what the procedure's `after:` takes) and the digest of its question,
-/// as text: `<position>@<digest>`, a whole number written `#<n>`.
-pub fn seal(procedure: &str, a: &Args, next: &Value) -> Value {
+/// (what the procedure's `after:` takes), the digest of its question and
+/// what it is sealed to, as text:
+/// `<position>@<question>-<k|f><state>-<revision>`, a whole number
+/// position written `#<n>`, digests as 16 hex digits.
+pub fn seal(procedure: &str, a: &Args, next: &Value, to: &Start) -> Value {
     let pos = match next {
         Value::Int(n) => format!("#{n}"),
         Value::Text(t) => t.clone(),
         v => v.to_string(),
     };
-    Value::Text(format!("{pos}@{:016x}", digest(procedure, a)))
+    Value::Text(format!(
+        "{pos}@{:016x}-{}{:016x}-{}",
+        digest(procedure, a),
+        if to.kept { 'k' } else { 'f' },
+        to.state,
+        to.revision
+    ))
 }
 
-/// The arguments a procedure runs with, `after:` unsealed. A cursor
-/// [`seal`] made is honoured only for the question it was issued for:
-/// asked with other arguments it is misuse, an error. An `after:` that is
-/// not such a cursor is a position the caller chose and is taken as it
-/// is (these procedures' positions are in one database's records; see
-/// docs/EXTENSIONS.md, "What a cursor is good for").
-pub fn unseal(procedure: &str, a: &Args) -> crate::graph::Result<Args> {
-    let Some(Value::Text(t)) = a.get("after") else {
-        return Ok(a.clone());
-    };
-    let Some((pos, d)) = t.rsplit_once('@') else {
-        return Ok(a.clone());
-    };
+fn hex16(d: &str) -> Option<u64> {
     if d.len() != 16 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(a.clone());
+        return None;
     }
-    if u64::from_str_radix(d, 16).ok() != Some(digest(procedure, a)) {
+    u64::from_str_radix(d, 16).ok()
+}
+
+/// A cursor's parts: position, question digest and what it is sealed to.
+fn parse_cursor(t: &str) -> Option<(&str, u64, Start)> {
+    let (pos, rest) = t.rsplit_once('@')?;
+    let mut parts = rest.splitn(3, '-');
+    let q = hex16(parts.next()?)?;
+    let s = parts.next()?;
+    let kept = match s.as_bytes().first()? {
+        b'k' => true,
+        b'f' => false,
+        _ => return None,
+    };
+    let state = hex16(&s[1..])?;
+    let revision = parts.next()?.parse::<u64>().ok()?;
+    Some((
+        pos,
+        q,
+        Start {
+            kept,
+            state,
+            revision,
+        },
+    ))
+}
+
+/// The arguments a procedure runs with, `after:` unsealed, and what the
+/// cursor was sealed to. A cursor [`seal`] made is honoured only for the
+/// question it was issued for: asked with other arguments it is misuse,
+/// an error. An `after:` that is not such a cursor is a position the
+/// caller chose and is taken as it is, sealed to nothing (these
+/// procedures' positions are in one database's records; see
+/// docs/EXTENSIONS.md, "What a cursor is good for").
+pub fn unseal(procedure: &str, a: &Args) -> crate::graph::Result<(Args, Option<Start>)> {
+    let Some(Value::Text(t)) = a.get("after") else {
+        return Ok((a.clone(), None));
+    };
+    let Some((pos, q, start)) = parse_cursor(t) else {
+        return Ok((a.clone(), None));
+    };
+    if q != digest(procedure, a) {
         return Err(crate::graph::Error::Msg(format!(
             "after: '{t}' continues another question (other arguments than the call that gave it); pass it back with the same arguments, or ask from the start without after:"
         )));
@@ -315,41 +495,78 @@ pub fn unseal(procedure: &str, a: &Args) -> crate::graph::Result<Args> {
             *v = value.clone();
         }
     }
-    Ok(out)
+    Ok((out, Some(start)))
 }
 
-/// Seal the next slice's position in a result's end row and in its
-/// message (where the message names it after `after: `), so that what a
-/// caller is handed, by either, continues only this question.
-pub fn seal_result(r: &mut QueryResult, procedure: &str, a: &Args) {
-    let Some((_, end)) = split(r) else { return };
-    let Some(next) = end.next.clone() else { return };
-    let token = seal(procedure, a, &next);
-    let Value::Text(tok) = &token else { return };
-    let raw = match &next {
-        Value::Text(t) => t.clone(),
-        v => v.to_string(),
+/// Finish an answer in slices: say in its end row what it is true of, and
+/// seal the next slice's position in the end row and in its message
+/// (where the message names it after `after: `), so that what a caller is
+/// handed, by either, continues only this question and only what this
+/// slice read.
+///
+/// An end row that names a keeping (`kept`) is about a kept record: the
+/// procedure has said its revision and freshness, and the cursor is sealed
+/// to that keeping (a continuation of another keeping is refused, by the
+/// procedure, as [`Reason::Replaced`]). Any other answer in slices is
+/// sealed to the state its first slice read, `now` at the start of that
+/// call: its end row's `revision` is the committed revision then, and
+/// `fresh` is `fresh` while the database has not moved since, `stale` once
+/// it has (its slices may then describe two states: ask again from the
+/// start for one).
+pub fn close(r: &mut QueryResult, procedure: &str, a: &Args, start: Option<Start>, now: Now) {
+    let Some((_, mut end)) = split(r) else { return };
+    if !end.answered() {
+        return;
+    }
+    let to = match &end.kept {
+        Some(k) => Start {
+            kept: true,
+            state: hex16(k).unwrap_or(0),
+            revision: end.revision.unwrap_or(0),
+        },
+        None => {
+            let first = match start {
+                Some(s) if !s.kept => s,
+                _ => Start {
+                    kept: false,
+                    state: now.state,
+                    revision: now.revision,
+                },
+            };
+            end.revision = Some(first.revision);
+            end.fresh = Some(Freshness::of(first.state == now.state));
+            first
+        }
     };
-    if let Some(m) = r.message.as_mut() {
-        // The quoting the message used, or single quotes for a number,
-        // which the cursor no longer is.
-        for (pat, q) in [
-            (format!("after: \"{raw}\""), '"'),
-            (format!("after: '{raw}'"), '\''),
-            (format!("after: {raw}"), '\''),
-        ] {
-            if let Some(at) = m.find(&pat) {
-                m.replace_range(at..at + pat.len(), &format!("after: {q}{tok}{q}"));
-                break;
+    if let Some(next) = end.next.clone() {
+        let token = seal(procedure, a, &next, &to);
+        let raw = match &next {
+            Value::Text(t) => t.clone(),
+            v => v.to_string(),
+        };
+        if let (Some(m), Value::Text(tok)) = (r.message.as_mut(), &token) {
+            // The quoting the message used, or single quotes for a number,
+            // which the cursor no longer is.
+            for (pat, q) in [
+                (format!("after: \"{raw}\""), '"'),
+                (format!("after: '{raw}'"), '\''),
+                (format!("after: {raw}"), '\''),
+            ] {
+                if let Some(at) = m.find(&pat) {
+                    m.replace_range(at..at + pat.len(), &format!("after: {q}{tok}{q}"));
+                    break;
+                }
             }
         }
+        end.next = Some(token);
     }
-    let sealed = End {
-        next: Some(token),
-        ..end
-    };
+    set_end(r, &end);
+}
+
+/// Replace a table's end row with `end`.
+pub fn set_end(r: &mut QueryResult, end: &End) {
     if let Some(last) = r.rows.last_mut().and_then(|row| row.last_mut()) {
-        *last = Value::Text(sealed.json());
+        *last = Value::Text(end.json());
     }
 }
 
@@ -370,6 +587,17 @@ mod tests {
                 oldest: Some(3),
                 ..End::complete()
             },
+            End {
+                kept: Some(keeping_hex(keeping("colouring", "a", b"x"))),
+                revision: Some(12),
+                fresh: Some(Freshness::Stale),
+                ..End::cannot(Reason::Stale, None)
+            },
+            End {
+                revision: Some(5),
+                fresh: Some(Freshness::Unknown),
+                ..End::more(Some(Value::Text("node:7".into())))
+            },
         ] {
             assert_eq!(End::parse(&end.json()), Some(end.clone()), "{}", end.json());
             let mut r = QueryResult::table(
@@ -383,10 +611,40 @@ mod tests {
         }
         assert_eq!(
             End::complete().json(),
-            r#"{"answered":true,"complete":true,"next":null,"reason":null,"oldest":null,"watermark":null}"#
+            r#"{"answered":true,"complete":true,"next":null,"reason":null,"oldest":null,"watermark":null,"kept":null,"revision":null,"fresh":null}"#
         );
         for r in Reason::ALL {
             assert_eq!(Reason::parse(r.name()), Some(r));
+        }
+    }
+
+    #[test]
+    fn a_cursor_reads_back_what_it_is_sealed_to() {
+        let a = Args(vec![("name".into(), Value::Text("x".into()))]);
+        for (next, to) in [
+            (
+                Value::Int(42),
+                Start {
+                    kept: true,
+                    state: 7,
+                    revision: 3,
+                },
+            ),
+            (
+                Value::Text("p-q@r".into()),
+                Start {
+                    kept: false,
+                    state: u64::MAX,
+                    revision: 0,
+                },
+            ),
+        ] {
+            let tok = seal("read", &a, &next, &to);
+            let mut asked = a.clone();
+            asked.0.push(("after".into(), tok));
+            let (args, start) = unseal("read", &asked).unwrap();
+            assert_eq!(args.get("after"), Some(&next));
+            assert_eq!(start, Some(to));
         }
     }
 }

@@ -53,9 +53,10 @@
 //!
 //! **Kept colourings (D3, D4).** `store: "<name>"` keeps a colouring in this
 //! extension's keyspace with the log position it was computed at, its
-//! arguments and the code that wrote it. Reading it says whether the
-//! database has moved since; `fresh: "require"` makes a moved database an
-//! error. The extension's own writes do not count as a move: every write it
+//! arguments and the code that wrote it. Reading it says, in the end
+//! row, which keeping it read and whether the database has moved since;
+//! `fresh: "require"` refuses a moved one as data (reason `stale`), and a
+//! cursor continues only the keeping it was issued for (`replaced`). The extension's own writes do not count as a move: every write it
 //! makes ends with a record of the stretch of log that holds nothing but its
 //! own writes, so storing or dropping one colouring leaves the others fresh,
 //! and anything else written anywhere (a node, an edge, another extension)
@@ -131,7 +132,7 @@ const PROCEDURES: &[Spec] = &[
     Spec {
         name: "stored",
         args: "()",
-        doc: "The kept colourings: name, revision, fresh, depth, stable, nodes, colors, code, args",
+        doc: "The kept colourings: name, revision, fresh, depth, stable, nodes, colors, code, args, kept",
     },
     Spec {
         name: "drop",
@@ -145,7 +146,7 @@ const PROCEDURES: &[Spec] = &[
     },
     Spec {
         name: "expand",
-        args: "(of, root, dictionary, fresh, types, dir, labels, min_nodes, min_count, max_nodes, identity)",
+        args: "(of, root, dictionary, fresh, types, dir, labels, min_nodes, min_count, max_nodes, identity, after, limit)",
         doc: "Exactly the nodes, edges and values of a template's instance (of: template id, root: its root) or of a chain's interior (of: 'chain:<id>'), rebuilt from the definition",
     },
     Spec {
@@ -161,7 +162,7 @@ const PROCEDURES: &[Spec] = &[
     Spec {
         name: "dictionaries",
         args: "()",
-        doc: "The kept dictionaries: name, revision, fresh, hash, templates, patterns, bytes, tokens, code, args",
+        doc: "The kept dictionaries: name, revision, fresh, hash, templates, patterns, bytes, tokens, code, args, stored_bytes, kept",
     },
 ];
 
@@ -180,13 +181,48 @@ impl Extension for Structure {
     }
     fn call(&self, g: &mut Graph, procedure: &str, a: &Args) -> Result<QueryResult> {
         let asked = a;
-        let unsealed;
-        let a = if SLICED.contains(&procedure) {
-            unsealed = slices::unseal(procedure, asked)?;
-            &unsealed
+        let sliced = SLICED.contains(&procedure);
+        let now = slices::now(g);
+        let (unsealed, start) = if sliced {
+            slices::unseal(procedure, asked)?
         } else {
-            asked
+            (asked.clone(), None)
         };
+        let a = &unsealed;
+        // A call that reads a kept record says which keeping it read and
+        // whether it is fresh, as of this statement; a continuation of
+        // another keeping, and a stale record under `fresh: "require"`,
+        // are refused as data (docs/EXTENSIONS.md, "Answers in slices").
+        let record = if sliced {
+            record_of(procedure, a)?
+        } else {
+            None
+        };
+        let keeping = record.as_ref().map(|r| keeping_of(g, r));
+        if let (Some(rec), Some(k)) = (&record, &keeping) {
+            let about = |reason| End {
+                kept: k.as_ref().map(|k| slices::keeping_hex(k.kept)),
+                revision: k.as_ref().map(|k| k.revision),
+                fresh: k.as_ref().map(|k| slices::Freshness::of(k.fresh)),
+                ..End::cannot(reason, None)
+            };
+            if let Some(s) = start.filter(|s| s.kept) {
+                if k.as_ref().map(|k| k.kept) != Some(s.state) {
+                    return Ok(slices::cannot(
+                        &about(slices::Reason::Replaced),
+                        Some(rec.replaced()),
+                    ));
+                }
+            }
+            if let Some(k) = k {
+                if !k.fresh && fresh_arg(a)? == Fresh::Require {
+                    return Ok(slices::cannot(
+                        &about(slices::Reason::Stale),
+                        Some(rec.stale(k.revision)),
+                    ));
+                }
+            }
+        }
         let memory = (g.algorithm_memory() / 2).max(64 << 10);
         let dir = g.temp_dir();
         let r = ooc::with_budget(memory, dir, || match procedure {
@@ -209,11 +245,19 @@ impl Extension for Structure {
         // (docs/EXTENSIONS.md, "Answers in slices"); one that said nothing
         // of a next slice has given the whole answer.
         let mut r = r?;
-        if SLICED.contains(&procedure) {
+        if sliced {
             if !r.columns.iter().any(|c| c == slices::COLUMN) {
                 slices::finish(&mut r, &End::complete());
             }
-            slices::seal_result(&mut r, procedure, asked);
+            if let Some(Some(k)) = &keeping {
+                if let Some((_, mut end)) = slices::split(&r) {
+                    end.kept = Some(slices::keeping_hex(k.kept));
+                    end.revision = Some(k.revision);
+                    end.fresh = Some(slices::Freshness::of(k.fresh));
+                    slices::set_end(&mut r, &end);
+                }
+            }
+            slices::close(&mut r, procedure, asked, start, now);
         }
         Ok(r)
     }
@@ -530,7 +574,93 @@ impl ColorArgs {
 }
 
 /// The procedures that answer in slices, and so end with the end row.
-const SLICED: &[&str] = &["colors", "classes", "read", "templates", "paths", "plan"];
+const SLICED: &[&str] = &[
+    "colors",
+    "classes",
+    "read",
+    "templates",
+    "paths",
+    "plan",
+    "expand",
+];
+
+/// A kept record a call reads.
+enum Record {
+    Colouring(String),
+    Dictionary(String),
+}
+
+impl Record {
+    fn stale(&self, revision: u64) -> String {
+        match self {
+            Record::Colouring(name) => stale_colouring(name, revision),
+            Record::Dictionary(name) => plan::stale_dictionary(name, revision),
+        }
+    }
+
+    fn replaced(&self) -> String {
+        let (what, name) = match self {
+            Record::Colouring(n) => ("colouring", n),
+            Record::Dictionary(n) => ("dictionary", n),
+        };
+        format!(
+            "the {what} kept as '{name}' was kept again or dropped since this answer's first slice, so the next slice would come from another keeping; ask again from the start without after:"
+        )
+    }
+}
+
+/// The kept record a call of `procedure` reads, when it reads one.
+fn record_of(procedure: &str, a: &Args) -> Result<Option<Record>> {
+    Ok(match procedure {
+        "read" => store_name(a, "name")?.map(Record::Colouring),
+        "classes"
+            if matches!(
+                a.str("by").map(|b| b.to_ascii_lowercase()).as_deref(),
+                Some("colors" | "colours")
+            ) =>
+        {
+            store_name(a, "colors")?.map(Record::Colouring)
+        }
+        "templates" | "plan" | "expand" => store_name(a, "dictionary")?.map(Record::Dictionary),
+        _ => None,
+    })
+}
+
+/// One keeping of a kept record, as this statement sees it.
+struct Keeping {
+    /// [`slices::keeping`] of its metadata record.
+    kept: u64,
+    /// The revision it reflects ([`shown_at`]).
+    revision: u64,
+    fresh: bool,
+}
+
+/// The keeping of `r`; None when nothing is kept under its name (or its
+/// record does not decode, which the procedure then reports).
+fn keeping_of(g: &Graph, r: &Record) -> Option<Keeping> {
+    let (kind, name, raw, at) = match r {
+        Record::Colouring(name) => {
+            let raw = g.ext_get(NS, &meta_key(name))?;
+            let at = Meta::decode(&raw)?.at;
+            ("colouring", name, raw, at)
+        }
+        Record::Dictionary(name) => {
+            let (raw, at) = plan::raw_meta(g, name)?;
+            ("dictionary", name, raw, at)
+        }
+    };
+    Some(Keeping {
+        kept: slices::keeping(kind, name, &raw),
+        revision: shown_at(g, at),
+        fresh: is_fresh(g, at),
+    })
+}
+
+fn stale_colouring(name: &str, revision: u64) -> String {
+    format!(
+        "the colouring kept as '{name}' was computed at revision {revision} and the database has changed since; compute it again with CALL structure.colors(store: '{name}', ...), or read it with fresh: \"report\""
+    )
+}
 
 /// End a slice-taking procedure's table: the next slice starts from
 /// `next` (what `after:` takes), or there is none.
@@ -1206,10 +1336,7 @@ fn open_kept(g: &Graph, name: &str, fresh: Fresh) -> Result<(Meta, bool)> {
     let m = find_meta(g, name)?;
     let ok = is_fresh(g, m.at);
     if !ok && fresh == Fresh::Require {
-        return Err(Error::Msg(format!(
-            "the colouring kept as '{name}' was computed at revision {} and the database has changed since; compute it again with CALL structure.colors(store: '{name}', ...), or read it with fresh: \"report\"",
-            shown_at(g, m.at)
-        )));
+        return Err(Error::Msg(stale_colouring(name, shown_at(g, m.at))));
     }
     Ok((m, ok))
 }
@@ -1298,11 +1425,12 @@ fn stored(g: &mut Graph) -> Result<QueryResult> {
                 Value::Null,
                 Value::Text("unreadable".into()),
                 Value::Null,
+                Value::Null,
             ]);
             continue;
         };
         rows.push(vec![
-            Value::Text(name),
+            Value::Text(name.clone()),
             Value::Int(shown_at(g, m.at) as i64),
             Value::Bool(is_fresh(g, m.at)),
             Value::Int(m.depth as i64),
@@ -1313,12 +1441,14 @@ fn stored(g: &mut Graph) -> Result<QueryResult> {
             Value::Int(m.colors as i64),
             Value::Text(m.code),
             Value::Text(m.args),
+            Value::Text(slices::keeping_hex(slices::keeping("colouring", &name, &v))),
         ]);
     }
     let n = rows.len();
     let mut r = QueryResult::table(
         [
             "name", "revision", "fresh", "depth", "stable", "nodes", "colors", "code", "args",
+            "kept",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -1354,7 +1484,15 @@ fn expand(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             ))
         })?;
         let h = templates::Hier::from(g, a)?;
-        return paths::expand_chain(g, &h, head);
+        let after = match a.get("after") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
+                Error::Msg(format!(
+                    "after: {v} is not where a chain's expansion continues; pass back the end row's next as given"
+                ))
+            })? as usize,
+        };
+        return paths::expand_chain(g, &h, head, after, limit_arg(a)?);
     }
     let roots = a.ids("root")?;
     if roots.is_empty() {
@@ -1363,7 +1501,8 @@ fn expand(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         )));
     }
     if let Some(d) = store_name(a, "dictionary")? {
-        return plan::expand_kept(g, &d, &of, &roots, fresh_arg(a)?);
+        let w = templates::Window::from(a, limit_arg(a)?)?;
+        return plan::expand_kept(g, &d, &of, &roots, fresh_arg(a)?, &w);
     }
     let h = templates::Hier::from(g, a)?;
     let found = templates::find(g, &h)?;
@@ -1373,7 +1512,8 @@ fn expand(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         ))
     })?;
     let t = found.templates[i].clone();
-    templates::expand_template(g, &h, &t, &roots)
+    let w = templates::Window::from(a, limit_arg(a)?)?;
+    templates::expand_template(g, &h, &t, &roots, &w)
 }
 
 // ---------------------------------------------------------------- classes

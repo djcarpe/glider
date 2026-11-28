@@ -116,9 +116,9 @@ functions work in any expression as `<extension>.<function>(...)`.
 > the contract; the message is not.
 
 A procedure that answers a piece at a time (`changes.since`, `check.run`,
-`structure.colors`, `classes`, `read`, `templates`, `paths` and `plan`,
-and `vector.stale` and `vector.spaces`) gives the facts a caller needs to
-go on as data, in one shape for all of them. Procedures that answer one
+`structure.colors`, `classes`, `read`, `templates`, `paths`, `plan` and
+`expand`, and `vector.stale` and `vector.spaces`) gives the facts a caller
+needs to go on as data, in one shape for all of them. Procedures that answer one
 row an id or a bounded `top` (`vector.get`, `hashes`, `confirm`,
 `search`, `similar`) end with the same end row, always complete. This is part of the contract; the message beside the table says the
 same in words, but its wording is not, and may change.
@@ -138,10 +138,18 @@ same in words, but its wording is not, and may change.
   | `reason` | `null` when answered; otherwise why not, one of the reasons below |
   | `oldest` | `changes.since` only: the oldest revision the journal answers for, where there is one; `null` otherwise |
   | `watermark` | `changes.since` only: the committed revision the answer is complete up to; `null` otherwise |
+  | `kept` | an answer that read a kept record (a colouring, a dictionary, or the space a `vector.search` or `similar` searched): which keeping of it, 16 hex digits that change whenever it is kept again (the `kept` column of `structure.stored`, `structure.dictionaries` and `vector.spaces`); `null` otherwise |
+  | `revision` | with `kept`: the revision the record reflects (a colouring or dictionary: computed at; a space: recorded complete at, `null` when it is not); for any other answer of `check`, `structure` and `vector` in slices: the committed revision at its first slice; `null` otherwise |
+  | `fresh` | `"fresh"`, `"stale"` or `"unknown"`: with `kept`, whether the database has moved since in a way that matters to the record; for any other answer in slices, `"stale"` once the database has moved since its first slice; `null` where it does not apply (`changes.since`, which has its watermark) |
 
   ```
-  {"answered":true,"complete":false,"next":"node:7:1042","reason":null,"oldest":900,"watermark":1042}
+  {"answered":true,"complete":false,"next":"node:7:1042","reason":null,"oldest":900,"watermark":1042,"kept":null,"revision":null,"fresh":null}
+  {"answered":true,"complete":true,"next":null,"reason":null,"oldest":null,"watermark":null,"kept":"9c0e4b1d22a7f310","revision":1310,"fresh":"stale"}
   ```
+
+  The rows and the end row come from one statement and are true of the
+  same moment: a caller never needs a second statement (or a transaction
+  of its own) to learn whether what it was just given is fresh.
 
 - A call returns at most 10,000 rows, the end row included.
 - An empty answer (`answered: true, complete: true`, the procedure's
@@ -150,7 +158,7 @@ same in words, but its wording is not, and may change.
   in the data. "Cannot answer" is an answer, not an error: it does not fail
   the statement, so inside `BEGIN ... COMMIT` or a `begin()` block it costs
   nothing. A bad argument is still an error.
-- The reasons are a fixed set:
+- The reasons are a fixed set. Most are the journal's:
 
   | reason | the journal cannot answer for the revision because |
   |---|---|
@@ -163,7 +171,14 @@ same in words, but its wording is not, and may change.
   | `ahead` | the revision is past the committed revision (inside an open transaction too, whatever the end of its log) |
   | `restarting` | positions went back (a copy of a later state, another line of history): the journal is forgetting what it holds and answers nothing until it starts again |
 
-  For every reason but `ahead`, rebuild what was derived from a scan of the
+  and two are a kept record's:
+
+  | reason | the question is not answered because |
+  |---|---|
+  | `stale` | `fresh: "require"` was asked and the kept record (or the space searched) is not known to be fresh; `kept`, `revision` and `fresh` say which keeping and how it stands, and the message is the one the error used to carry. Recompute it, or ask with `fresh: "report"` |
+  | `replaced` | the cursor continues a keeping of the record that is gone: it was kept again or dropped since the answer's first slice. Ask again from the start, without `after:` |
+
+  For every journal reason but `ahead`, rebuild what was derived from a scan of the
   graph, then ask from a revision at or above `oldest` (or, without one,
   from the revision `STATS` reports once the journal answers again).
 - **What a cursor is good for.** Pass `next` back as it was given, with
@@ -192,12 +207,31 @@ same in words, but its wording is not, and may change.
     limit of rule D2 for a restored copy (`docs/DERIVED.md`), and
     `since(W)` with W from the source has it too: treat a restored copy as
     a new source.
+  - A cursor into a kept record (`structure.read`, `classes` over a kept
+    colouring, `templates`, `plan` and `expand` given a dictionary) is
+    sealed to the keeping its first slice read. If the record is kept
+    again or dropped before the next slice, the continuation is refused
+    as data (`replaced`), so a reader never gets rows of two keepings as
+    one answer. A write to the graph is not another keeping: the answer
+    goes on and its end row says `fresh: "stale"`.
+  - Every other answer of `check.run`, `structure` and `vector` in slices
+    (`check.run`; `colors`, `classes`, `templates`, `paths`, `plan` and
+    `expand` computed in the call; `vector.stale` and `vector.spaces`)
+    goes on when the database moves between its slices, and says so: its
+    end rows give the committed revision at its first slice as `revision`,
+    and `fresh` turns `"stale"` from the first slice that sees a change
+    (a commit, or a write of the open transaction) and stays so to the
+    end. Its slices may then describe two states; ask again from the start
+    for one. Decided this way rather than refusing, so that a long answer
+    on a database that is always being written still ends.
   - The cursors of `check.run`, `structure` and `vector` are positions in
     one database's records and carry no lineage. Continuing one on
-    another database is misuse: it gives a mix of the two whose end row
-    still says `complete`.
+    another database is misuse: its end row then says `fresh: "stale"`
+    (the state it was sealed to includes the lineage), but its rows are a
+    mix of the two. Two databases without a lineage in the same state
+    cannot be told apart here either.
 - `glider::ext::slices::split(&result)` gives a Rust caller the own rows
-  and the end row read back (`End`); `glider::ext::changes::answer` gives
+  and the end row read back (`End`, with `Freshness`); `glider::ext::changes::answer` gives
   the journal's answer as a value (`Answer::Changes` or `Answer::Cannot`).
 
 **Positions handed out are committed ones.** A watermark, a cursor's
@@ -380,7 +414,7 @@ CREATE EXTENSION changes
 CALL changes.since(revision: 1042)                         ids changed after it, by kind then id
 CALL changes.since(revision: 1042, kinds: ["node"], limit: 1000, after: "node:7")
 CALL changes.status()                                      oldest, why, entries, bytes, cap, revision
-CALL changes.release(below: 1500)                          forget changes at or below a revision
+CALL changes.release(below: 1500)                          forget changes at or below a revision: released, more, oldest
 CALL changes.cap(entries: 100000)                          the most entries it holds (default 1,000,000)
 ```
 
@@ -416,7 +450,11 @@ reason and `oldest`, the oldest revision it answers for; not an error):
 rebuild from a scan of the graph, then carry on from that revision. It
 never returns a partial list as if it were whole. To set the
 cap from the start, run `CALL changes.cap(entries: N)` in the same
-`BEGIN ... COMMIT` as `CREATE EXTENSION changes`.
+`BEGIN ... COMMIT` as `CREATE EXTENSION changes`. `release` answers one
+row: `released` (entries forgotten by this call), `more` (true when
+`limit:` stopped it with entries left: call it again with the same
+arguments) and `oldest` (the oldest revision the journal answers for now,
+null when that is a position of the open transaction).
 
 **From another extension** (`glider::ext::changes`): `changed(g, since,
 Kind::Node, &ids)` says which of the ids changed, `changed_any(g, since,
@@ -610,11 +648,14 @@ station of the design by the element it belongs to
 **Kept colourings.** `store: "<name>"` keeps a colouring in the extension's
 keyspace with the revision it was computed at, its arguments and the
 version of the code that computed it (`CODE`, `structure-colors/1`).
-`structure.read(name:)` reads it back in slices and says whether the
-database has moved since; with `fresh: "require"` a moved database is an
-error (`classes(by: "colors", colors:)` takes `fresh:` too).
-`structure.stored()` lists them (`name, revision, fresh, depth, stable,
-nodes, colors, code, args`), `structure.drop(name:)` forgets one. Only the
+`structure.read(name:)` reads it back in slices and says, in its end row,
+which keeping it read (`kept`), the revision it was computed at and
+whether the database has moved since (`fresh`); with `fresh: "require"` a
+moved database refuses the read as data (reason `stale`), and a cursor
+continues only the keeping it was issued for (`classes(by: "colors",
+colors:)` does the same). `structure.stored()` lists them (`name,
+revision, fresh, depth, stable, nodes, colors, code, args, kept`),
+`structure.drop(name:)` forgets one. Only the
 extension's own writes do not count as a move, so keeping or dropping one
 colouring leaves the others fresh; a write to any node, edge, index or other
 extension makes them all stale, whether or not it touched what they
@@ -709,7 +750,13 @@ instance of template ..."). Rows are `kind` (`node` or `edge`), `id`,
 `labels`, `type`, `from`, `to`, `props` (a list of `[key, value]`) and
 `root`. Without `dictionary:` the templates are found again with the same
 arguments as `templates`; with it, they are the kept dictionary's. At most
-1,000 roots a call.
+1,000 roots a call. It answers in slices (`limit:`, then `after:` set to
+the end row's `next`): the rows of each instance in the order of `root:`,
+a slice holding whole instances unless one instance alone has more rows
+than the slice takes, and every row names its root. The slices together
+are exactly one call's rows for all the roots; the first slice checks
+every root, so an answer that would be refused is refused there. A
+chain's expansion is sliced the same way.
 
 **Deviations.** A station that differs from its design (a tool missing,
 an element more) has another shape, so it is never an instance of the
@@ -852,8 +899,11 @@ share one dictionary given to a model once. An occurrence is written as a
 use only when it agrees with the definition in everything the definition
 says, including the handles of the nodes it refers to, so a stale
 dictionary costs uses, never truth. `structure.dictionaries()` lists them (`name,
-revision, fresh, hash, templates, patterns, bytes, tokens, code, args`);
-`fresh: "require"` refuses a stale one; `structure.drop(dictionary:)`
+revision, fresh, hash, templates, patterns, bytes, tokens, code, args,
+stored_bytes, kept`); every call that reads one (`templates`, `plan` and
+`expand` with `dictionary:`) says which keeping and whether it is fresh in
+its end row, as a colouring's read does; `fresh: "require"` refuses a
+stale one, as data; `structure.drop(dictionary:)`
 forgets one; `stored_bytes` counts every record kept for one. Freshness
 works as for colourings: with the `changes` journal installed, a
 dictionary is stale only when a node or an edge changed since; without it,
@@ -925,7 +975,14 @@ Every answer but those of `create`, `put`, `delete`, `drop` and
 `complete` ends with the end row ("Answers in slices", above): `stale`
 and `spaces` (`limit:`, `after:` set to the end row's `next`) in slices;
 `get`, `hashes` and `confirm` (at most 9,999 ids a call) and `search` and
-`similar` (`top:` at most 9,999) whole.
+`similar` (`top:` at most 9,999) whole. The end row of `search` and
+`similar` says which keeping of the space was searched (`kept`, also a
+column of `vector.spaces`), the revision it is recorded complete at, and
+`fresh`: `"fresh"` when it is current (`yes`) or a count found every
+vector fresh, `"stale"` when a count found a stale or missing vector,
+`"unknown"` otherwise (`undetermined` or `unknown` without a count, or a
+count that found only unknown vectors). `fresh: "require"` refuses as data
+(reason `stale`).
 
 **A space** is made once with everything that decides whether two vectors
 may be compared and where they came from: `dims`, `metric` (`cosine`,
@@ -981,9 +1038,9 @@ this space is not established until you ask `vector.stale`, a search
 with `counts: true`, or `vector.complete`), or `unknown` (not recorded
 complete since it last lost a vector). It never reads the journal. `counts: true` counts the
 stale, missing (a node of the space's labels without one) and unknown
-vectors and puts them in the message; `fresh: "require"` is an error
+vectors and puts them in the message; `fresh: "require"` refuses the search
 unless the space is fresh, using the record when it can and counting
-when it has to (the message says which). Only `CALL
+when it has to (the message says which): refused as data, not an error. Only `CALL
 vector.complete(space: "text")` records a space complete: it counts and,
 if everything is fresh, writes that down, so later searches can say `yes`
 without counting; otherwise it reports what stands in the way and writes

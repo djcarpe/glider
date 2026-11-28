@@ -1686,7 +1686,26 @@ fn release_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     } else {
         "the journal answers for the revisions this transaction commits at and later".to_string()
     };
-    let mut out = QueryResult::message(if left {
+    // What a caller acts on, as data: how many entries went, whether
+    // more are left to release (call again with the same arguments), and
+    // the floor when it is a revision (null when it is a position of the
+    // open transaction).
+    let mut out = QueryResult::table(
+        ["released", "more", "oldest"]
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+        vec![vec![
+            Value::Int(gone as i64),
+            Value::Bool(left),
+            if s.floor <= g.revision() {
+                Value::Int(s.floor as i64)
+            } else {
+                Value::Null
+            },
+        ]],
+    );
+    out.message = Some(if left {
         format!(
             "released {gone} entries; {answers}; more: CALL changes.release(below: {below}) again to forget the rest"
         )

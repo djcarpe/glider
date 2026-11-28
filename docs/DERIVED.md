@@ -261,9 +261,9 @@ What is true now:
   floor where there is one; it does not fail the statement, so a block
   survives it (`cannot_answer_is_data_with_a_reason_and_never_an_empty_answer`).
   A journal that does not decode is still an error (a fault, which
-  `check.run` names), as is a bad argument. No other procedure here has a
-  question it may be unable to answer: `fresh: "require"` on a stale kept
-  record stays an error, because D4 makes it one at the caller's request.
+  `check.run` names), as is a bad argument. `fresh: "require"` on a stale
+  kept record stayed an error here; G19 made it data (reason `stale`,
+  "What a caller acts on is data", below).
 - **Staleness inside an open transaction sees its pending changes.**
   Decided (with the coordinator): a vector whose node the transaction just
   rewrote is stale to that transaction, so `vector`'s judgement reads the
@@ -430,6 +430,122 @@ What is true now:
   51-53 ms in 31 calls after. That is about 5%: one more call (a slice
   is 9,999 rows, not 10,000) and the end row. The committed read costs
   nothing.
+
+## What a caller acts on is data (*built*)
+
+*Built (G19). Shown by `tests/kept_records.rs`; the contract is in
+`docs/EXTENSIONS.md`, "Answers in slices".*
+
+The first binding rebuilt on G18's end row showed three places where the
+engine still left a caller to guess. A kept record's freshness was only
+in a message, so the binding asked a second statement for it inside a
+transaction of its own, and under thirty concurrent readers of one handle
+that transaction cost two minutes and twenty failures where the reads
+alone took milliseconds. A cursor into a kept colouring was sealed to the
+question but not to the keeping, so a colouring kept again between two
+slices gave a reader rows of both and an end row saying complete. And
+`structure.expand` answered in one piece.
+
+What is true now:
+
+- **The end row says what an answer is true of (D4).** Three fields
+  follow `watermark`, for every procedure, null where they do not apply:
+  `kept` (which keeping of a kept record was read: a 64-bit digest of the
+  record's kind, name and metadata record exactly as stored, which holds
+  the position it was kept at, as 16 hex digits; keeping it again, even
+  with the same content, gives another), `revision` and `fresh`
+  (`fresh`, `stale`, `unknown`). Every read of a kept record fills them
+  from the same statement as its rows: `structure.read`, `classes` over a
+  kept colouring, `templates`, `plan` and `expand` given a dictionary, and
+  `vector.search` and `similar` for the space searched. The listings
+  (`structure.stored`, `structure.dictionaries`, `vector.spaces`) gained a
+  `kept` column, so a caller can match a read against a listing; their
+  per-record `fresh` was already data (decided: no end row added to
+  `stored` and `dictionaries`, whose rows are the records and whose shape
+  callers read today). For a colouring or dictionary, `fresh` is
+  `is_fresh` as before (two-valued: without the journal any write but the
+  extension's own makes it stale, the documented rule, so it is never
+  `unknown`). For a space it is `fresh` when the record says current
+  (`yes`) or a count in the call found every vector fresh, `stale` when a
+  count found a stale or missing vector, `unknown` otherwise; its
+  `revision` is the revision the space was recorded complete at.
+- **`fresh: "require"` refuses as data (changed from G18).** The refusal
+  is the cannot-answer shape with a new reason, `stale`, and `kept`,
+  `revision` and `fresh` filled; its message is the error's text, word for
+  word. It no longer aborts a binding's transaction. The check is made by
+  the extension's dispatcher before the procedure runs (`structure`) or
+  in `search_result` (`vector`); the old error paths stay as a guard.
+- **A cursor into a kept record is sealed to its keeping.** A cursor is
+  now `<position>@<question>-<k|f><state>-<revision>`. For a kept record
+  `k` and the keeping's digest: a continuation finding the record kept
+  again or dropped is refused as data with the reason `replaced`, before
+  any row is read. A write to the graph is not another keeping: the
+  answer goes on and says `fresh: "stale"`. The residual: a keeping made
+  by a transaction that then rolled back, and another kept at the same
+  log position with the same metadata, have one digest; a cursor taken
+  inside the first, continued in the second, is not caught (it read data
+  that was never committed).
+- **Answers in slices that are not about a kept record go on, and say
+  that the database moved (decided).** `check.run`, the `structure`
+  procedures computing in the call (`colors`, `classes`, `templates`,
+  `paths`, `plan`, `expand`) and `vector.stale` and `vector.spaces` seal
+  their cursor (`f`) to a digest of the state their first slice read: the
+  committed revision, the end of the log (so the open transaction's own
+  writes count; only the digest leaves the database, never the position)
+  and the lineage. Every slice's end row gives the committed revision at
+  the first slice as `revision`, and `fresh` is `stale` from the first
+  slice that sees another state to the last. Refusing instead would make
+  a long answer on a database that is always written never end; a caller
+  that needs one state asks again from the start. A cursor continued on
+  another database now says `stale` as well (the lineage is in the
+  digest), though its rows are still a mix (limit F above): two databases
+  without a lineage in the same state still cannot be told apart.
+  `changes.since` keeps its own rule (its watermark), and its new fields
+  are null.
+- **`structure.expand` answers in slices (D6).** Positions are
+  `<root index>:<row>` (a chain: a row offset). A slice holds whole
+  instances unless one alone has more rows than the slice takes; every
+  row names its root, so a slice split inside an instance is still right
+  on its own. The first slice checks every root, as one call for all of
+  them does, so an answer that would be refused is refused at its first
+  slice; later slices walk only the roots they give. Its message counts
+  the instances, nodes, edges and slot values of the slice (the same
+  words; for one slice, the same numbers as before).
+- **`changes.release` answers a row**: `released`, `more` (entries left
+  at or below the floor, because `limit:` stopped it) and `oldest` (null
+  when the floor is a position of the open transaction). Its message is
+  unchanged.
+- **Facts stated only in a message, procedure by procedure** (each now
+  data, or why no caller needs it):
+  - `changes.since`: everything was data since G18. `changes.status`: data.
+    `changes.release`: how much, whether more, the floor: now data.
+    `changes.cap`: entries forgotten (no caller acts on it) and the floor
+    (`changes.status` gives it as data).
+  - `check.run`: counts and partial positions were data (summary rows,
+    end row); whether the database moved during it: now data.
+  - `structure.colors`: whether `depth: "stable"` stopped at the cap is in
+    the message; `summary: true` gives the counts per depth, from which it
+    follows (stable when the last two counts are equal), and a kept
+    colouring lists `stable`. Whether the database moved: now data.
+    `classes`: counts of nodes and classes in the message are summaries
+    of the rows. `read`, `classes` over a kept colouring: revision and
+    freshness now data. `stored`, `dictionaries`: data; `kept` added.
+    `drop`: how many records went (no caller acts on it).
+  - `templates`, `paths`, `plan`: counts and savings are in the rows; a
+    kept dictionary's revision and freshness, said in `plan`'s message:
+    now data in every call that reads one. `expand`: slices now data.
+  - `vector.search`, `similar`: whether the space is current, and the
+    counts with `counts: true`, were only in the message: the standing is
+    now `fresh` and `revision` in the end row; the counts are data in
+    `vector.spaces(counts: true)` and `vector.complete`. `vector.complete`
+    already answered a row (`complete` and the counts); the revision it
+    recorded at is `current_since` in `vector.spaces`. `put`, `delete`,
+    `drop`: how many (the caller gave them). `get`, `hashes`, `confirm`,
+    `stale`, `spaces`: data.
+- **One shape.** The fields are added for every procedure in the same
+  order with nulls; `End::parse` requires all nine. Messages keep their
+  wording, except that `expand`'s and a chain's may now end with the
+  `; more:` clause every sliced message has.
 
 ## Budgets for procedures
 
@@ -1613,3 +1729,4 @@ tests, and adds its section to `docs/EXTENSIONS.md` and its numbers to
 | G16 | `context`: compact form, dictionaries, expansion, version | G8, G15 |
 | G17 | an approximate vector index, if G14 calls for one | G14 |
 | G18 | committed watermarks; one shape, as data, for answers in slices (*built*) | G5, G6, G8 |
+| G19 | what a caller acts on is data; cursors sealed to a keeping; `expand` in slices (*built*) | G18 |
