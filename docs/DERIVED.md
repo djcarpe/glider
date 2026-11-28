@@ -261,8 +261,16 @@ What is true now:
   see: a refusal that was an error is now a result whose message is the
   error's text.
 - **Cost.** The committed read is the same tree walk at another root; the
-  end row is one row and one null a data row. `since` and `check.run` do
-  no more work (measured below).
+  end row is one row and one null a data row (rows are built with room for
+  it). `since` and `check.run` look at the same records as before.
+  Measured with `mfg-bench --only check,changes` on the 100k-node
+  manufacturing graph in memory, the build before and after alternated
+  four times on a busy machine: `since` for the last commit 7.7-13 ms
+  before and 7.9-9.8 ms after; a whole pass of 300,667 entries in 31
+  slices 43-72 ms before (median 47) and 51-63 ms after (median 53), the
+  difference within the run-to-run spread but pointing one way, about
+  0.2 ms a slice of 10,000 rows; `check.run()` 1.20-1.23 s before and
+  1.21-1.32 s after.
 
 ## Budgets for procedures
 

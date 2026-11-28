@@ -1389,12 +1389,15 @@ fn since_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let rows = list
         .iter()
         .map(|e| {
-            vec![
+            // Room for the `slice` column, so adding it moves nothing.
+            let mut row = Vec::with_capacity(5);
+            row.extend([
                 Value::Int(e.revision as i64),
                 Value::Text(e.kind.name().into()),
                 Value::Int(e.id as i64),
                 Value::Text(e.change.name().into()),
-            ]
+            ]);
+            row
         })
         .collect();
     let mut msg = format!("{} changes after revision {r}", list.len());

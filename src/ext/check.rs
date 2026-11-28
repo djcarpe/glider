@@ -353,13 +353,16 @@ impl Run<'_> {
     }
 
     fn row(&mut self, severity: &str, kind: &str, id: String, detail: String) {
-        self.rows.push(vec![
+        // Room for the `slice` column, so adding it moves nothing.
+        let mut row = Vec::with_capacity(6);
+        row.extend([
             Value::Text(CHECKS[self.check].into()),
             Value::Text(severity.into()),
             Value::Text(kind.into()),
             Value::Text(id),
             Value::Text(detail),
         ]);
+        self.rows.push(row);
     }
 
     fn fault(&mut self, kind: &str, id: String, detail: String) {
