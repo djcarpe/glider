@@ -217,8 +217,8 @@ What is true now:
   an id the cursor has passed is then listed by the next question from the
   watermark, where before a caller taking the last slice's revision lost
   it (`the_watermark_of_an_answer_in_slices_is_its_first_slices`). The
-  `kind:id` cursor the message gives is still read, with the watermark of
-  the slice that reads it, as before.
+  message gives the same cursor (since the review's second pass; a bare
+  `kind:id` is refused).
 - **Every other place, with a transaction open and pending, then rolled
   back, then overtaken by later commits**
   (`no_position_handed_out_is_past_the_committed_revision_through_a_rollback`):
@@ -321,31 +321,49 @@ What is true now:
   and `a_cursor_from_another_database_is_answered_as_complete`
   (`tests/review_g18.rs`, both failed before) and
   `a_cursor_is_honoured_only_by_its_own_lineage_at_or_past_its_watermark`.
-  Limits: a database without a lineage (a memory graph without a log, an
-  image loaded with `from_bytes`) neither stamps nor checks one, so two of
-  them are told apart only by the watermark; and because a file and a
-  memory graph have different lineages, the end row's `next` is the one
-  value of an answer that differs between the tiers (as `STATS`'s
-  `generation` does), where D7 otherwise holds byte for byte.
+  Second pass (findings A, C, E). The message's cursor was still
+  `kind:id`, and a slice continued from it took the revision of the slice
+  reading it as its watermark: a change committed between slices to an id
+  already passed was left out of an answer called complete, in the
+  message and the end row. The message now gives the whole cursor (the
+  value changed, not the sentence), and a bare `kind:id` is misuse, an
+  error saying to pass back the cursor as given; no answer continued from
+  a cursor claims to be complete past its first slice's revision. A
+  cursor naming a lineage, given to a database without one, is misuse
+  too. `changes.release(below:)` is clamped to the committed revision
+  (it was the log's end), so its message never names a position of the
+  open transaction, and `changes.cap` says so in words when its floor is
+  one; `vector.put` no longer prints its own position. Shown by the
+  reviewer's `the_message_cursor_ends_with_a_complete_up_to_that_omits_a_committed_change`,
+  `a_cursor_with_a_lineage_on_a_database_without_one_is_answered_as_complete`
+  and `release_inside_an_open_transaction_names_a_position_that_is_no_revision`
+  (`tests/review_g18.rs`, which failed before and pass now). The other
+  sliced procedures' message cursors are their end rows' `next` and read
+  no "now".
+
+  **What a cursor is good for** (also in `docs/EXTENSIONS.md`, where a
+  caller reads it). Only the database that issued it, at or past the
+  revision it carries; `changes.since` checks both. The limits, by
+  design: two databases without a lineage (memory graphs without a log,
+  `from_bytes` images) cannot be told apart, so a cursor from one
+  continued on another past its watermark is not caught (B); a copy of
+  the same lineage written differently from its source and moved past the
+  watermark passes both checks (D), the limit D2 states for a restored
+  copy, which `since(W)` has without any cursor; the cursors of
+  `check.run`, `structure` and `vector` are positions in one database's
+  records and carry no lineage, so continuing one on another database
+  gives a mixed set that the end row calls complete (F): misuse,
+  documented as such. Because a file and a memory graph have different
+  lineages, the end row's `next` is the one value of an answer that
+  differs between the tiers (as `STATS`'s `generation` does).
 
   Every other place a caller's position is adjusted rather than refused,
-  and why it stays: `changes.release(below:)` past the database is
-  lowered to the log's end, which forgets no more than was asked and only
-  leaves the journal answering for positions it does hold; `limit:`
-  everywhere is lowered to the most a call returns, which is not a
-  position, and the end row says more follows; a `kind:id` cursor without
-  a watermark (the form the message gives, which the binding in use reads)
-  takes the committed revision of the slice reading it, the behaviour
-  before this slice, and a caller that needs a watermark across commits
-  takes `next` from the end row. `check.run`'s and `structure`'s cursors
-  are positions in this database's records and carry no lineage: their
-  slices already make a report about "a mix of states" when the database
-  changes between them (documented), they hand out no watermark that a
-  consumer trusts afterwards, and putting a lineage in them would make
-  `check.run`'s rows (the partial summary's `id`) differ between tiers.
-  `vector`'s cursors likewise: `stale` is a to-do list, and only
-  `vector.complete`'s full count records a space complete. No other
-  procedure takes a position from a caller.
+  and why it stays: `changes.release(below:)` past the committed revision
+  is lowered to it, which forgets no more than was asked and only leaves
+  the journal answering for positions it holds; `limit:` everywhere is
+  lowered to the most a call returns, which is not a position, and the
+  end row says more follows. No other procedure takes a position from a
+  caller.
 - **States the review did not reach.** A block the engine rolls back
   itself when a memory graph outgrows its limit, with questions while it
   grows to the limit (the committed readers in use there), once it is
@@ -720,8 +738,8 @@ What is true now, and what this slice decided where the plan was open:
   than the cap. A `put` at or below the floor is not consulted and not
   checked.
 - **Bounds (D6).** `since` returns at most 9,999 rows and the end row a
-  call, continued with `after:` (the end row's `next`; the message gives
-  the `kind:id` form); `release` and `cap` forget 4,096
+  call, continued with `after:` (the end row's `next`, which the message
+  gives too); `release` and `cap` forget 4,096
   entries a write. Every loop passes through `step(n)` in
   `src/ext/changes.rs`, the one place G2 is to count. A write reads the
   state (one lookup) and writes one record; deleting or recreating a node

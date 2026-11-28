@@ -1982,11 +1982,11 @@ fn put_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         });
     }
     let done = put(g, &s, &items)?;
+    // No position: the write's own is the open transaction's until its
+    // statement commits.
     let mut r = QueryResult::message(format!(
-        "{} vectors written in space '{}' at position {}",
-        done.written,
-        s.name,
-        g.log_end()
+        "{} vectors written in space '{}'",
+        done.written, s.name
     ));
     r.touched = done.written as usize;
     Ok(r)

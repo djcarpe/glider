@@ -166,6 +166,25 @@ same in words, but its wording is not, and may change.
   For every reason but `ahead`, rebuild what was derived from a scan of the
   graph, then ask from a revision at or above `oldest` (or, without one,
   from the revision `STATS` reports once the journal answers again).
+- **What a cursor is good for.** Pass `next` back as it was given, with
+  the same other arguments, to the database that gave it.
+  - A cursor is good only on the database that issued it, at or past the
+    revision it carries. `changes.since` checks both: a database behind
+    the cursor's watermark answers `ahead`; a database of another
+    lineage, or one without a lineage given a cursor that names one,
+    refuses it as an error.
+  - Two databases without a lineage (memory graphs without a log, images
+    loaded with `from_bytes`) cannot be told apart: a cursor from one,
+    continued on another that is past its watermark, is not caught.
+  - A copy of the same lineage written differently from its source and
+    moved past the cursor's watermark passes both checks. This is the
+    limit of rule D2 for a restored copy (`docs/DERIVED.md`), and
+    `since(W)` with W from the source has it too: treat a restored copy as
+    a new source.
+  - The cursors of `check.run`, `structure` and `vector` are positions in
+    one database's records and carry no lineage. Continuing one on
+    another database is misuse: it gives a mix of the two whose end row
+    still says `complete`.
 - `glider::ext::slices::split(&result)` gives a Rust caller the own rows
   and the end row read back (`End`); `glider::ext::changes::answer` gives
   the journal's answer as a value (`Answer::Changes` or `Answer::Cannot`).
@@ -362,10 +381,9 @@ graph holds now) or `drop` (it is gone). An id appears once per kind, with
 its latest change; old values are not kept. Rows come by kind (node,
 edge, adjacency), then id; at most 9,999 and the end row a call (`limit:`
 lowers it). The end row's `next` is the `after:` to continue with
-(`kind:id:watermark:lineage`; pass it back unchanged, to the same
-database: a database behind its watermark answers `ahead`, one of another
-lineage refuses it as an error; the `kind:id` the message gives is
-accepted too), and
+(`kind:id:watermark:lineage`, the same cursor the message gives; pass it
+back unchanged, to the same database: see "What a cursor is good for"; a
+bare `kind:id` is refused as an error), and
 its `watermark` is the committed revision the whole answer is complete up
 to: that of the answer's first slice, so a change committed between two
 slices to an id already passed is listed by the next question from it.

@@ -259,23 +259,23 @@ fn the_watermark_of_an_answer_in_slices_is_its_first_slices() {
             .any(|r| int(&r[2]) == passed && r[1] == Value::Text("node".into())),
         "the change between the slices is listed from the watermark: {rows:?}"
     );
-    // The cursor the message gives (kind:id) is still read.
+    // The message gives the whole cursor, the end row's next; a bare
+    // kind:id, which no call gives any more, is misuse.
     let r = q(
         &mut g,
         &format!("CALL changes.since(revision: {r0}, limit: 3)"),
     );
     let msg = r.message.clone().unwrap();
     let cursor = msg.split("after: '").nth(1).unwrap().trim_end_matches('\'');
-    assert!(
-        !cursor.contains(&format!(":{first_rev}")),
-        "the message is as before: {msg}"
-    );
-    let (rows, end) = since(
+    assert_eq!(Some(Value::Text(cursor.into())), split(&r).1.next, "{msg}");
+    let bare: String = cursor.split(':').take(2).collect::<Vec<_>>().join(":");
+    let e = query::execute(
         &mut g,
-        &format!("revision: {r0}, limit: 3, after: '{cursor}'"),
-    );
-    assert_eq!(rows.len(), 3);
-    assert!(end.answered());
+        &format!("CALL changes.since(revision: {r0}, after: '{bare}')"),
+    )
+    .err()
+    .expect("a bare kind:id is refused");
+    assert!(e.to_string().contains("as it was given"), "{e}");
 }
 
 /// "Cannot answer" is data, with a reason from the fixed set and the

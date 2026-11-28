@@ -226,7 +226,9 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Where a slice that ended at this entry continues, for `after:`.
+    /// `kind:id`: where a slice of the Rust [`since`] that ended at this
+    /// entry continues. Not a cursor for `CALL changes.since`, which takes
+    /// the whole of [`After::text`] (its watermark and lineage too).
     pub fn cursor(&self) -> String {
         format!("{}:{}", self.kind.name(), self.id)
     }
@@ -863,15 +865,17 @@ pub fn changed_any(g: &Graph, since: u64, kind: Kind) -> Option<bool> {
 /// is complete up to, and the lineage ([`Graph::generation`]) of the
 /// database that issued it. Written `kind:id:watermark:lineage` (the
 /// lineage as 32 hex digits, left out when the database has none: a memory
-/// graph without a log, an image loaded with `from_bytes`). `kind:id` (the
-/// form the message gives) and `kind:id:watermark` are read too; without a
-/// watermark it is the committed revision of the slice that reads it.
+/// graph without a log, an image loaded with `from_bytes`); the message
+/// gives it too. `kind:id:watermark` is read; a bare `kind:id` parses, but
+/// `CALL changes.since` refuses it (it would take the watermark of the
+/// slice reading it), and only the Rust [`since`] continues from one.
 ///
 /// A cursor is honoured only by a database at or past its watermark (one
 /// behind it answers `ahead`: it is an earlier state, or another line, and
 /// the slices before may hold changes it never had) and of its lineage
-/// (another lineage is misuse, an error: no revision of that database can
-/// continue an answer begun on another). A watermark below the revision
+/// (another lineage, or a database without one given a cursor that names
+/// one, is misuse, an error: no revision of that database can continue an
+/// answer begun on another). A watermark below the revision
 /// asked about is misuse too: no slice ever gives one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct After {
@@ -981,20 +985,10 @@ fn answer_text(
     let oldest = View::Committed.state(g).map(|s| s.floor).unwrap_or(0);
     let lineage = g.generation();
     if let Some(a) = after {
-        if let Some(l) = a.lineage {
-            if lineage != [0; 16] && l != lineage {
-                return Err(Error::Msg(format!(
-                    "after: '{}' continues an answer begun on another database (lineage {}; this one is {}); ask this database from the start, without after:",
-                    a.text(),
-                    hex(&l),
-                    hex(&lineage)
-                )));
-            }
-        }
         if let Some(w) = a.watermark {
             if w < since {
                 return Err(Error::Msg(format!(
-                    "after: '{}' carries a watermark below revision {since}, which no slice gives; pass back the end row's next unchanged",
+                    "after: '{}' carries a watermark below revision {since}, which no slice gives; pass back the cursor as it was given",
                     a.text()
                 )));
             }
@@ -1008,6 +1002,18 @@ fn answer_text(
                         "the change journal cannot continue this answer: its first slice was taken at revision {w} and this database is at {now}, an earlier state or another line of history, which may not have had what those slices listed. Ask this database from the start, without after:"
                     )),
                 ));
+            }
+        }
+        // A cursor that names a lineage came from a database that has
+        // one: this one must be it.
+        if let Some(l) = a.lineage {
+            if l != lineage {
+                return Err(Error::Msg(format!(
+                    "after: '{}' continues an answer begun on another database (lineage {}; this one is {}); ask this database from the start, without after:",
+                    a.text(),
+                    hex(&l),
+                    hex(&lineage)
+                )));
             }
         }
     }
@@ -1452,11 +1458,20 @@ fn after_arg(a: &Args) -> Result<Option<After>> {
     let Some(s) = a.str("after") else {
         return Ok(None);
     };
-    After::parse(&s).map(Some).ok_or_else(|| {
+    let a = After::parse(&s).ok_or_else(|| {
         Error::Msg(format!(
-            "after: '{s}' is not a position; pass back the one the previous call's message gave (kind:id)"
+            "after: '{s}' is not a position; pass back the cursor the previous call gave, as it was given"
         ))
-    })
+    })?;
+    // A cursor without its watermark would take the watermark of the slice
+    // reading it, and a change committed between slices to an id already
+    // passed would be left out of an answer called complete.
+    if a.watermark.is_none() {
+        return Err(Error::Msg(format!(
+            "after: '{s}' lacks the watermark of the answer's first slice; pass back the cursor the previous call gave (in its message or its end row's next), as it was given"
+        )));
+    }
+    Ok(Some(a))
 }
 
 fn since_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
@@ -1499,9 +1514,9 @@ fn since_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         .collect();
     let mut msg = format!("{} changes after revision {r}", list.len());
     match (next, list.last()) {
-        (Some(_), Some(last)) => msg.push_str(&format!(
+        (Some(n), Some(_)) => msg.push_str(&format!(
             "; more: CALL changes.since again with the same revision and after: '{}'",
-            last.cursor()
+            n.text()
         )),
         _ => msg.push_str(&format!(", complete up to revision {watermark}")),
     }
@@ -1564,7 +1579,11 @@ fn status_proc(g: &mut Graph) -> Result<QueryResult> {
 }
 
 fn release_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
-    let below = revision_arg(a, "below", "release")?.min(g.log_end());
+    // Clamped to the committed revision: the floor never names a position
+    // of the open transaction, so what the message says holds after a
+    // commit and, being lower then than the floor restored, after a
+    // rollback too.
+    let below = revision_arg(a, "below", "release")?.min(g.revision());
     let limit = match a.get("limit") {
         None | Some(Value::Null) => u64::MAX,
         Some(Value::Int(i)) if *i >= 1 => *i as u64,
@@ -1656,10 +1675,18 @@ fn cap_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         return Ok(out);
     }
     let gone = trim_now(g, &mut s, cap)?;
-    let mut out = QueryResult::message(format!(
-        "the journal holds at most {cap} entries; {gone} forgotten, it answers for revision {} and later",
-        s.floor
-    ));
+    let mut out = QueryResult::message(if s.floor <= g.revision() {
+        format!(
+            "the journal holds at most {cap} entries; {gone} forgotten, it answers for revision {} and later",
+            s.floor
+        )
+    } else {
+        // The cap forgot changes of the open transaction: the floor is one
+        // of its positions, not a revision.
+        format!(
+            "the journal holds at most {cap} entries; {gone} forgotten, it answers for the revisions this transaction commits at and later"
+        )
+    });
     out.touched = 1 + gone as usize;
     Ok(out)
 }
