@@ -148,6 +148,16 @@ fn core(g: &Graph, runs: usize) {
                 &mut || algo::pagerank(&proj, 0.85, 20, 0.0).scores.get(0),
             ),
         );
+        if std::env::var("AA").is_ok() {
+            report(
+                "proj A/A",
+                race(
+                    runs,
+                    &mut || old_pagerank(&proj, 0.85, 20).get(0),
+                    &mut || old_pagerank(&proj, 0.85, 20).get(0),
+                ),
+            );
+        }
     }
     if std::env::var("AA").is_ok() {
         // the old code against itself: how much the order of the race says
@@ -177,6 +187,90 @@ fn core(g: &Graph, runs: usize) {
             algo::components(&both).1 as f64
         }),
     );
+    // bfs, components and k-core through the projection a CALL uses
+    let pboth = g.projection(Dir::Both, None, None, glider::graph::Tier::Mem);
+    report(
+        "bfs proj",
+        race(runs, &mut || old_bfs(&pboth, 0) as f64, &mut || {
+            let mut n = 0;
+            algo::bfs_each(&pboth, 0, None, &mut |_| {
+                n += 1;
+                true
+            });
+            n as f64
+        }),
+    );
+    report(
+        "components proj",
+        race(runs, &mut || old_components(&pboth) as f64, &mut || {
+            algo::components(&pboth).1 as f64
+        }),
+    );
+    report(
+        "kcore proj",
+        race(
+            runs,
+            &mut || old_core_numbers(&pboth).get(7) as f64,
+            &mut || algo::core_numbers(&pboth).get(7) as f64,
+        ),
+    );
+}
+
+fn old_core_numbers<A: Adjacency + ?Sized>(a: &A) -> StateVec<u64> {
+    let n = a.len();
+    let mut deg = StateVec::new(n, 0u64);
+    let mut max_deg = 0usize;
+    for v in 0..n {
+        let d = a.degree(v);
+        deg.set(v, d as u64);
+        max_deg = max_deg.max(d);
+    }
+    let mut bin = vec![0usize; max_deg + 2];
+    for v in 0..n {
+        bin[deg.get(v) as usize] += 1;
+    }
+    let mut start = 0usize;
+    for b in bin.iter_mut() {
+        let c = *b;
+        *b = start;
+        start += c;
+    }
+    let mut pos = StateVec::new(n, 0u64);
+    let mut vert = StateVec::new(n, 0u64);
+    for v in 0..n {
+        let d = deg.get(v) as usize;
+        pos.set(v, bin[d] as u64);
+        vert.set(bin[d], v as u64);
+        bin[d] += 1;
+    }
+    for d in (1..bin.len()).rev() {
+        bin[d] = bin[d - 1];
+    }
+    bin[0] = 0;
+    for i in 0..n {
+        let v = vert.get(i) as usize;
+        let mut seen = a.targets(v);
+        seen.sort_unstable();
+        seen.dedup();
+        for u in seen {
+            let (du, dv) = (deg.get(u), deg.get(v));
+            if du > dv {
+                let du = du as usize;
+                let pu = pos.get(u) as usize;
+                let pw = bin[du];
+                let w = vert.get(pw) as usize;
+                if u != w {
+                    pos.set(u, pw as u64);
+                    pos.set(w, pu as u64);
+                    vert.set(pu, w as u64);
+                    vert.set(pw, u as u64);
+                }
+                bin[du] += 1;
+                deg.set(u, du as u64 - 1);
+            }
+        }
+    }
+    deg
 }
 
 // The algorithms as they were before they counted steps, for `CORE=1`.
