@@ -10,7 +10,21 @@ use glider::query::{self, QueryResult};
 use glider::value::Value;
 
 fn q(g: &mut Graph, src: &str) -> QueryResult {
-    query::execute(g, src).unwrap_or_else(|e| panic!("{src}: {e}"))
+    own(query::execute(g, src).unwrap_or_else(|e| panic!("{src}: {e}")))
+}
+
+/// A result without the end row and `slice` column of an answer in slices
+/// (docs/EXTENSIONS.md, "Answers in slices"), which says as data what the
+/// message says of a next slice.
+fn own(mut r: QueryResult) -> QueryResult {
+    if let Some((rows, end)) = glider::ext::slices::split(&r) {
+        let more = r.message.as_deref().is_some_and(|m| m.contains("; more"));
+        assert_eq!(end.next.is_some(), more, "{:?}", r.message);
+        assert!(end.answered());
+        r.rows = rows;
+        r.columns.pop();
+    }
+    r
 }
 
 fn qp(g: &mut Graph, src: &str, params: &[(&str, Value)]) -> QueryResult {
@@ -18,7 +32,7 @@ fn qp(g: &mut Graph, src: &str, params: &[(&str, Value)]) -> QueryResult {
         .iter()
         .map(|(k, v)| (k.to_string(), v.clone()))
         .collect();
-    query::execute_with(g, src, &p).unwrap_or_else(|e| panic!("{src}: {e}"))
+    own(query::execute_with(g, src, &p).unwrap_or_else(|e| panic!("{src}: {e}")))
 }
 
 fn vlist(v: &[f64]) -> Value {
@@ -61,13 +75,22 @@ fn check_findings(g: &Graph) -> Vec<(String, String, String)> {
 fn similar_refuses_spaces_that_differ_only_in_config() {
     let mut g = Graph::memory();
     q(&mut g, "CREATE EXTENSION vector");
-    q(&mut g, "CALL vector.create(space: 'a', dims: 2, algorithm: 'node2vec', config: 'seed=1')");
-    q(&mut g, "CALL vector.create(space: 'b', dims: 2, algorithm: 'node2vec', config: 'seed=2')");
+    q(
+        &mut g,
+        "CALL vector.create(space: 'a', dims: 2, algorithm: 'node2vec', config: 'seed=1')",
+    );
+    q(
+        &mut g,
+        "CALL vector.create(space: 'b', dims: 2, algorithm: 'node2vec', config: 'seed=2')",
+    );
     let n = node(&mut g, "N");
     let m = node(&mut g, "N");
     put_h(&mut g, "a", n, &[1.0, 0.0], None);
     put_h(&mut g, "b", m, &[0.0, 1.0], None);
-    let r = query::execute(&mut g, &format!("CALL vector.similar(space: 'a', id: {n}, in: 'b')"));
+    let r = query::execute(
+        &mut g,
+        &format!("CALL vector.similar(space: 'a', id: {n}, in: 'b')"),
+    );
     assert!(
         r.is_err(),
         "vectors made with different configurations were compared: {:?}",
@@ -79,13 +102,22 @@ fn similar_refuses_spaces_that_differ_only_in_config() {
 fn similar_refuses_spaces_that_differ_only_in_normalisation() {
     let mut g = Graph::memory();
     q(&mut g, "CREATE EXTENSION vector");
-    q(&mut g, "CALL vector.create(space: 'a', dims: 2, metric: 'dot', normalized: true, model: 'm')");
-    q(&mut g, "CALL vector.create(space: 'b', dims: 2, metric: 'dot', normalized: false, model: 'm')");
+    q(
+        &mut g,
+        "CALL vector.create(space: 'a', dims: 2, metric: 'dot', normalized: true, model: 'm')",
+    );
+    q(
+        &mut g,
+        "CALL vector.create(space: 'b', dims: 2, metric: 'dot', normalized: false, model: 'm')",
+    );
     let n = node(&mut g, "N");
     let m = node(&mut g, "N");
     put_h(&mut g, "a", n, &[3.0, 4.0], None);
     put_h(&mut g, "b", m, &[30.0, 40.0], None);
-    let r = query::execute(&mut g, &format!("CALL vector.similar(space: 'a', id: {n}, in: 'b')"));
+    let r = query::execute(
+        &mut g,
+        &format!("CALL vector.similar(space: 'a', id: {n}, in: 'b')"),
+    );
     assert!(
         r.is_err(),
         "a normalised and an unnormalised dot space were compared: {:?}",
@@ -99,17 +131,30 @@ fn similar_refuses_spaces_that_differ_only_in_normalisation() {
 fn equal_scores_of_opposite_signed_zero_still_tie_to_the_lower_id() {
     let mut g = Graph::memory();
     q(&mut g, "CREATE EXTENSION vector");
-    q(&mut g, "CALL vector.create(space: 'd', dims: 2, metric: 'dot')");
+    q(
+        &mut g,
+        "CALL vector.create(space: 'd', dims: 2, metric: 'dot')",
+    );
     let a = node(&mut g, "N");
     let b = node(&mut g, "N");
     // q.a = (-1)(0) + (-1)(0) = 0 and q.b = (-1)(1) + (-1)(-1) = 0: a tie.
     put_h(&mut g, "d", a, &[0.0, 0.0], None);
     put_h(&mut g, "d", b, &[1.0, -1.0], None);
-    let r = q(&mut g, "CALL vector.search(space: 'd', vector: [-1, -1], top: 2)");
+    let r = q(
+        &mut g,
+        "CALL vector.search(space: 'd', vector: [-1, -1], top: 2)",
+    );
     eprintln!("rows: {:?}", r.rows);
-    assert_eq!(ids_of(&r), vec![a as i64, b as i64], "a tie must go to the lower id");
+    assert_eq!(
+        ids_of(&r),
+        vec![a as i64, b as i64],
+        "a tie must go to the lower id"
+    );
     // And top: 1 must keep the lower id.
-    let r = q(&mut g, "CALL vector.search(space: 'd', vector: [-1, -1], top: 1)");
+    let r = q(
+        &mut g,
+        "CALL vector.search(space: 'd', vector: [-1, -1], top: 1)",
+    );
     assert_eq!(ids_of(&r), vec![a as i64]);
 }
 
@@ -117,19 +162,30 @@ fn equal_scores_of_opposite_signed_zero_still_tie_to_the_lower_id() {
 fn a_finite_query_never_gives_a_score_that_is_not_a_number() {
     let mut g = Graph::memory();
     q(&mut g, "CREATE EXTENSION vector");
-    q(&mut g, "CALL vector.create(space: 'd', dims: 2, metric: 'dot')");
+    q(
+        &mut g,
+        "CALL vector.create(space: 'd', dims: 2, metric: 'dot')",
+    );
     let a = node(&mut g, "N");
     let b = node(&mut g, "N");
     put_h(&mut g, "d", a, &[1.0, 1.0], None);
     put_h(&mut g, "d", b, &[10.0, -10.0], None);
-    let r = query::execute(&mut g, "CALL vector.search(space: 'd', vector: [1e308, 1e308], top: 2)");
+    let r = query::execute(
+        &mut g,
+        "CALL vector.search(space: 'd', vector: [1e308, 1e308], top: 2)",
+    );
     match r {
         Err(e) => eprintln!("refused: {e}"),
         Ok(r) => {
             eprintln!("rows: {:?}", r.rows);
             for row in &r.rows {
                 let Value::Float(s) = row[1] else { panic!() };
-                assert!(!s.is_nan(), "score NaN returned (row {:?}), ranked at {:?}", row, ids_of(&r));
+                assert!(
+                    !s.is_nan(),
+                    "score NaN returned (row {:?}), ranked at {:?}",
+                    row,
+                    ids_of(&r)
+                );
             }
         }
     }
@@ -151,7 +207,11 @@ fn a_put_with_an_unchanged_hash_does_not_silently_keep_another_vector() {
         &format!("CALL vector.put(space: 's', ids: [{a}], vectors: [[0, 1]], hashes: ['h'])"),
     );
     let stored = q(&mut g, &format!("CALL vector.get(space: 's', ids: [{a}])"));
-    eprintln!("put: {:?}\nstored: {:?}", r.as_ref().map(|r| r.message.clone()), stored.rows);
+    eprintln!(
+        "put: {:?}\nstored: {:?}",
+        r.as_ref().map(|r| r.message.clone()),
+        stored.rows
+    );
     if r.is_ok() {
         assert_eq!(
             stored.rows[0][4],
@@ -193,9 +253,15 @@ fn detach_delete_takes_edge_vectors_and_leaves_check_silent() {
     let mut g = Graph::memory();
     q(&mut g, "CREATE EXTENSION changes");
     q(&mut g, "CREATE EXTENSION vector");
-    q(&mut g, "CALL vector.create(space: 'e', dims: 2, of: 'edge')");
+    q(
+        &mut g,
+        "CALL vector.create(space: 'e', dims: 2, of: 'edge')",
+    );
     q(&mut g, "CALL vector.create(space: 'n', dims: 2)");
-    q(&mut g, "CREATE (:A {i: 1})-[:R]->(:B), (:A {i: 2})-[:R]->(:B)");
+    q(
+        &mut g,
+        "CREATE (:A {i: 1})-[:R]->(:B), (:A {i: 2})-[:R]->(:B)",
+    );
     let edges = g.edge_ids();
     let nodes = g.node_ids();
     for (i, e) in edges.iter().enumerate() {
@@ -206,7 +272,10 @@ fn detach_delete_takes_edge_vectors_and_leaves_check_silent() {
     }
     q(&mut g, "MATCH (a:A {i: 1}) DETACH DELETE a");
     q(&mut g, "MATCH (a:A {i: 2})-[r]->() DELETE r");
-    let r = q(&mut g, "CALL vector.search(space: 'e', vector: [1, 0], top: 10)");
+    let r = q(
+        &mut g,
+        "CALL vector.search(space: 'e', vector: [1, 0], top: 10)",
+    );
     assert!(r.rows.is_empty(), "{:?}", r.rows);
     let f = check_findings(&g);
     assert!(f.is_empty(), "{f:?}");
@@ -219,7 +288,10 @@ fn no_question_writes_inside_a_block() {
     let mut g = Graph::memory();
     q(&mut g, "CREATE EXTENSION changes");
     q(&mut g, "CREATE EXTENSION vector");
-    q(&mut g, "CALL vector.create(space: 's', dims: 2, labels: ['Doc'])");
+    q(
+        &mut g,
+        "CALL vector.create(space: 's', dims: 2, labels: ['Doc'])",
+    );
     let a = node(&mut g, "Doc");
     put_h(&mut g, "s", a, &[1.0, 0.0], Some("h"));
     q(&mut g, "CALL vector.complete(space: 's')");
@@ -249,7 +321,11 @@ fn no_question_writes_inside_a_block() {
             true
         });
         assert_eq!(ks, ks2, "{src} wrote");
-        assert_eq!((g.revision(), g.log_end()), (rev, end), "{src} moved the log");
+        assert_eq!(
+            (g.revision(), g.log_end()),
+            (rev, end),
+            "{src} moved the log"
+        );
     }
     q(&mut g, "ROLLBACK");
 }
@@ -261,22 +337,49 @@ fn setup() -> (Graph, Vec<u64>) {
     let mut g = Graph::memory();
     q(&mut g, "CREATE EXTENSION changes");
     q(&mut g, "CREATE EXTENSION vector");
-    q(&mut g, "CALL vector.create(space: 'self', dims: 2, labels: ['Doc'])");
-    q(&mut g, "CALL vector.create(space: 'near', dims: 2, follows: 'edges', labels: ['Doc'])");
-    q(&mut g, "CALL vector.create(space: 'ed', dims: 2, of: 'edge')");
+    q(
+        &mut g,
+        "CALL vector.create(space: 'self', dims: 2, labels: ['Doc'])",
+    );
+    q(
+        &mut g,
+        "CALL vector.create(space: 'near', dims: 2, follows: 'edges', labels: ['Doc'])",
+    );
+    q(
+        &mut g,
+        "CALL vector.create(space: 'ed', dims: 2, of: 'edge')",
+    );
     q(&mut g, "CALL vector.create(space: 'k', dims: 2, of: 'key')");
-    q(&mut g, "CREATE (:Doc {i: 0})-[:R {w: 1}]->(:Doc {i: 1}), (:Doc {i: 2}), (:Other {i: 3})");
+    q(
+        &mut g,
+        "CREATE (:Doc {i: 0})-[:R {w: 1}]->(:Doc {i: 1}), (:Doc {i: 2}), (:Other {i: 3})",
+    );
     let ids = g.node_ids();
     for (j, id) in ids.iter().enumerate() {
         if g.has_label(*id, g.strings.lookup("Doc").unwrap()) {
-            put_h(&mut g, "self", *id, &[1.0, j as f64], Some(&format!("h{j}")));
-            put_h(&mut g, "near", *id, &[1.0, j as f64], Some(&format!("h{j}")));
+            put_h(
+                &mut g,
+                "self",
+                *id,
+                &[1.0, j as f64],
+                Some(&format!("h{j}")),
+            );
+            put_h(
+                &mut g,
+                "near",
+                *id,
+                &[1.0, j as f64],
+                Some(&format!("h{j}")),
+            );
         }
     }
     for e in g.edge_ids() {
         put_h(&mut g, "ed", e, &[1.0, 1.0], None);
     }
-    q(&mut g, "CALL vector.put(space: 'k', keys: ['all'], vectors: [[1, 1]])");
+    q(
+        &mut g,
+        "CALL vector.put(space: 'k', keys: ['all'], vectors: [[1, 1]])",
+    );
     for s in ["self", "near", "ed", "k"] {
         let r = q(&mut g, &format!("CALL vector.complete(space: '{s}')"));
         assert_eq!(r.rows[0][1], Value::Bool(true), "{s}: {:?}", r.rows);
@@ -350,7 +453,10 @@ fn no_mutation_leaves_a_space_said_current_when_a_count_says_otherwise() {
         }),
         ("clear and recreate", |g, _| {
             q(g, "CLEAR");
-            q(g, "CREATE (:Doc {i: 0})-[:R {w: 1}]->(:Doc {i: 1}), (:Doc {i: 2}), (:Other {i: 3})");
+            q(
+                g,
+                "CREATE (:Doc {i: 0})-[:R {w: 1}]->(:Doc {i: 1}), (:Doc {i: 2}), (:Other {i: 3})",
+            );
         }),
         ("api set", |g, ids| {
             g.set_node_prop(ids[0], "t", Value::from("y")).unwrap();
@@ -393,14 +499,18 @@ fn no_mutation_leaves_a_space_said_current_when_a_count_says_otherwise() {
         ("vector dropped and reinstalled", |g, _| {
             q(g, "DROP EXTENSION vector");
             q(g, "CREATE EXTENSION vector");
-            q(g, "CALL vector.create(space: 'self', dims: 2, labels: ['Doc'])");
+            q(
+                g,
+                "CALL vector.create(space: 'self', dims: 2, labels: ['Doc'])",
+            );
         }),
     ];
     let mut failures = Vec::new();
     for (name, m) in cases {
         let (mut g, ids) = setup();
         m(&mut g, &ids);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assert_honest(&mut g, name)));
+        let r =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assert_honest(&mut g, name)));
         if let Err(e) = r {
             let msg = e
                 .downcast_ref::<String>()
@@ -432,7 +542,10 @@ fn brought_up_to_date_and_completed_again_it_says_yes() {
 fn a_search_scored_count_matches_with_labels_and_min_score_ties() {
     let mut g = Graph::memory();
     q(&mut g, "CREATE EXTENSION vector");
-    q(&mut g, "CALL vector.create(space: 'c', dims: 2, metric: 'l2')");
+    q(
+        &mut g,
+        "CALL vector.create(space: 'c', dims: 2, metric: 'l2')",
+    );
     let mut ids = Vec::new();
     for i in 0..6 {
         let l = if i % 2 == 0 { "A" } else { "B" };
@@ -441,9 +554,15 @@ fn a_search_scored_count_matches_with_labels_and_min_score_ties() {
         put_h(&mut g, "c", id, &[1.0, 0.0], None);
     }
     // All exact matches: every score is the same; min_score at that score.
-    let r = q(&mut g, "CALL vector.search(space: 'c', vector: [1, 0], top: 3, min_score: 0, labels: ['B'])");
+    let r = q(
+        &mut g,
+        "CALL vector.search(space: 'c', vector: [1, 0], top: 3, min_score: 0, labels: ['B'])",
+    );
     eprintln!("{:?}", r.rows);
-    assert_eq!(ids_of(&r), vec![ids[1] as i64, ids[3] as i64, ids[5] as i64]);
+    assert_eq!(
+        ids_of(&r),
+        vec![ids[1] as i64, ids[3] as i64, ids[5] as i64]
+    );
 }
 
 // 8. Bounds: what a default search costs once anything was written after
@@ -464,7 +583,10 @@ fn a_default_search_on_a_small_space_does_not_walk_the_whole_journal() {
     q(&mut g, "CALL vector.complete(space: 's')");
     let t = std::time::Instant::now();
     for _ in 0..20 {
-        q(&mut g, "CALL vector.search(space: 's', vector: [1, 0], top: 3)");
+        q(
+            &mut g,
+            "CALL vector.search(space: 's', vector: [1, 0], top: 3)",
+        );
     }
     let at_mark = t.elapsed() / 20;
     // One unrelated write: the record no longer ends the log.
@@ -476,11 +598,21 @@ fn a_default_search_on_a_small_space_does_not_walk_the_whole_journal() {
     }
     let t = std::time::Instant::now();
     for _ in 0..20 {
-        q(&mut g, "CALL vector.search(space: 's', vector: [1, 0], top: 3)");
+        q(
+            &mut g,
+            "CALL vector.search(space: 's', vector: [1, 0], top: 3)",
+        );
     }
     let after = t.elapsed() / 20;
-    let m = q(&mut g, "CALL vector.search(space: 's', vector: [1, 0], top: 3)").message.unwrap();
-    eprintln!("10-vector search: {at_mark:?} at the record, {after:?} after 200k unrelated changes\n{m}");
+    let m = q(
+        &mut g,
+        "CALL vector.search(space: 's', vector: [1, 0], top: 3)",
+    )
+    .message
+    .unwrap();
+    eprintln!(
+        "10-vector search: {at_mark:?} at the record, {after:?} after 200k unrelated changes\n{m}"
+    );
     assert!(
         after < at_mark * 50 + std::time::Duration::from_millis(1),
         "a 10-vector search costs {after:?} after unrelated writes, against {at_mark:?}"

@@ -99,12 +99,14 @@ fn work_instructions_are_found_exactly_and_their_changes_reported() {
         "q".to_string(),
         Value::List(qv.iter().map(|f| Value::Float(*f)).collect()),
     )];
-    let got = query::execute_with(
-        &mut g,
-        "CALL vector.search(space: 'wi', vector: $q, top: 25, fresh: 'require')",
-        &p,
-    )
-    .unwrap();
+    let got = glider_bench::own_rows(
+        query::execute_with(
+            &mut g,
+            "CALL vector.search(space: 'wi', vector: $q, top: 25, fresh: 'require')",
+            &p,
+        )
+        .unwrap(),
+    );
     let got: Vec<(u64, f64)> = got
         .rows
         .iter()
@@ -133,7 +135,9 @@ fn work_instructions_are_found_exactly_and_their_changes_reported() {
         )
         .unwrap();
     }
-    let st = query::execute(&mut g, "CALL vector.stale(space: 'wi', limit: 10000)").unwrap();
+    let st = glider_bench::own_rows(
+        query::execute(&mut g, "CALL vector.stale(space: 'wi', limit: 9999)").unwrap(),
+    );
     let stale: Vec<u64> = st
         .rows
         .iter()

@@ -39,9 +39,12 @@
 //! out the same on every run and on both tiers (D7).
 //!
 //! **Slices (D6).** `limit:` caps the records one call looks at (and the
-//! rows it returns at 10,000). A call that stops early ends with the summary
+//! rows it returns at 10,000, summaries and the end row of
+//! [`super::slices`] included). A call that stops early ends with the summary
 //! of the check it stopped in, `kind: "partial"`, and its `id` is the
-//! cursor: pass it back as `after:` with the same arguments and the next
+//! cursor, the same as the end row's `next` (sealed with the question by
+//! [`super::slices::seal_result`]; opaque): pass it back as `after:` with
+//! the same arguments and the next
 //! call carries on from the next record. The pieces' rows together are
 //! exactly a whole run's, and their records and problems add up to it.
 //! State that a check carries from one record to the next (a running count)
@@ -52,6 +55,7 @@
 
 use std::collections::BTreeMap;
 
+use super::slices::{self, End};
 use super::{Args, Extension, Spec};
 use crate::codec;
 use crate::graph::{Error, Graph, RawTree, Result};
@@ -84,8 +88,14 @@ pub const CHECKS: &[&str] = &[
 /// How many of [`CHECKS`] run when none are named: the database's own.
 const OF_THE_DATABASE: usize = 6;
 
-/// Rows one call returns at most; past it the call stops as at its limit.
+/// Rows one call returns at most, its summaries and its end row
+/// (docs/EXTENSIONS.md, "Answers in slices") included; past it the call
+/// stops as at its limit.
 pub const MAX_ROWS: usize = 10_000;
+
+/// Rows of findings one call returns at most: [`MAX_ROWS`] less a summary
+/// for every check and the end row.
+pub const ROW_ROOM: usize = MAX_ROWS - CHECKS.len() - 1;
 
 /// Records read from a tree at a time.
 const BATCH: usize = 512;
@@ -106,7 +116,22 @@ impl Extension for Check {
     }
     fn call(&self, g: &mut Graph, procedure: &str, a: &Args) -> Result<QueryResult> {
         match procedure {
-            "run" => run(g, a),
+            "run" => {
+                let mut r = run(g, &slices::unseal("check.run", a)?)?;
+                slices::seal_result(&mut r, "check.run", a);
+                // The partial summary offers the same place to continue
+                // from as the end row: one cursor an answer, sealed.
+                if let Some((_, end)) = slices::split(&r) {
+                    if let Some(next) = end.next {
+                        for row in r.rows.iter_mut() {
+                            if row.get(2) == Some(&Value::Text("partial".into())) {
+                                row[3] = next.clone();
+                            }
+                        }
+                    }
+                }
+                Ok(r)
+            }
             _ => unreachable!("dispatch checks the procedure list"),
         }
     }
@@ -336,7 +361,7 @@ impl Run<'_> {
     /// Count one record about to be looked at. False: the slice is full.
     fn look(&mut self) -> Result<bool> {
         // G2 (statement budgets): one statement step per record goes here.
-        if self.left == 0 || self.rows.len() >= MAX_ROWS {
+        if self.left == 0 || self.rows.len() >= ROW_ROOM {
             return Ok(false);
         }
         self.left -= 1;
@@ -345,13 +370,16 @@ impl Run<'_> {
     }
 
     fn row(&mut self, severity: &str, kind: &str, id: String, detail: String) {
-        self.rows.push(vec![
+        // Room for the `slice` column, so adding it moves nothing.
+        let mut row = Vec::with_capacity(6);
+        row.extend([
             Value::Text(CHECKS[self.check].into()),
             Value::Text(severity.into()),
             Value::Text(kind.into()),
             Value::Text(id),
             Value::Text(detail),
         ]);
+        self.rows.push(row);
     }
 
     fn fault(&mut self, kind: &str, id: String, detail: String) {
@@ -602,12 +630,14 @@ fn run(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         ],
         run.rows,
     );
+    let end = End::more(stopped.clone().map(Value::Text));
     r.message = Some(match stopped {
         Some(at) => format!(
             "stopped after {total} records ({problems} problems) at the slice's limit; CALL check.run again with after: \"{at}\" and the same arguments to continue"
         ),
         None => format!("{ran} checks looked at {total} records: {problems} problems"),
     });
+    slices::finish(&mut r, &end);
     Ok(r)
 }
 
@@ -1277,7 +1307,7 @@ fn derived(run: &mut Run<'_>, cur: &mut Cursor) -> Result<Flow> {
         let mut probe = Probe::new(
             after,
             run.left,
-            MAX_ROWS.saturating_sub(run.rows.len()),
+            ROW_ROOM.saturating_sub(run.rows.len()),
             run.memory,
         );
         let checks = ext.check(run.g, &mut probe)?;

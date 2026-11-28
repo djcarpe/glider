@@ -102,7 +102,8 @@ impl Run<'_> {
     ) -> Result<(QueryResult, f64), String> {
         let t = Instant::now();
         let r = query::execute_with(&mut self.g, src, params).map_err(|e| format!("{src}: {e}"))?;
-        Ok((r, t.elapsed().as_secs_f64() * 1e3))
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        Ok((glider_bench::own_rows(r), ms))
     }
 }
 

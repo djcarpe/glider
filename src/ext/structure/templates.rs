@@ -2149,13 +2149,14 @@ pub fn templates(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         h.min_count,
         found.candidates
     );
-    if after + shown < order.len() {
+    let next = (after + shown < order.len()).then_some((after + shown) as u64);
+    if let Some(n) = next {
         msg.push_str(&format!(
-            "; more: CALL structure.templates again with after: {} and the same arguments",
-            after + shown
+            "; more: CALL structure.templates again with after: {n} and the same arguments"
         ));
     }
     r.message = Some(msg);
+    super::end(&mut r, next);
     Ok(r)
 }
 
@@ -2226,14 +2227,17 @@ fn instances(
         rows,
     );
     let mut msg = format!("{} instances of template {}", t.count, t.id);
+    let mut next = None;
     if more {
         let last = r.rows.last().and_then(|row| row[1].as_i64()).unwrap_or(0);
         msg.push_str(&format!(
             "; more: CALL structure.templates again with instances: '{}', after: {last}",
             t.id
         ));
+        next = Some(last as u64);
     }
     r.message = Some(msg);
+    super::end(&mut r, next);
     Ok(r)
 }
 
@@ -2289,13 +2293,14 @@ fn grouped_instances(h: &Hier, g: &Graph, found: &mut Found, a: &Args) -> Result
         rows,
     );
     let mut msg = format!("{total} instances of {} templates", found.templates.len());
-    if after + shown < total {
+    let next = (after + shown < total).then_some((after + shown) as u64);
+    if let Some(n) = next {
         msg.push_str(&format!(
-            "; more: CALL structure.templates again with instances: '*', grouped: true, after: {} and the same arguments",
-            after + shown
+            "; more: CALL structure.templates again with instances: '*', grouped: true, after: {n} and the same arguments"
         ));
     }
     r.message = Some(msg);
+    super::end(&mut r, next);
     Ok(r)
 }
 
@@ -2355,13 +2360,14 @@ fn all_instances(
         rows,
     );
     let mut msg = format!("{total} instances of {} templates", found.templates.len());
-    if after + shown < total {
+    let next = (after + shown < total).then_some((after + shown) as u64);
+    if let Some(n) = next {
         msg.push_str(&format!(
-            "; more: CALL structure.templates again with instances: '*', after: {} and the same arguments",
-            after + shown
+            "; more: CALL structure.templates again with instances: '*', after: {n} and the same arguments"
         ));
     }
     r.message = Some(msg);
+    super::end(&mut r, next);
     Ok(r)
 }
 
