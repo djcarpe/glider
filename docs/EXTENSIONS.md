@@ -103,6 +103,114 @@ functions work in any expression as `<extension>.<function>(...)`.
   state; if it is the same later, nothing has changed since
   ([`DERIVED.md`](DERIVED.md), "Revision").
 
+### Answers in slices
+
+> **Read the end row.** Before this, `changes.since` failed the statement
+> when it could not answer for a revision. It now succeeds and says so in
+> its end row (`answered: false`). A caller that reads only rows and
+> columns and never the end row must change: such a result has **no
+> column but `slice`** and no row but the end row, so a caller that looks
+> up `revision`, `kind`, `id` or `change` by name finds no such column
+> rather than an empty list; and every answer, empty or not, ends with the
+> end row, a row of nulls in the procedure's own columns. The end row is
+> the contract; the message is not.
+
+A procedure that answers a piece at a time (`changes.since`, `check.run`,
+`structure.colors`, `classes`, `read`, `templates`, `paths` and `plan`,
+`vector.stale` and `vector.spaces`, and `embed.fastrp`, `propagate`,
+`pool` and `edges`) gives the facts a caller needs to
+go on as data, in one shape for all of them. Procedures that answer one
+row an id or a bounded `top` (`vector.get`, `hashes`, `confirm`,
+`search`, `similar`) end with the same end row, always complete. This is part of the contract; the message beside the table says the
+same in words, but its wording is not, and may change.
+
+- The table has the procedure's own columns and then one more, `slice`.
+- The last row is the **end row**: its `slice` is the only one that is not
+  null, and all its other columns are null. Every other row has `slice`
+  null.
+- The end row's `slice` is a JSON object with these fields, always all of
+  them, in this order:
+
+  | field | value |
+  |---|---|
+  | `answered` | `false` when the procedure cannot answer the question (there are then no other rows); `true` otherwise |
+  | `complete` | `true` when this slice ends the answer: with the slices before it, it is the whole answer |
+  | `next` | what to pass as `after:`, with the same other arguments, for the next slice; `null` when there is none |
+  | `reason` | `null` when answered; otherwise why not, one of the reasons below |
+  | `oldest` | `changes.since` only: the oldest revision the journal answers for, where there is one; `null` otherwise |
+  | `watermark` | `changes.since` only: the committed revision the answer is complete up to; `null` otherwise |
+
+  ```
+  {"answered":true,"complete":false,"next":"node:7:1042","reason":null,"oldest":900,"watermark":1042}
+  ```
+
+- A call returns at most 10,000 rows, the end row included.
+- An empty answer (`answered: true, complete: true`, the procedure's
+  columns and no other rows) and a question that cannot be answered
+  (`answered: false` with a reason, and `slice` the only column) differ
+  in the data. "Cannot answer" is an answer, not an error: it does not fail
+  the statement, so inside `BEGIN ... COMMIT` or a `begin()` block it costs
+  nothing. A bad argument is still an error.
+- The reasons are a fixed set:
+
+  | reason | the journal cannot answer for the revision because |
+  |---|---|
+  | `not_installed` | there is no journal in the committed state: it is not installed, or is installed only by the open transaction |
+  | `installed` | the revision is before the journal was installed |
+  | `released` | `release` forgot the changes at or below `oldest` |
+  | `cap` | the cap pushed out the changes at or below `oldest` |
+  | `cleared` | the graph was cleared (or written in bulk) at `oldest`: everything before it must be rebuilt |
+  | `reset` | the journal's state was lost and started again at `oldest` |
+  | `ahead` | the revision is past the committed revision (inside an open transaction too, whatever the end of its log) |
+  | `restarting` | positions went back (a copy of a later state, another line of history): the journal is forgetting what it holds and answers nothing until it starts again |
+  | `restart` | `embed` only: the run this cursor continues cannot be carried on (the graph or its sources changed since its last call, its working state is not this database object's, or another run replaced it); call again without `after:` |
+
+  For every reason but `ahead`, rebuild what was derived from a scan of the
+  graph, then ask from a revision at or above `oldest` (or, without one,
+  from the revision `STATS` reports once the journal answers again).
+- **What a cursor is good for.** Pass `next` back as it was given, with
+  the same other arguments, to the database that gave it. A cursor is
+  opaque text: pass it back as given and do not read it or build one; what
+  is inside it may change.
+  - A cursor is good only for the question it was issued for: it carries
+    the journal's revision and kinds, or for the other procedures a
+    digest of every argument but `after:` and `limit:`. Continued with
+    other arguments, either is refused as an error. An `after:` you build
+    yourself for `check.run`, `structure` or `vector` (a bare id or
+    number) is a position you chose and is taken as it is, unchecked; the
+    journal takes no position it did not give.
+  - A cursor is good only on the database that issued it, at or past the
+    revision it carries. `changes.since` checks both: a database behind
+    the cursor's watermark answers `ahead`; a database of another
+    lineage, or one without a lineage given a cursor that names one,
+    refuses it as an error. In Rust, `changes::After` can only come from
+    `changes::answer` or `After::parse` of such a text: every one carries
+    its first slice's watermark.
+  - Two databases without a lineage (memory graphs without a log, images
+    loaded with `from_bytes`) cannot be told apart: a cursor from one,
+    continued on another that is past its watermark, is not caught.
+  - A copy of the same lineage written differently from its source and
+    moved past the cursor's watermark passes both checks. This is the
+    limit of rule D2 for a restored copy (`docs/DERIVED.md`), and
+    `since(W)` with W from the source has it too: treat a restored copy as
+    a new source.
+  - The cursors of `check.run`, `structure` and `vector` are positions in
+    one database's records and carry no lineage. Continuing one on
+    another database is misuse: it gives a mix of the two whose end row
+    still says `complete`.
+- `glider::ext::slices::split(&result)` gives a Rust caller the own rows
+  and the end row read back (`End`); `glider::ext::changes::answer` gives
+  the journal's answer as a value (`Answer::Changes` or `Answer::Cannot`).
+
+**Positions handed out are committed ones.** A watermark, a cursor's
+watermark and a kept colouring's or dictionary's `revision` are never past
+the committed revision (and nor are a vector's `revision` and a space's
+`created`, `revision` and `current_since`), so a rollback cannot take one
+back and leave a caller ahead of the database. Inside an open transaction, `changes.since`
+and `changes.status` answer about the committed journal: pending changes
+are not listed, and the watermark is the committed revision. A colouring
+or dictionary kept by the open transaction says the committed revision.
+
 ### Writing one
 
 Implement `glider::ext::Extension` and register it once per process:
@@ -278,27 +386,37 @@ CALL changes.release(below: 1500)                          forget changes at or 
 CALL changes.cap(entries: 100000)                          the most entries it holds (default 1,000,000)
 ```
 
-Rows of `since` are `revision, kind, id, change`: `kind` is `node`, `edge`
+Rows of `since` are `revision, kind, id, change`, then `slice` and the end
+row ("Answers in slices", above): `kind` is `node`, `edge`
 or `adjacency` (the edges at a node: one added, removed or altered at either
 end), `change` is what happened to it last, `put` (it exists, with what the
 graph holds now) or `drop` (it is gone). An id appears once per kind, with
 its latest change; old values are not kept. Rows come by kind (node,
-edge, adjacency), then id; at most 10,000 a call (`limit:` lowers it), and the
-message gives the `after:` to continue with.
+edge, adjacency), then id; at most 9,999 and the end row a call (`limit:`
+lowers it). The end row's `next` is the `after:` to continue with
+(an opaque cursor, the same one the message gives; pass it back
+unchanged, to the same database: see "What a cursor is good for"; a
+bare `kind:id` is refused as an error), and
+its `watermark` is the committed revision the whole answer is complete up
+to: that of the answer's first slice, so a change committed between two
+slices to an id already passed is listed by the next question from it.
 
 **How to use it.** Read `revision` (from `STATS` or `Graph::revision()`)
 when you derive something, and keep it beside what you derived. Later, ask
 `since` for that revision: what it lists is exactly what was written by the
 transactions committed since, by any path (statements, the API, imports,
 replayed operations), and nothing else. Recompute those ids, and keep the
-revision you did it at. Rolled-back work never appears.
+end row's `watermark` as the revision to ask from next time. Rolled-back
+work never appears, and neither does the open transaction's: inside one,
+`since` answers about what is committed.
 
 **When it cannot answer.** The journal is bounded: the cap forgets the
 oldest entries, `release` forgets entries at or below a revision, and it
 knows nothing from before it was installed or before a `CLEAR`. Asking for
-an older revision is an error that says why and names the oldest revision
-it answers for: rebuild from a scan of the graph, then carry on from that
-revision. It never returns a partial list as if it were whole. To set the
+an older revision is answered "cannot answer" (`answered: false`, with the
+reason and `oldest`, the oldest revision it answers for; not an error):
+rebuild from a scan of the graph, then carry on from that revision. It
+never returns a partial list as if it were whole. To set the
 cap from the start, run `CALL changes.cap(entries: N)` in the same
 `BEGIN ... COMMIT` as `CREATE EXTENSION changes`.
 
@@ -306,7 +424,10 @@ cap from the start, run `CALL changes.cap(entries: N)` in the same
 Kind::Node, &ids)` says which of the ids changed, `changed_any(g, since,
 kind)` whether anything of that kind did, `answers(g, since)` whether the
 journal can say; each returns `None` when it cannot, which means "assume
-everything changed". `structure` uses it: with the journal installed, a
+everything changed". `changed` and `changed_any` see the open
+transaction's own writes (they answer about positions recorded inside the
+database, which go with a rollback); `answer`, `since`, `status`,
+`oldest` and `answers` read the committed journal. `structure` uses it: with the journal installed, a
 kept colouring is stale only when a node or an edge changed since it was
 computed.
 
@@ -380,12 +501,16 @@ name in `kind` (`context.stale_node`). An extension that does not implement
 `severity: "summary"`, `kind: "done"` (or `"partial"`), `detail`
 `{"records":N,"problems":M}`. Checks run in the order of the table, each
 walking its trees in key order, so the same database gives the same rows
-every time and on both tiers.
+every time and on both tiers. The table ends with the `slice` column and
+the end row ("Answers in slices", above).
 
 **Slices.** `limit:` caps the records one call looks at; a call also stops
-once it holds 10,000 rows. A call that stops ends with a `partial` summary
-whose `id` is a cursor: call again with `after:` set to it and the same
-other arguments, and the next call carries on from the next record. Slices
+once it holds 9,990 rows of findings (so that with a summary for each check
+and the end row it stays within 10,000). A call that stops ends with a
+`partial` summary whose `id` is the same cursor as the end row's `next`
+(opaque: pass it back as given): call again with `after:` set to it and
+the same other arguments,
+and the next call carries on from the next record. Slices
 together report exactly the rows of one whole run, and their counts add up
 to it. A call holds a few batches of records, plus an external sort within
 `algorithm_memory()` for the parallel edges of a hub and for node
@@ -503,9 +628,9 @@ move. A kept colouring is derived data: `CLEAR` and `DROP EXTENSION` remove
 it, and `check.run` reports only records of it that do not decode (going
 stale is expected, and reported by `read`).
 
-**Slices and memory.** At most 10,000 rows a call (`limit:` lowers it);
-continue with `after:` (the last id for colours, the last class number for
-classes), as the message says. Colours are a whole-graph computation, so a
+**Slices and memory.** At most 9,999 rows and the end row a call
+(`limit:` lowers it; "Answers in slices", above); continue with `after:`
+set to the end row's `next`, an opaque cursor passed back as given. Colours are a whole-graph computation, so a
 slice of a colouring computed in the call bounds what it returns, not the
 work; read a kept colouring to slice the work too. Per-node state (41 bytes
 a node) is held within half of `algorithm_memory()` and spills to temporary
@@ -753,8 +878,9 @@ reads only the definitions its shapes can use.
 `algorithm_memory()` and spilling past it; candidates are grouped by
 external sorts; only roots whose shape repeats are walked, each at most
 `max_nodes:` nodes. At most 100,000 templates a call (narrow with
-`labels:`, `types:` or larger `min_count:`/`min_nodes:`), and 10,000 rows,
-continued with `after:`.
+`labels:`, `types:` or larger `min_count:`/`min_nodes:`), and 9,999 rows
+and the end row a call, continued with `after:` set to the end row's `next`
+(`templates`, `paths` and `plan` all end with it).
 
 ### Limits of templates
 
@@ -796,6 +922,12 @@ CALL vector.hashes(space: "text", ids: [12, 13])                             the
 CALL vector.get(space: "text", ids: [12])     CALL vector.delete(space: "text", ids: [12])
 CALL vector.spaces()                          CALL vector.drop(space: "text")
 ```
+
+Every answer but those of `create`, `put`, `delete`, `drop` and
+`complete` ends with the end row ("Answers in slices", above): `stale`
+and `spaces` (`limit:`, `after:` set to the end row's `next`) in slices;
+`get`, `hashes` and `confirm` (at most 9,999 ids a call) and `search` and
+`similar` (`top:` at most 9,999) whole.
 
 **A space** is made once with everything that decides whether two vectors
 may be compared and where they came from: `dims`, `metric` (`cosine`,
@@ -861,7 +993,16 @@ nothing. Run it after bringing a space up to date. Questions (`search`,
 `similar`, `spaces`, `stale`, `get`, `hashes`) never write. `vector.spaces()` shows
 `current` and `current_since` for every space, and the counts with
 `counts: true`. `vector.stale` lists them, in slices (`limit:`, then
-`after:` as its message says), with why. Install `changes` before putting
+`after:` set to the end row's `next`), with why.
+
+**Inside a transaction.** A vector whose node or edge the open
+transaction has changed is `stale` to that transaction: staleness sees its
+own pending writes. Whether the space is current is the committed claim,
+and never `yes` while the transaction has pending writes: `undetermined`
+if it was recorded complete before, `unknown` if not. `vector.complete`
+inside a transaction with pending writes records the space complete as
+that transaction sees it, gives no revision for it, and the record goes
+with a rollback; once committed, searches can say `yes` again. Install `changes` before putting
 vectors: a vector put before the journal existed stays unknown until it is
 put again. The usual round: `vector.stale`, recompute those ids'
 sources' hashes, `vector.hashes` to see which differ, put those again with
@@ -921,7 +1062,7 @@ CALL embed.pool(space: "groups", from: "text", by: "property", key: "community")
 CALL embed.pool(space: "whole", from: "text", by: "graph")
 CALL embed.edges(space: "links", from: "shape", op: "mean", types: ["USES_TOOL"])
 CALL embed.fastrp(space: "shape", ..., update: true)           only what can have changed
-CALL embed.fastrp(space: "shape", ..., limit: 100000)          in pieces: repeat until done
+CALL embed.fastrp(space: "shape", ..., limit: 100000)          in pieces: then again with after: set to the end row's next
 CALL embed.runs()                CALL embed.cancel(space: "shape")
 CALL vector.complete(space: "shape")                           then record the space complete
 ```
@@ -974,25 +1115,32 @@ give the same bits on both tiers and every toolchain; with `identity:`
 (and `start: "labels"`), the same data under other ids gives vectors
 within 1e-6 an element and the same nearest neighbours.
 
-**Runs, in pieces.** A call returns one row: `done`, the `phase` and
-where it `stopped_at`, the records it `handled`, and the totals so far.
-With `limit:` a call handles at most that many records (nodes, edges,
-journal entries, set members) and returns; repeat the same call until
-`done` is true, letting other statements through between calls. What a
-run needs between two records is scratch, kept in files beside the
-database (`<db>-tmp/embed/`, or the system temp directory for a graph in
-memory; in memory where there is no filesystem): it is not logged, not
-replicated, not checkpointed into the database and does not move the
-revision, and pieces give exactly the bytes of one call. A full run costs
-the database and the log what putting its vectors costs. If the database
-is reopened, recovered after a crash, restored or replicated while a run
-is in progress, the run's scratch is not the copy's, and the next call
-says the run must start again. If a node or an
-edge changes between two calls, or the source or target space is written
-by something else, the next call is refused ("must start again") and
-writes nothing; repeat it with `restart: true`. While a run is under way
-the space says it is not known to be current; a run never records the
-space complete. When it is done, run `CALL vector.complete(space:)`.
+**Runs, in pieces.** A call returns one row with the run's totals
+(`space`, `procedure`, `mode`: `full` or `update`, `affected`: nodes or
+edges within reach of a change, `recomputed`, `written`, `removed`,
+`calls`, `why`: why a full run was made when an update was asked for),
+then the end row of "Answers in slices": `complete` is true when the run
+is done, and `next` is the cursor to carry it on. Where the run stopped
+and how many records the call handled are in the message. With `limit:`
+a call handles at most that many records (nodes, edges, journal entries,
+set members) and returns; repeat the same call with `after:` set to
+`next`, letting other statements through between calls. A call without
+`after:` starts the run again. The cursor names the run and the
+arguments: with other arguments it is refused as an error; when the run
+cannot be carried on (a node or an edge changed since its last call, the
+source or target space was written by something else, another run
+replaced it, or the database was reopened, recovered after a crash,
+restored or replicated so that the run's working state is not its own)
+the call answers `answered: false` with reason `restart` and writes
+nothing. What a run needs between two records is scratch, kept in files
+beside the database (`<db>-tmp/embed/`, or the system temp directory for
+a graph in memory; in memory where there is no filesystem): it is not
+logged, not replicated, not checkpointed into the database and does not
+move the revision, and pieces give exactly the bytes of one call. A full
+run costs the database and the log what putting its vectors costs. While
+a run is under way the space says it is not known to be current; a run
+never records the space complete. When it is done, run `CALL
+vector.complete(space:)`.
 
 **Bringing a space up to date.** `update: true` recomputes only what can
 have changed since the last finished run of that space: the nodes the

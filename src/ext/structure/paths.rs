@@ -287,13 +287,14 @@ fn patterns(g: &Graph, h: &Hier, a: &Args) -> Result<QueryResult> {
     let mut msg = format!(
         "{total} label and type sequences followed by {min_count} or more paths from {starts} start nodes, up to {hops} hops; paths counts the paths that follow each, ends the distinct nodes they end at"
     );
-    if after + shown < total {
+    let next = (after + shown < total).then_some((after + shown) as u64);
+    if let Some(n) = next {
         msg.push_str(&format!(
-            "; more: CALL structure.paths again with after: {} and the same arguments",
-            after + shown
+            "; more: CALL structure.paths again with after: {n} and the same arguments"
         ));
     }
     r.message = Some(msg);
+    super::end(&mut r, next);
     Ok(r)
 }
 
@@ -466,18 +467,21 @@ fn chains(g: &Graph, h: &Hier, a: &Args) -> Result<QueryResult> {
         "{} chains: runs of nodes with one followed edge in and one out, each writable as one hop with its interior listed; CALL structure.expand(of: 'chain:<id>') gives the interior back",
         r.rows.len()
     );
+    let mut next = None;
     if more {
         let last = r
             .rows
             .last()
             .map(|row| row[0].to_string())
             .unwrap_or_default();
+        let last = last.trim_start_matches("chain:");
         msg.push_str(&format!(
-            "; more: CALL structure.paths again with kind: 'chains', after: {} and the same arguments",
-            last.trim_start_matches("chain:")
+            "; more: CALL structure.paths again with kind: 'chains', after: {last} and the same arguments"
         ));
+        next = last.parse().ok();
     }
     r.message = Some(msg);
+    super::end(&mut r, next);
     Ok(r)
 }
 

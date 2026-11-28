@@ -10,7 +10,7 @@
 //! CALL embed.pool(space: "around", from: "text", by: "radius", radius: 2, labels: ["Station"])
 //! CALL embed.edges(space: "links", from: "shape", op: "mean")
 //! CALL embed.fastrp(..., update: true)          only what can have changed since the last run
-//! CALL embed.fastrp(..., limit: 10000)          in pieces: repeat until done is true
+//! CALL embed.fastrp(..., limit: 10000)          in pieces: then again with after: the end row's next
 //! CALL embed.runs()                             runs in progress
 //! CALL embed.cancel(space: "shape")             forget a run in progress
 //! ```
@@ -57,6 +57,7 @@ use scratch::Scratch;
 use std::collections::BTreeSet;
 
 use super::changes::{self, Kind};
+use super::slices::{self, End, Reason};
 use super::vector::{self, Follows, Metric, Of, Space, Target};
 use super::{Args, Extension, Spec};
 use crate::graph::{Error, Graph, Result};
@@ -85,22 +86,22 @@ const PUTS: usize = 1_000;
 const PROCEDURES: &[Spec] = &[
     Spec {
         name: "fastrp",
-        args: "(space, dims, iterations, weights, self_weight, normalization, sparsity, seed, types, dir, labels, start, identity, from, mix, update, otherwise, limit, restart)",
+        args: "(space, dims, iterations, weights, self_weight, normalization, sparsity, seed, types, dir, labels, start, identity, from, mix, update, otherwise, limit, after)",
         doc: "Random projections averaged over neighbours (FastRP) into a new space of unit vectors",
     },
     Spec {
         name: "propagate",
-        args: "(space, from, hops, weights, type_weights, types, dir, labels, update, otherwise, limit, restart)",
+        args: "(space, from, hops, weights, type_weights, types, dir, labels, update, otherwise, limit, after)",
         doc: "Each node's vector from an existing space blended with its neighbours', by hop and edge type, in that space's dimensions",
     },
     Spec {
         name: "pool",
-        args: "(space, from, by, radius, key, prefix, types, dir, labels, identity, max_members, update, otherwise, limit, restart)",
+        args: "(space, from, by, radius, key, prefix, types, dir, labels, identity, max_members, update, otherwise, limit, after)",
         doc: "One vector for each group of nodes (a node's surroundings, a property value, the whole graph) from its members' vectors",
     },
     Spec {
         name: "edges",
-        args: "(space, from, op, type_weight, seed, types, update, otherwise, limit, restart)",
+        args: "(space, from, op, type_weight, seed, types, update, otherwise, limit, after)",
         doc: "A vector for each edge from its endpoints' vectors and its type",
     },
     Spec {
@@ -726,17 +727,17 @@ fn quiet(g: &Graph, run: &Run, src: Option<&Space>, target: Option<&Space>) -> O
         return None;
     }
     let since = run.end;
-    if !changes::answers(g, since) {
-        return Some(format!(
-            "the database was written to since this run's last call (at {since}) and the change journal cannot say what changed"
-        ));
+    if !changes::answers_open(g, since) {
+        return Some(
+            "the database was written to since this run's last call and the change journal cannot say what changed".to_string(),
+        );
     }
     for kind in [Kind::Node, Kind::Edge, Kind::Adjacency] {
         match changes::changed_any(g, since, kind) {
             Some(false) => {}
             Some(true) => {
                 return Some(format!(
-                    "a {} changed since this run's last call (at {since})",
+                    "a {} changed since this run's last call",
                     kind.name()
                 ))
             }
@@ -804,11 +805,10 @@ fn update_base(
             "space '{name}' was written by something else since the last finished run"
         ));
     }
-    if !changes::answers(g, d.pos) {
-        return Err(format!(
-            "the change journal cannot answer for revision {}, the last finished run's (CREATE EXTENSION changes keeps one)",
-            d.pos
-        ));
+    if !changes::answers_open(g, d.pos) {
+        return Err(
+            "the change journal cannot answer for the position the last finished run left (CREATE EXTENSION changes before the run keeps one)".to_string(),
+        );
     }
     if let Some(s) = src {
         if vector::touched(g, s).removed > d.pos {
@@ -1019,10 +1019,6 @@ const COLUMNS: &[&str] = &[
     "space",
     "procedure",
     "mode",
-    "done",
-    "phase",
-    "stopped_at",
-    "handled",
     "affected",
     "recomputed",
     "written",
@@ -1071,7 +1067,11 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
             }
         },
     };
-    let restart = a.bool("restart", false);
+    if a.get("restart").is_some() {
+        return Err(Error::Msg(
+            "restart: is not taken; a call without after: starts a run again, and one with the next its last call gave carries it on".into(),
+        ));
+    }
     let update = a.bool("update", false);
     let otherwise = match a
         .str("otherwise")
@@ -1088,52 +1088,79 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
     };
 
     let existing = vector::space(g, &name);
-    let must_restart = |why: String| {
-        Error::Msg(format!(
-            "{why}, so the run on space '{name}' must start again: repeat the call with restart: true"
-        ))
+    let procedure = format!("embed.{}", job.name());
+    // A run is carried on only through the cursor its last call gave,
+    // sealed to the question it continues: other arguments are misuse.
+    let given = slices::unseal(&procedure, a)?;
+    let cursor = match given.get("after") {
+        None | Some(Value::Null) => None,
+        Some(Value::Text(t)) if t.starts_with("run:") => Some(t["run:".len()..].to_string()),
+        Some(v) => {
+            return Err(Error::Msg(format!(
+                "after: '{v}' is not a cursor an embed call gave; pass back the end row's next as it was given, or call without after: to start the run"
+            )))
+        }
     };
     // The database holds only which run is in progress (its token); the
     // run itself, its cursor and its working state are beside it.
     let marker = g
         .ext_get(NS, &run_key(&name))
         .map(|b| String::from_utf8_lossy(&b).into_owned());
+    // Why the run a cursor names cannot carry on: an answer, not misuse.
+    let start_again = |why: String| {
+        Ok(slices::cannot(
+            &End::cannot(Reason::Restart, None),
+            Some(format!(
+                "{why}, so the run on space '{name}' must start again: repeat the call without after:"
+            )),
+        ))
+    };
     let mut carried: Option<(Run, Scratch)> = None;
-    match marker {
-        Some(token) if restart => Scratch::remove(g, &token),
-        Some(token) => {
-            let mut scr = Scratch::open(g, &token).map_err(|why| {
-                must_restart(format!("a run was in progress on space '{name}' and {why}"))
-            })?;
+    match (cursor, marker) {
+        (None, Some(old)) => Scratch::remove(g, &old),
+        (None, None) => {}
+        (Some(_), None) => {
+            return start_again(format!(
+                "no run is in progress on space '{name}' (it finished, was replaced, or the call that started it was rolled back)"
+            ))
+        }
+        (Some(token), Some(m)) if token != m => {
+            return start_again(format!(
+                "the run this cursor continues is no longer the one in progress on space '{name}'"
+            ))
+        }
+        (Some(token), Some(_)) => {
+            let mut scr = match Scratch::open(g, &token) {
+                Ok(s) => s,
+                Err(why) => {
+                    return start_again(format!("a run was in progress on space '{name}' and {why}"))
+                }
+            };
             let run = match scr.run_get()?.and_then(|b| Run::decode(&b)) {
                 Some(r) => r,
                 None => {
                     Scratch::remove(g, &token);
-                    return Err(must_restart(format!(
-                        "the run on space '{name}' has no readable record"
-                    )));
+                    return start_again(format!("the run on space '{name}' has no readable record"));
                 }
             };
             if run.procedure != job.procedure() || run.config != config {
                 return Err(Error::Msg(format!(
-                    "a run of embed.{} with other arguments is in progress on space '{name}'; repeat the call with its arguments to carry it on, or pass restart: true to start this one",
+                    "after: continues a run of embed.{} with other arguments; pass it back with the arguments of the call that gave it",
                     procedure_name(run.procedure)
                 )));
             }
             if let Some(why) = quiet(g, &run, job.source(), existing.as_ref()) {
                 Scratch::remove(g, &token);
-                return Err(must_restart(why));
+                return start_again(why);
             }
             carried = Some((run, scr));
         }
-        None => {}
     }
-
     let (mut run, scr, target) = match carried {
         Some((run, scr)) => {
             let target = existing.clone().ok_or_else(|| {
                 Error::Msg(format!(
-                    "space '{name}' is gone; repeat the call with restart: true"
+                    "space '{name}' is gone; call again without after: to start the run again"
                 ))
             })?;
             (run, scr, target)
@@ -1206,6 +1233,7 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
         };
         format!("{} {}{at}", phase_name(run.phase), run.level)
     });
+    let token = cx.scr.token.clone();
     if done {
         let pos = g.log_end();
         g.ext_write(
@@ -1220,7 +1248,7 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
             )],
             vec![run_key(&name)],
         )?;
-        Scratch::remove(g, &cx.scr.token);
+        Scratch::remove(g, &token);
     } else {
         // The run record goes last, so a call that fails leaves the last
         // good one: what it wrote beside it is redone by the next call.
@@ -1232,10 +1260,6 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
         Value::Text(name.clone()),
         Value::Text(job.name().into()),
         Value::Text(mode.into()),
-        Value::Bool(done),
-        Value::Text(phase_name(run.phase).into()),
-        stopped.clone().map(Value::Text).unwrap_or(Value::Null),
-        Value::Int(cx.handled as i64),
         Value::Int(run.affected as i64),
         Value::Int(run.recomputed as i64),
         Value::Int(run.written as i64),
@@ -1249,10 +1273,19 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
     ];
     let mut r = QueryResult::table(COLUMNS.iter().map(|c| c.to_string()).collect(), vec![row]);
     r.touched = cx.handled as usize;
+    let end = if done {
+        End::complete()
+    } else {
+        End::more(Some(slices::seal(
+            &procedure,
+            a,
+            &Value::Text(format!("run:{token}")),
+        )))
+    };
     r.message = Some(if done {
         format!(
-            "embed.{} {mode} of space '{name}' is done: {} vectors written, {} removed{}; it is not recorded complete: CALL vector.complete(space: '{name}') records it",
-            job.name(),
+            "{procedure} {mode} of space '{name}' is done after {} records in this call: {} vectors written, {} removed{}; it is not recorded complete: CALL vector.complete(space: '{name}') records it",
+            cx.handled,
             run.written,
             run.removed,
             if run.update {
@@ -1263,12 +1296,12 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
         )
     } else {
         format!(
-            "embed.{} {mode} of space '{name}' stopped at {} after {} records; repeat the call with the same arguments to carry it on",
-            job.name(),
+            "{procedure} {mode} of space '{name}' stopped at {} after {} records; to carry it on, repeat the call with after: set to the end row's next",
             stopped.unwrap_or_default(),
             cx.handled
         )
     });
+    slices::finish(&mut r, &end);
     Ok(r)
 }
 
@@ -1402,7 +1435,11 @@ fn collect(g: &mut Graph, run: &mut Run, cx: &mut Cx, kinds: &[Kind], tag: u8) -
             let k = Kind::ALL[run.cursor[0] as usize % 3];
             (k, u64::from_be_bytes(run.cursor[1..].try_into().unwrap()))
         });
-        let (list, more) = changes::since(g, run.base, kinds, after, SCAN)?;
+        let (list, more) = changes::since_open(g, run.base, kinds, after, SCAN).ok_or_else(|| {
+            Error::Msg(
+                "the change journal stopped answering for this update's base while it ran; repeat the call without after: to start again".into(),
+            )
+        })?;
         for e in &list {
             if !cx.take()? {
                 return Ok(false);

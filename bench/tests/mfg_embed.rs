@@ -189,13 +189,18 @@ fn every_space_brought_up_to_date_after_changes_is_a_full_runs_bytes() {
             "{}, update: true, limit: 500)",
             c.replace("{}", &name).trim_end_matches(')')
         );
+        let mut call = up.clone();
         loop {
-            let r = q(&mut g, &up);
-            let done = r.columns.iter().position(|c| c == "done").unwrap();
+            let r = q(&mut g, &call);
             assert_eq!(r.rows[0][2], Value::from("update"));
-            if r.rows[0][done] == Value::Bool(true) {
+            let (_, end) = glider::ext::slices::split(&r).unwrap();
+            if end.complete_() {
                 break;
             }
+            let Some(Value::Text(next)) = end.next else {
+                panic!("{:?}", r.message)
+            };
+            call = format!("{}, after: '{next}')", up.trim_end_matches(')'));
         }
         q(&mut g, &c.replace("{}", "reference"));
         assert_eq!(vectors(&g, &name), vectors(&g, "reference"), "{c}");

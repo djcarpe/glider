@@ -1358,7 +1358,7 @@ pub fn plan(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     if let Some((name, k)) = &kept {
         msg.push_str(&format!(
             "; dictionary '{name}' computed at revision {}, {}",
-            k.meta.at,
+            super::shown_at(g, k.meta.at),
             if k.fresh {
                 "fresh"
             } else {
@@ -1370,7 +1370,8 @@ pub fn plan(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         msg.push_str(&format!("; kept as '{name}'"));
     }
     let next = if after == 0 { shown + 1 } else { after + shown };
-    if next <= total_cands {
+    let more = next <= total_cands;
+    if more {
         msg.push_str(&format!(
             "; more candidates: CALL structure.plan again with after: {next} and the same arguments"
         ));
@@ -1378,6 +1379,7 @@ pub fn plan(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let mut r = QueryResult::table(columns, rows);
     r.message = Some(msg);
     r.touched = touched;
+    super::end(&mut r, more.then_some(next as u64));
     Ok(r)
 }
 
@@ -1774,7 +1776,7 @@ pub fn open_dict(g: &Graph, name: &str, fresh: Fresh) -> Result<(DictMeta, bool)
     if !ok && fresh == Fresh::Require {
         return Err(Error::Msg(format!(
             "the dictionary kept as '{name}' was made at revision {} and the database has changed since; plan again with store: '{name}', or use it with fresh: \"report\"",
-            meta.at
+            super::shown_at(g, meta.at)
         )));
     }
     Ok((meta, ok))
@@ -2033,7 +2035,7 @@ pub fn dictionaries(g: &mut Graph) -> Result<QueryResult> {
         let stored = stored_bytes(g, &name);
         rows.push(vec![
             Value::Text(name),
-            Value::Int(m.at as i64),
+            Value::Int(super::shown_at(g, m.at) as i64),
             Value::Bool(is_fresh(g, m.at)),
             Value::Text(m.hash),
             Value::Int(m.templates as i64),

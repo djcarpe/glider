@@ -66,9 +66,20 @@ fn text(v: &Value) -> String {
 type Row = (String, String, String, String, String);
 
 fn rows(r: &QueryResult) -> Vec<Row> {
-    assert_eq!(r.columns, ["check", "severity", "kind", "id", "detail"]);
-    r.rows
+    assert_eq!(
+        r.columns,
+        ["check", "severity", "kind", "id", "detail", "slice"]
+    );
+    // The end row says, as data, what the partial summary says.
+    let (own, end) = glider::ext::slices::split(r).expect("the end row");
+    let partial = own
         .iter()
+        .find(|r| r[2] == Value::from("partial"))
+        .map(|r| r[3].clone());
+    // The partial summary offers the same sealed cursor as the end row.
+    assert_eq!(end.next, partial);
+    assert!(end.answered());
+    own.iter()
         .map(|r| {
             (
                 text(&r[0]),
@@ -1095,7 +1106,7 @@ fn the_rows_cap_ends_a_slice_and_the_cursor_carries_on() {
     }
     g.commit().unwrap();
     let r = check(&mut g, "checks: ['orphans']");
-    assert_eq!(r.len(), glider::ext::check::MAX_ROWS + 1);
+    assert_eq!(r.len(), glider::ext::check::ROW_ROOM + 1);
     let last = r.last().unwrap();
     assert_eq!((last.1.as_str(), last.2.as_str()), ("summary", "partial"));
     let (all, calls) = in_slices(&mut g, "checks: ['orphans']", u64::MAX / 2);

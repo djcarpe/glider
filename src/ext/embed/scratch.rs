@@ -241,6 +241,12 @@ impl Scratch {
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             u64::from_le_bytes(r)
         );
+        // Live before its directory exists, so that another graph's
+        // cleanup never takes it for a leftover.
+        live()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.clone(), g.telemetry_id());
         let dir = base(g).join(format!("run-{token}"));
         let store = match std::fs::create_dir_all(&dir) {
             Ok(()) => Store::Dir {
@@ -259,10 +265,6 @@ impl Scratch {
                 }
             }
         };
-        live()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(token.clone(), g.telemetry_id());
         Ok(Scratch { token, store })
     }
 
@@ -339,7 +341,10 @@ impl Scratch {
         let Ok(list) = std::fs::read_dir(base(g)) else {
             return;
         };
-        let lv = live().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Held for the whole walk: a run made meanwhile by another graph
+        // is entered as live before its directory exists, so it cannot be
+        // taken for a leftover between the walk's look and its removal.
+        let lv = live().lock().unwrap_or_else(|e| e.into_inner());
         let mine = g.path().is_some();
         for e in list.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();

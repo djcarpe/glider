@@ -66,7 +66,8 @@ for (const [space, targets] of [
   ['s0', ids(nodes)], ['s1', ids(nodes)], ['s2', ids(nodes)], ['s3', ids(nodes)],
   ['s4', "keys: ['k=0', 'k=1', 'k=2', 'k=3']"], ['s5', "keys: ['graph']"], ['s6', ids(edges)],
 ]) {
-  for (const row of query(`CALL vector.get(space: '${space}', ${targets})`).rows) {
+  // The last row is the end row of an answer (glider::ext::slices).
+  for (const row of query(`CALL vector.get(space: '${space}', ${targets})`).rows.slice(0, -1)) {
     eat(enc.encode(String(row[0])))
     for (const x of row[4] ?? []) eat(new Uint8Array(new Float32Array([x]).buffer))
   }

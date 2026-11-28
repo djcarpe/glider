@@ -28,6 +28,7 @@ pub mod changes;
 pub mod check;
 pub mod context;
 pub mod embed;
+pub mod slices;
 pub mod structure;
 pub mod text;
 pub mod vector;

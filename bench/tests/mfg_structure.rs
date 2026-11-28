@@ -39,7 +39,7 @@ fn gen(seed: u64, nodes: u64) -> (Graph, Vec<Json>) {
 }
 
 fn run(g: &mut Graph, src: &str) -> QueryResult {
-    query::execute(g, src).unwrap_or_else(|e| panic!("{src}: {e}"))
+    glider_bench::own_rows(query::execute(g, src).unwrap_or_else(|e| panic!("{src}: {e}")))
 }
 
 #[test]

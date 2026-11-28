@@ -14,7 +14,21 @@ use glider::store::{Op, Sync};
 use glider::value::Value;
 
 fn q(g: &mut Graph, src: &str) -> QueryResult {
-    query::execute(g, src).unwrap_or_else(|e| panic!("{src}: {e}"))
+    own(query::execute(g, src).unwrap_or_else(|e| panic!("{src}: {e}")))
+}
+
+/// A result without the end row and `slice` column of an answer in slices
+/// (docs/EXTENSIONS.md, "Answers in slices"), which says as data what the
+/// message says of a next slice.
+fn own(mut r: QueryResult) -> QueryResult {
+    if let Some((rows, end)) = glider::ext::slices::split(&r) {
+        let more = r.message.as_deref().is_some_and(|m| m.contains("; more"));
+        assert_eq!(end.next.is_some(), more, "{:?}", r.message);
+        assert!(end.answered());
+        r.rows = rows;
+        r.columns.pop();
+    }
+    r
 }
 
 fn qp(g: &mut Graph, src: &str, params: &[(&str, Value)]) -> QueryResult {
@@ -22,7 +36,7 @@ fn qp(g: &mut Graph, src: &str, params: &[(&str, Value)]) -> QueryResult {
         .iter()
         .map(|(k, v)| (k.to_string(), v.clone()))
         .collect();
-    query::execute_with(g, src, &p).unwrap_or_else(|e| panic!("{src}: {e}"))
+    own(query::execute_with(g, src, &p).unwrap_or_else(|e| panic!("{src}: {e}")))
 }
 
 fn err(g: &mut Graph, src: &str, params: &[(&str, Value)]) -> String {
@@ -1749,7 +1763,10 @@ fn the_record_that_a_space_is_current_is_not_trusted_where_it_must_not_be() {
     q(&mut g, "BEGIN");
     put(&mut g, "s", &docs[2..], &[vec![1.0, 1.0]]);
     q(&mut g, "CALL vector.complete(space: 's')");
-    assert_eq!(current_of(&mut g, "s"), "yes");
+    // G18: recorded only by the open block, with its pending put, so it is
+    // not claimed (it was "yes" before, a claim the rollback below took
+    // back).
+    assert_eq!(current_of(&mut g, "s"), "unknown");
     err(
         &mut g,
         &format!(

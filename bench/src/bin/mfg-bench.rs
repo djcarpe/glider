@@ -103,7 +103,8 @@ impl Run<'_> {
     ) -> Result<(QueryResult, f64), String> {
         let t = Instant::now();
         let r = query::execute_with(&mut self.g, src, params).map_err(|e| format!("{src}: {e}"))?;
-        Ok((r, t.elapsed().as_secs_f64() * 1e3))
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        Ok((glider_bench::own_rows(r), ms))
     }
 }
 
@@ -1694,13 +1695,22 @@ fn embed_call(run: &mut Run, src: &str) -> Result<Cost, String> {
     let t = Instant::now();
     let mut calls = 0;
     let mut scratch_peak = 0;
+    let mut call = src.to_string();
     let r = loop {
-        let (r, _) = run.run(src, &[])?;
+        // The end row says where the run stopped: read it, not the rows
+        // `Run::run` keeps.
+        let r = query::execute(&mut run.g, &call).map_err(|e| format!("{call}: {e}"))?;
         calls += 1;
-        if cell(&r, 0, "done") == Value::Bool(true) {
+        let (_, end) = glider::ext::slices::split(&r)
+            .ok_or_else(|| format!("{call}: no end row in {:?}: {:?}", r.columns, r.rows))?;
+        if end.complete_() {
             break r;
         }
+        let Some(Value::Text(next)) = end.next else {
+            return Err(format!("{src}: {:?}", r.message));
+        };
         scratch_peak = scratch_peak.max(dir_bytes(&scratch_dir(&run.g)));
+        call = format!("{}, after: '{next}')", src.trim_end_matches(')'));
     };
     let ms = t.elapsed().as_secs_f64() * 1e3;
     let (_, peak) = rss_mb();
