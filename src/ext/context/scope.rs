@@ -7,14 +7,16 @@
 //! edge to it is not followed. The call then answers as it would on a copy
 //! of the graph from which every node outside the scope had been deleted.
 //!
-//! Exact means the same value of the same type, bit for bit
-//! ([`exact`](crate::ext::structure::exact)): `1` is not `1.0`, `0.0` is
+//! Exact means the same value of the same type, bit for bit: `1` is not `1.0`, `0.0` is
 //! not `-0.0`, and a list value matches nothing. The engine's own
 //! comparison equates an integer with a float, which past 2^53 is not
 //! exact, so it is not used here.
 
+use std::cell::RefCell;
+
 use crate::ext::Args;
 use crate::graph::{Error, Graph, Result};
+use crate::types::IdMap;
 use crate::value::Value;
 
 /// The options of `retrieve`, every one of them: a call that uses any
@@ -125,16 +127,30 @@ pub(super) struct Scope {
     /// Some: a node's value of this key (its string id, `None` when the
     /// database has never seen the key) must be one of `values`.
     key: Option<Option<u32>>,
-    /// The allowed values, each as its exact encoding.
-    values: Vec<Vec<u8>>,
+    /// The allowed values.
+    values: Vec<Value>,
     /// The label names, for scanning their members.
     pub label_names: Vec<String>,
+    /// What the walk has asked already (a node is asked once for each
+    /// adjacency entry that reaches it), up to [`REMEMBER`] nodes.
+    known: RefCell<IdMap<bool>>,
 }
 
-fn exact(v: &Value) -> Vec<u8> {
-    let mut b = Vec::new();
-    crate::ext::structure::exact(&mut b, v);
-    b
+/// The most nodes a call remembers the answer for.
+const REMEMBER: usize = 1 << 20;
+
+/// The same value of the same type, bit for bit for a float: what
+/// the encoding `structure` compares values by makes alike.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Float(x), Value::Float(y)) => {
+            x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
+        }
+        (Value::Text(x), Value::Text(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        _ => false,
+    }
 }
 
 impl Scope {
@@ -209,7 +225,7 @@ impl Scope {
                     }
                 }
                 s.key = Some(g.strings.lookup(&key));
-                s.values = values.iter().map(exact).collect();
+                s.values = values;
                 s.on = true;
             }
         }
@@ -219,7 +235,19 @@ impl Scope {
     /// Whether node `id` may be seen (and exists).
     #[inline]
     pub fn sees(&self, g: &Graph, id: u64) -> bool {
-        !self.on || self.check(g, id)
+        !self.on || self.remembered(g, id)
+    }
+
+    fn remembered(&self, g: &Graph, id: u64) -> bool {
+        if let Some(&k) = self.known.borrow().get(&id) {
+            return k;
+        }
+        let k = self.check(g, id);
+        let mut known = self.known.borrow_mut();
+        if known.len() < REMEMBER {
+            known.insert(id, k);
+        }
+        k
     }
 
     fn check(&self, g: &Graph, id: u64) -> bool {
@@ -235,11 +263,7 @@ impl Scope {
             let Some(v) = key.and_then(|k| n.prop(k)) else {
                 return false;
             };
-            if matches!(v, Value::List(_)) {
-                return false;
-            }
-            let e = exact(&v);
-            if !self.values.contains(&e) {
+            if !self.values.iter().any(|x| same(x, &v)) {
                 return false;
             }
         }
@@ -276,7 +300,7 @@ impl Scope {
                     {
                         return true;
                     }
-                    if !self.sees(g, id) {
+                    if !self.check(g, id) {
                         return true;
                     }
                     match f(id) {
