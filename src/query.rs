@@ -2188,6 +2188,9 @@ algorithms (CALL name(arg: value, ...))
   toposort(type, top)                              cycle(type)
   levels(type, top, write)                         reduce(type, top)
   mst(type, weight)                                subgraph(from, depth, dir, type)
+  louvain(type, iterations, levels, level, identity, summary, after, limit)
+  ppr(seeds, weights, alpha, epsilon, depth, dir, types, labels, normalize, after, limit)
+  steiner(nodes, dir, type, identity, after, limit)
 
 common args:  dir: "out" | "in" | "both"   type: "KNOWS"   weight: "cost"
               top: 10 (rows returned)      write: "score" (store result on nodes)
