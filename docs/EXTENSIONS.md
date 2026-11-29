@@ -179,6 +179,7 @@ same in words, but its wording is not, and may change.
   |---|---|
   | `stale` | `fresh: "require"` was asked and the kept record (or the space searched) is not known to be fresh; `kept`, `revision` and `fresh` say which keeping and how it stands, and the message is the one the error used to carry. Recompute it, or ask with `fresh: "report"` |
   | `replaced` | the cursor continues a keeping of the record that is gone: it was kept again or dropped since the answer's first slice. Ask again from the start, without `after:` |
+  | `keep_again` | the record was kept by an earlier version that does not record what it holds, so it is answered only whole, and this answer does not fit in one slice; no cursor is handed out. Keep it again (`structure.colors(store:)` or `structure.plan(store:)`), then read it in slices |
 
   For every journal reason but `ahead`, rebuild what was derived from a scan of the
   graph, then ask from a revision at or above `oldest` (or, without one,
@@ -193,7 +194,10 @@ same in words, but its wording is not, and may change.
     other arguments, either is refused as an error. An `after:` you build
     yourself for `check.run`, `structure` or `vector` (a bare id or
     number) is a position you chose and is taken as it is, unchecked; the
-    journal takes no position it did not give.
+    journal takes no position it did not give. A cursor of `check.run`,
+    `structure` or `vector` changed in any character (cut short, retyped,
+    its parts mixed with another's) is refused as an error: everything in
+    it that decides what the next slice says is under one check digest.
   - A cursor is good only on the database that issued it, at or past the
     revision it carries. `changes.since` checks both: a database behind
     the cursor's watermark answers `ahead`; a database of another

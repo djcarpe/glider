@@ -94,8 +94,13 @@ tests cite them.
   `kept`) is built from content (records written, what was kept) together
   with a committed revision and the lineage, never from positions alone.
   Two states or keepings that can differ never share an identity; where
-  the engine cannot tell, it says so (`stale`, `replaced`), never "fresh"
-  or "the same".
+  the engine cannot tell, it says so (`stale`, `replaced`, `keep_again`),
+  never "fresh" or "the same". The limit is D2's: a committed revision of
+  one lineage is taken to name one state, which a restored copy written
+  to breaks, and so does a power loss under the default `sync: normal`,
+  which can lose acknowledged commits while keeping the lineage, so a
+  cursor taken before it may continue as fresh over another committed
+  state at the same revision.
 
 ## Revision (*built*)
 
@@ -530,12 +535,22 @@ What is true now:
   same metadata over other data, had the same `kept`, so a cursor carried
   rows of both keepings into one complete answer. Now:
   - *The state an answer read* is the lineage, the committed revision
-    and `Graph::pending_digest`: a 64-bit digest the database folds each
-    record of the open transaction into as it is logged (`Db::log`, the
-    one place records are appended), reset at commit and rollback. Equal
-    pending writes over one committed state are one state; other writes
-    that reach the same positions, after a rollback, a close or a crash,
-    are another. A committed revision of one lineage names one state
+    and `Graph::pending_digest`. Since the second review that digest is
+    built from what the database has anyway, a few operations a record
+    (it first hashed every byte of every record, which made a transaction
+    writing 200 values of 256 KiB 1.7 to 2.3 times slower for every
+    writer, used or not): the number of transactions the handle has
+    ended (committed or rolled back), so no two transactions of one
+    handle share it, whatever they wrote or reached; the number of
+    records this one logged; and each record's length and the CRC-32
+    its log frame already carries, folded in as it is logged (`Db::log`,
+    the one place records are appended). Across handles (a reopen, a
+    recovery) that leaves the records' lengths and checksums: two
+    different transactions reaching the same positions share a digest
+    only if every record that differs has the same length and CRC-32
+    (2^-32 a differing record). A memory graph without a log has no
+    checksums and needs none: it lives only as long as its handle, and
+    another memory graph is another database (limit B). A committed revision of one lineage names one state
     across a reopen and a recovery (D2), so slices on the committed state
     stay fresh across them. Deterministic: no clock, no randomness, the
     same bytes on both tiers, every toolchain and wasm. And stale is
@@ -555,9 +570,21 @@ What is true now:
     content, same position, same metadata) share `kept`, since a reader
     cannot be harmed by continuing across them; any difference in content
     gives another, on one database or on two copies that diverged. A
-    colouring record of version 1 (kept before this) has no content
-    digest: its first slice reads as before, and any continuation is
-    refused as `replaced` with a message saying to keep it again. A
+    colouring record of version 1 (kept before this; no released build
+    wrote one) has no content digest, so it is answered only whole: an
+    answer that fits in one slice is given as before, one that does not is
+    refused at its first slice with a reason of its own, `keep_again`, and
+    no cursor (second review: refusing only continuations as `replaced`
+    sent a caller following the documents round for ever). No answer hands
+    out a `next` it is certain to refuse.
+  - *A cursor is sealed whole* (second review). The mode letter (and so
+    "already stale"), the state digest and the revision were outside the
+    cursor's check: turning `F` into `f` by hand made the next slice say
+    fresh. A cursor now ends with a digest of everything before it, and
+    one changed in any character, cut short or spliced from two is
+    refused as an error (`a_cursor_changed_in_any_character_is_refused`
+    tries every character, every cut and a splice). Recomputing the
+    digest on purpose is outside this. A
     vector space's `kept` identifies its definition record (name,
     definition, the position it was made at), not its vectors: putting or
     deleting vectors leaves it unchanged, and a space dropped and made
@@ -581,8 +608,11 @@ What is true now:
     the procedure's own check costs nothing. Shown by
     `a_kept_colouring_said_fresh_equals_a_recomputation` (the review's
     model, extended with rolled-back writes and keepings and `CLEAR`) and
-    measured below. The newest record adds about 16 bytes to each record
-    the journal writes; no record or frame is added. One consequence: a
+    measured below. The newest position adds 22 bytes to each record the
+    journal logs (a journaled property set logs 78 bytes instead of 56);
+    no record or frame is added, and the stored journal holds one record
+    of it in all, so its size per entry is unchanged. The cost on writes
+    is in `bench/KNOWLEDGE.md`. One consequence: a
     journal reaches its first sweep after fewer entries than before
     (`look_at` is a bound in log bytes), so the fixture of
     `review_g5_cap.rs` that filled to the edge of a sweep now waits for
