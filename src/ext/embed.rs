@@ -123,8 +123,8 @@ const PROCEDURES: &[Spec] = &[
 /// procedure handles goes here, the only place this extension's loops
 /// count.
 #[inline]
-fn step(_n: u64) -> Result<()> {
-    Ok(())
+fn step(n: u64) -> Result<()> {
+    crate::meter::steps(n)
 }
 
 // ------------------------------------------------------------ randomness
@@ -288,18 +288,33 @@ impl Follow {
     /// The followed edges at `id`: in the direction followed, or against
     /// it (`back`): the nodes whose vectors use this one's. Outgoing then
     /// incoming, each by (type, edge id): the same order on both tiers.
-    fn each(&self, g: &Graph, id: u64, back: bool, mut f: impl FnMut(Adj)) {
+    /// One statement step an edge, counted as it goes, so that a hub's
+    /// adjacency stops when the budget does.
+    fn each(&self, g: &Graph, id: u64, back: bool, mut f: impl FnMut(Adj)) -> Result<()> {
         let d = if back { flip(self.dir) } else { self.dir };
-        g.for_each_adj(id, d, None, |a| {
+        let mut tally = crate::meter::Tally::new();
+        let mut stop = false;
+        g.for_each_adj_while(id, d, None, |a| {
             if self.ok(a.etype) {
-                f(a)
+                f(a);
+                if tally.spent(1) {
+                    stop = true;
+                    return false;
+                }
             }
+            true
         });
+        if stop || tally.flush() {
+            crate::meter::check()?;
+        }
+        Ok(())
     }
 
+    /// Followed edges at `id`. Counted as [`Follow::each`]; a stop sticks
+    /// and is returned by the statement's next step.
     fn degree(&self, g: &Graph, id: u64) -> u64 {
         let mut n = 0;
-        self.each(g, id, false, |_| n += 1);
+        let _ = self.each(g, id, false, |_| n += 1);
         n
     }
 }
@@ -566,6 +581,10 @@ struct Run {
     calls: u64,
     /// Why a full run was made when an update was asked for.
     why: String,
+    /// The most steps and milliseconds one record of this run has taken
+    /// under a budget, for later calls to end their pieces in time.
+    max_steps: u64,
+    max_ms: u64,
     /// A call of this run is under way: set (in the run's scratch) before
     /// a call writes anything, cleared when it ends. Found set, the last
     /// call failed or was stopped, and what it left beside the database
@@ -577,7 +596,7 @@ struct Run {
     end: u64,
 }
 
-const RUN_VERSION: u8 = 3;
+const RUN_VERSION: u8 = 4;
 
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(&(b.len() as u32).to_be_bytes());
@@ -626,6 +645,8 @@ impl Run {
             self.steps,
             self.calls,
             self.end,
+            self.max_steps,
+            self.max_ms,
         ] {
             out.extend_from_slice(&n.to_be_bytes());
         }
@@ -657,6 +678,8 @@ impl Run {
         run.steps = r.u64()?;
         run.calls = r.u64()?;
         run.end = r.u64()?;
+        run.max_steps = r.u64()?;
+        run.max_ms = r.u64()?;
         run.config = String::from_utf8(r.bytes()?).ok()?;
         run.why = String::from_utf8(r.bytes()?).ok()?;
         run.cursor = r.bytes()?;
@@ -909,11 +932,15 @@ struct Out {
     dels: Vec<Vec<u8>>,
     items: Vec<vector::Item>,
     gone: Vec<Target>,
+    /// Vectors put or removed so far in this call (each a statement step
+    /// in `vector`), to tell a record's own work from writing them.
+    flushed: u64,
 }
 
 impl Out {
     fn new() -> Out {
         Out {
+            flushed: 0,
             puts: Vec::new(),
             pend: std::collections::HashSet::new(),
             dels: Vec::new(),
@@ -966,6 +993,7 @@ impl Out {
     }
     fn flush_vectors(&mut self, g: &mut Graph, s: &Space) -> Result<()> {
         let items = std::mem::take(&mut self.items);
+        self.flushed += (items.len() + self.gone.len()) as u64;
         if !items.is_empty() {
             fail_point()?;
             vector::put(g, s, &items)?;
@@ -994,10 +1022,16 @@ fn key(tag: u8, num: u32, rest: &[u8]) -> Vec<u8> {
 }
 
 /// Up to `n` records under `prefix` after `after` (a whole key).
+/// Up to `n` records under `prefix` after `after` (a whole key). A long
+/// scan looks at the statement's budget every `meter::SCAN` records and
+/// ends early once it is stopped (the next step then returns the error).
 fn scan(g: &Graph, prefix: &[u8], after: Option<&[u8]>, n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
     g.ext_scan_after(NS, prefix, after, &mut |k, v| {
         out.push((k.to_vec(), v.to_vec()));
+        if out.len() % crate::meter::SCAN == 0 && crate::meter::poll() {
+            return false;
+        }
         out.len() < n
     });
     out
@@ -1024,13 +1058,140 @@ struct Cx {
     left: u64,
     /// Records handled in this call.
     handled: u64,
+    /// The statement's budget, when it has one.
+    budget: Option<Budget>,
+}
+
+/// What a call watches to end its piece before the statement's budget runs
+/// out: the most steps and time one record has taken (this run's, and
+/// what the process has seen of runs of the same space and arguments), and
+/// where the record under way started.
+#[derive(Clone, Debug, Default)]
+struct Budget {
+    max_steps: u64,
+    max_ms: u64,
+    /// Steps left, and vectors written so far, when the record under way
+    /// started.
+    at_steps: Option<u64>,
+    at_flushed: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    at_time: Option<std::time::Instant>,
+    /// Milliseconds and steps left when the call started.
+    ms_at_start: Option<u64>,
+    steps_at_start: Option<u64>,
+}
+
+impl Budget {
+    /// Fold the record that just ended into the most a record takes.
+    fn close(&mut self, steps: Option<u64>, flushed: u64) {
+        if let (Some(a), Some(now)) = (self.at_steps, steps) {
+            let own = a
+                .saturating_sub(now)
+                .saturating_sub(flushed - self.at_flushed);
+            self.max_steps = self.max_steps.max(own);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(t) = self.at_time {
+            self.max_ms = self.max_ms.max(t.elapsed().as_millis() as u64 + 1);
+        }
+    }
+}
+
+/// A call stopped by the budget, in the middle of a record or after its
+/// last: remember that a record may take all that was left when it
+/// started, so that the next call refuses a budget that cannot hold it
+/// rather than starting it again. Nothing beside the database has changed
+/// (scratch pages are written back only at the end of a call), and the
+/// statement rolls back what it wrote.
+fn note_stop(cx: &Cx, cost_key: &(u64, String, u64)) {
+    if !crate::meter::stopped() {
+        return;
+    }
+    let Some(b) = &cx.budget else { return };
+    // Stopped before its first record: no budget of this size holds the
+    // call, so the next one is refused.
+    let steps = match (cx.handled, b.at_steps) {
+        (0, _) | (_, None) => b
+            .steps_at_start
+            .map_or(b.max_steps, |a| a.saturating_add(1)),
+        (_, Some(a)) => a.saturating_add(1),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let ms = b
+        .at_time
+        .map_or(b.max_ms, |t| t.elapsed().as_millis() as u64 + 1);
+    #[cfg(target_arch = "wasm32")]
+    let ms = b.max_ms;
+    let mut c = costs().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = c.entry(cost_key.clone()).or_insert((0, 0, 0));
+    entry.0 = entry.0.max(steps).max(b.max_steps);
+    entry.1 = entry.1.max(ms).max(b.max_ms);
+}
+
+/// The most a record has taken, by graph object, space and arguments: kept
+/// in the process, so that a run started again after a budget stopped its
+/// first record knows to refuse a budget that cannot hold it.
+fn costs() -> &'static std::sync::Mutex<BTreeMap<(u64, String, u64), (u64, u64, u64)>> {
+    static COSTS: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<(u64, String, u64), (u64, u64, u64)>>,
+    > = std::sync::OnceLock::new();
+    COSTS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
 
 impl Cx {
-    /// Take one unit of work: false when the call's limit is reached.
+    /// Take one unit of work: false when the call's piece ends here, at
+    /// its limit, or (under a budget) when its changes fill the scratch
+    /// cache or when what is left could not hold another record of the
+    /// largest size seen and the writes still to make. The first record of
+    /// a call that a budget cannot hold is refused, with a message saying
+    /// so, rather than started.
     fn take(&mut self) -> Result<bool> {
         if self.left == 0 {
             return Ok(false);
+        }
+        // Under a budget, end before a changed page must be written back
+        // in the middle (which marks the run busy, so that a stop after it
+        // would cost the run). With none there is no stop to guard
+        // against, and the call goes on as before.
+        if self.handled > 0 && self.budget.is_some() && self.scr.nearly_full() {
+            return Ok(false);
+        }
+        if let Some(b) = self.budget.as_mut() {
+            let (steps, ms) = crate::meter::remaining().unwrap_or((None, None));
+            b.close(steps, self.out.flushed);
+            let pending = (self.out.items.len() + self.out.gone.len()) as u64 + 1;
+            if let Some(left) = steps {
+                let need = b.max_steps + pending;
+                if left <= need {
+                    if self.handled > 0 {
+                        return Ok(false);
+                    }
+                    if b.max_steps > 0 {
+                        return Err(Error::Msg(format!(
+                            "the statement's step budget leaves {left} steps, and a record of this run takes up to {} with {pending} more to write: too little for one record; give max_steps of more than {need} plus what the statement takes before the call",
+                            b.max_steps
+                        )));
+                    }
+                }
+            }
+            if let (Some(left), Some(start)) = (ms, b.ms_at_start) {
+                if self.handled > 0 && (left * 2 < start || left < b.max_ms * 2) {
+                    return Ok(false);
+                }
+                if self.handled == 0 && b.max_ms > 0 && left < b.max_ms {
+                    return Err(Error::Msg(format!(
+                        "the statement's time budget leaves {left} ms, and a record of this run takes up to {} ms: too little for one record; give max_millis of more than {}",
+                        b.max_ms,
+                        b.max_ms * 2
+                    )));
+                }
+            }
+            b.at_steps = steps;
+            b.at_flushed = self.out.flushed;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                b.at_time = Some(std::time::Instant::now());
+            }
         }
         step(1)?;
         self.left -= 1;
@@ -1134,7 +1295,45 @@ fn phase_name(phase: u8) -> &'static str {
 
 /// Run a job's call: carry on its run, or start one (full, or an update
 /// when asked and the journal can answer), within `limit:` records.
+/// Run one call of a procedure. Under a budget, a call the budget stopped
+/// before it started a record is remembered, so that the next call under
+/// no more is refused at once rather than stopped there again.
 fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
+    let Some((steps, _)) = crate::meter::remaining() else {
+        return drive_run(g, a, job, &mut false);
+    };
+    let def = job.definition();
+    let key = (
+        g.telemetry_id(),
+        def.name.clone(),
+        digest_of(def.config.as_deref().unwrap_or_default()),
+    );
+    let before = costs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .map_or(0, |c| c.2);
+    if let Some(left) = steps {
+        if before > 0 && left < before {
+            return Err(Error::Msg(format!(
+                "the statement's step budget leaves {left} steps, and this call takes {before} before its first record: too little for one record; give max_steps of more than {before} plus what the statement takes before the call"
+            )));
+        }
+    }
+    let mut reached = false;
+    let r = drive_run(g, a, job, &mut reached);
+    if r.is_err() && !reached && crate::meter::stopped() {
+        if let Some(left) = steps {
+            let mut c = costs().lock().unwrap_or_else(|e| e.into_inner());
+            let e = c.entry(key).or_insert((0, 0, 0));
+            e.2 = e.2.max(left.saturating_add(1));
+        }
+    }
+    r
+}
+
+/// `reached`: set when a call that fails had started a record.
+fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Result<QueryResult> {
     require_vector(g)?;
     sweep_orphans(g)?;
     let def = job.definition().clone();
@@ -1323,6 +1522,21 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
     run.busy = true;
     scr.arm(run.encode());
     let before = g.log_end();
+    let cost_key = (g.telemetry_id(), name.clone(), digest_of(&config));
+    let budget = crate::meter::remaining().map(|(steps, ms)| {
+        let seen = costs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cost_key)
+            .map_or((0, 0), |c| (c.0, c.1));
+        Budget {
+            max_steps: run.max_steps.max(seen.0),
+            max_ms: run.max_ms.max(seen.1),
+            ms_at_start: ms,
+            steps_at_start: steps,
+            ..Budget::default()
+        }
+    });
     let mut cx = Cx {
         target,
         scr,
@@ -1330,14 +1544,40 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
         out: Out::new(),
         left: limit,
         handled: 0,
+        budget,
     };
     let mut done = false;
-    if job.advance(g, &mut run, &mut cx)? {
-        run.next(CLEANUP);
-        done = true;
+    match job.advance(g, &mut run, &mut cx) {
+        Ok(true) => {
+            run.next(CLEANUP);
+            done = true;
+        }
+        Ok(false) => {}
+        Err(e) => {
+            *reached = cx.handled > 0;
+            note_stop(&cx, &cost_key);
+            return Err(e);
+        }
+    }
+    if let Some(b) = cx.budget.as_mut() {
+        let steps = crate::meter::remaining().and_then(|r| r.0);
+        b.close(steps, cx.out.flushed);
+        run.max_steps = b.max_steps;
+        run.max_ms = b.max_ms;
+        let mut c = costs().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = c.entry(cost_key.clone()).or_insert((0, 0, 0));
+        entry.0 = entry.0.max(b.max_steps);
+        entry.1 = entry.1.max(b.max_ms);
     }
     let target = cx.target.clone();
-    cx.out.flush(g, &target)?;
+    // The last writes, and a last look at the budget: nothing below may
+    // be stopped, for the scratch files are written back below and a
+    // statement stopped after that would roll back what they record.
+    if let Err(e) = cx.out.flush(g, &target).and_then(|_| crate::meter::check()) {
+        *reached = cx.handled > 0;
+        note_stop(&cx, &cost_key);
+        return Err(e);
+    }
     run.steps += cx.handled;
     let stopped = (!done).then(|| {
         let at = if run.cursor.len() == 8 {
@@ -1786,8 +2026,7 @@ fn widen(
                 let mut nb = BTreeSet::new();
                 follow.each(g, id, back, |a| {
                     nb.insert(a.other);
-                });
-                step(nb.len() as u64)?;
+                })?;
                 for o in nb {
                     if mark_new(cx, tag, o, run.level)? && tag == b'a' {
                         run.affected += 1;

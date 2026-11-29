@@ -290,6 +290,12 @@ nothing to set up for either.
   `glider::meter::Count` and pick the counter once:
   `if meter::active() { run(g, Tally::new()) } else { run(g, Free) }`; with
   `Free` every count compiles away, as the built-in algorithms do.
+- **Ending a piece in time.** A procedure that answers in slices can end
+  its piece before the budget runs out, as it does at `limit:`, rather
+  than be stopped: `glider::meter::remaining()` gives the steps and
+  milliseconds the statement has left (`None` for one that has no such
+  budget, and `None` outside a metered statement), counting nothing.
+  `embed` reads it at each record (docs/DERIVED.md, "embed", Budgets).
 - **Functions** cannot return an error. Each evaluation counts one step by
   itself; one that does more counts it with `ext::spent(n)`, and the
   statement stops at its next step.

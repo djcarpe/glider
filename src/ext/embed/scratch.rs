@@ -185,7 +185,16 @@ struct Paged {
     pages: Vec<(u64, Vec<u8>, bool, bool)>,
     hand: usize,
     cap: usize,
+    /// Pages changed since the last write-back.
+    dirty: usize,
+    /// Whether a changed page may be written back before the call ends
+    /// (only once the run is marked busy: see `Scratch`).
+    may_write_back: bool,
 }
+
+/// What a page cache answers when it must write a changed page back in the
+/// middle of a call and has not been allowed to.
+const NEEDS_BUSY: &str = "\0embed: the run must be marked busy first";
 
 impl Paged {
     fn open(path: &PathBuf, cap: usize) -> Result<Paged> {
@@ -204,6 +213,8 @@ impl Paged {
             pages: Vec::new(),
             hand: 0,
             cap: cap.max(1),
+            dirty: 0,
+            may_write_back: false,
         })
     }
 
@@ -230,6 +241,9 @@ impl Paged {
                     self.pages[h].3 = false;
                     continue;
                 }
+                if self.pages[h].2 && !self.may_write_back {
+                    return Err(Error::Msg(NEEDS_BUSY.into()));
+                }
                 self.write_back(h)?;
                 self.index.remove(&self.pages[h].0);
                 self.pages[h] = (no, data, false, true);
@@ -248,6 +262,7 @@ impl Paged {
         self.file.seek(SeekFrom::Start(at)).map_err(io)?;
         self.file.write_all(&self.pages[i].1).map_err(io)?;
         self.pages[i].2 = false;
+        self.dirty -= 1;
         self.len = self.len.max(at + PAGE as u64);
         Ok(())
     }
@@ -272,7 +287,10 @@ impl Paged {
             let o = (off % PAGE as u64) as usize;
             let n = (PAGE - o).min(data.len() - done);
             self.pages[i].1[o..o + n].copy_from_slice(&data[done..done + n]);
-            self.pages[i].2 = true;
+            if !self.pages[i].2 {
+                self.pages[i].2 = true;
+                self.dirty += 1;
+            }
             done += n;
             off += n as u64;
         }
@@ -303,10 +321,19 @@ enum Store {
 pub(super) struct Scratch {
     pub token: String,
     store: Store,
-    /// The run record marked busy, written just before this call's first
-    /// write to scratch: a call that fails before it writes anything
-    /// leaves the run as it was.
+    /// The run record marked busy, written before this call first changes
+    /// its scratch files (a changed page written back in the middle of the
+    /// call, or the end-of-call write-back): until then nothing beside the
+    /// database has changed, and a call that fails leaves the run as it
+    /// was, to be carried on from the same cursor.
     busy: Option<Vec<u8>>,
+    /// A memory run's writes in this call, applied when it ends.
+    over: BTreeMap<(u8, u64), Vec<u8>>,
+    over_keys: BTreeMap<u8, BTreeSet<Vec<u8>>>,
+}
+
+fn files_busy(files: &BTreeMap<u8, Paged>) -> bool {
+    files.values().any(|f| f.may_write_back)
 }
 
 fn read_keys(path: &PathBuf) -> Result<BTreeSet<Vec<u8>>> {
@@ -375,6 +402,8 @@ impl Scratch {
             token,
             store,
             busy: None,
+            over: BTreeMap::new(),
+            over_keys: BTreeMap::new(),
         })
     }
 
@@ -410,6 +439,8 @@ impl Scratch {
                     cap: g.algorithm_memory(),
                 },
                 busy: None,
+                over: BTreeMap::new(),
+                over_keys: BTreeMap::new(),
             });
         }
         let dir = base(g).join(format!("run-{token}"));
@@ -425,6 +456,8 @@ impl Scratch {
                 cap: Scratch::cap_pages(g),
             },
             busy: None,
+            over: BTreeMap::new(),
+            over_keys: BTreeMap::new(),
         })
     }
 
@@ -504,6 +537,37 @@ impl Scratch {
         }
     }
 
+    /// Run `op` on a scratch file; when its cache must write a changed page
+    /// back in the middle of the call, mark the run busy first (a call
+    /// that fails after that loses the run, as a crash does), allow it
+    /// for every file, and run `op` again.
+    fn on_file<T>(&mut self, tag: u8, mut op: impl FnMut(&mut Paged) -> Result<T>) -> Result<T> {
+        match op(self.file(tag)?) {
+            Err(Error::Msg(m)) if m == NEEDS_BUSY => {
+                self.before_write()?;
+                if let Store::Dir { files, .. } = &mut self.store {
+                    for f in files.values_mut() {
+                        f.may_write_back = true;
+                    }
+                }
+                op(self.file(tag)?)
+            }
+            r => r,
+        }
+    }
+
+    /// Whether this call's changes fill most of a file's page cache, so
+    /// that the call should end its piece before a changed page has to be
+    /// written back (which would mark the run busy).
+    pub fn nearly_full(&self) -> bool {
+        match &self.store {
+            Store::Dir { files, .. } => files
+                .values()
+                .any(|f| f.cap >= 8 && !f.may_write_back && f.dirty * 4 >= f.cap * 3),
+            Store::Mem { .. } => false,
+        }
+    }
+
     fn file(&mut self, tag: u8) -> Result<&mut Paged> {
         let Store::Dir {
             dir, files, cap, ..
@@ -511,8 +575,12 @@ impl Scratch {
         else {
             unreachable!("files of a memory run")
         };
+        let busy = files_busy(files);
         if let std::collections::btree_map::Entry::Vacant(e) = files.entry(tag) {
-            e.insert(Paged::open(&dir.join(format!("{}", tag as char)), *cap)?);
+            let mut p = Paged::open(&dir.join(format!("{}", tag as char)), *cap)?;
+            // A file opened after the run was marked busy may write back.
+            p.may_write_back = busy;
+            e.insert(p);
         }
         Ok(files.get_mut(&tag).unwrap())
     }
@@ -527,17 +595,13 @@ impl Scratch {
         Ok(f(run))
     }
 
-    fn mem_put(&self, tag: u8, id: u64, v: Vec<u8>) -> Result<()> {
+    fn mem_put(&mut self, tag: u8, id: u64, v: Vec<u8>) -> Result<()> {
         let Store::Mem { cap } = self.store else {
             unreachable!()
         };
-        let over = self.mem_do(|m| {
-            let n = v.len() as u64 + 32;
-            if m.cells.insert((tag, id), v).is_none() {
-                m.bytes += n;
-            }
-            m.bytes > cap
-        })?;
+        let pending = (self.over.len() as u64) * (v.len() as u64 + 32);
+        self.over.insert((tag, id), v);
+        let over = self.mem_do(|m| m.bytes + pending > cap)?;
         if over {
             return Err(Error::Msg(format!(
                 "this run's working state needs more than the algorithm memory ({cap} bytes), and there is no filesystem to keep it in; give a smaller graph, fewer dimensions or more memory"
@@ -548,14 +612,24 @@ impl Scratch {
 
     /// Row `id` of slot `slot` (`out.len()` 32-bit floats); zeros when it
     /// was never written.
+    /// A memory run's cell: this call's write, else the run's.
+    fn mem_get(&self, tag: u8, id: u64) -> Result<Option<Vec<u8>>> {
+        if let Some(v) = self.over.get(&(tag, id)) {
+            return Ok(Some(v.clone()));
+        }
+        self.mem_do(|m| m.cells.get(&(tag, id)).cloned())
+    }
+
+    /// Row `id` of slot `slot` (`out.len()` 32-bit floats); zeros when it
+    /// was never written.
     pub fn row_get(&mut self, slot: u8, id: u64, out: &mut [f64]) -> Result<()> {
         check_id(id)?;
         let len = out.len() * 4;
         let mut b = vec![0u8; len];
         match self.store {
-            Store::Dir { .. } => self.file(b'0' + slot)?.read(id * len as u64, &mut b)?,
+            Store::Dir { .. } => self.on_file(b'0' + slot, |f| f.read(id * len as u64, &mut b))?,
             Store::Mem { .. } => {
-                if let Some(v) = self.mem_do(|m| m.cells.get(&(b'0' + slot, id)).cloned())? {
+                if let Some(v) = self.mem_get(b'0' + slot, id)? {
                     b = v;
                 }
             }
@@ -566,11 +640,10 @@ impl Scratch {
 
     pub fn row_put(&mut self, slot: u8, id: u64, v: &[f64]) -> Result<()> {
         check_id(id)?;
-        self.before_write()?;
         fail_point()?;
         let b = super::pack32(v);
         match self.store {
-            Store::Dir { .. } => self.file(b'0' + slot)?.write(id * b.len() as u64, &b),
+            Store::Dir { .. } => self.on_file(b'0' + slot, |f| f.write(id * b.len() as u64, &b)),
             Store::Mem { .. } => self.mem_put(b'0' + slot, id, b),
         }
     }
@@ -580,9 +653,9 @@ impl Scratch {
         check_id(id)?;
         let mut b = [0u8];
         match self.store {
-            Store::Dir { .. } => self.file(tag)?.read(id, &mut b)?,
+            Store::Dir { .. } => self.on_file(tag, |f| f.read(id, &mut b))?,
             Store::Mem { .. } => {
-                if let Some(v) = self.mem_do(|m| m.cells.get(&(tag, id)).cloned())? {
+                if let Some(v) = self.mem_get(tag, id)? {
                     b[0] = v[0];
                 }
             }
@@ -592,35 +665,40 @@ impl Scratch {
 
     pub fn set_put(&mut self, tag: u8, id: u64, dist: u8) -> Result<()> {
         check_id(id)?;
-        self.before_write()?;
         fail_point()?;
         let v = dist.saturating_add(1);
         match self.store {
-            Store::Dir { .. } => self.file(tag)?.write(id, &[v]),
+            Store::Dir { .. } => self.on_file(tag, |f| f.write(id, &[v])),
             Store::Mem { .. } => self.mem_put(tag, id, vec![v]),
         }
     }
 
     /// Up to `n` members of set `tag` after `after`, ascending, with their
-    /// distances.
+    /// distances. A long walk over absent ids looks at the statement's
+    /// budget every page.
     pub fn set_scan(&mut self, tag: u8, after: Option<u64>, n: usize) -> Result<Vec<(u64, u8)>> {
         let start = after.map_or(0, |a| a + 1);
         let mut out = Vec::new();
         match self.store {
             Store::Dir { .. } => {
-                let f = self.file(tag)?;
-                let end = f.len.max(
-                    f.index
-                        .keys()
-                        .map(|p| (p + 1) * PAGE as u64)
-                        .max()
-                        .unwrap_or(0),
-                );
+                let end = {
+                    let f = self.file(tag)?;
+                    f.len.max(
+                        f.index
+                            .keys()
+                            .map(|p| (p + 1) * PAGE as u64)
+                            .max()
+                            .unwrap_or(0),
+                    )
+                };
                 let mut at = start;
                 let mut buf = vec![0u8; PAGE];
                 while at < end && out.len() < n {
+                    if crate::meter::poll() {
+                        return crate::meter::check().map(|_| out);
+                    }
                     let take = ((end - at) as usize).min(PAGE - (at % PAGE as u64) as usize);
-                    f.read(at, &mut buf[..take])?;
+                    self.on_file(tag, |f| f.read(at, &mut buf[..take]))?;
                     for (i, &b) in buf[..take].iter().enumerate() {
                         if b != 0 {
                             out.push((at + i as u64, b - 1));
@@ -633,13 +711,23 @@ impl Scratch {
                 }
             }
             Store::Mem { .. } => {
-                out = self.mem_do(|m| {
+                // The run's cells and this call's, this call's winning.
+                let mut merged: BTreeMap<u64, u8> = self.mem_do(|m| {
                     m.cells
                         .range((tag, start)..(tag + 1, 0))
                         .take(n)
-                        .map(|(&(_, id), v)| (id, v[0] - 1))
+                        .map(|(&(_, id), v)| (id, v[0]))
                         .collect()
                 })?;
+                for (&(_, id), v) in self.over.range((tag, start)..(tag + 1, 0)).take(n) {
+                    merged.insert(id, v[0]);
+                }
+                out = merged
+                    .into_iter()
+                    .filter(|(_, v)| *v != 0)
+                    .take(n)
+                    .map(|(id, v)| (id, v - 1))
+                    .collect();
             }
         }
         Ok(out)
@@ -658,12 +746,16 @@ impl Scratch {
     pub fn key_has(&mut self, tag: u8, k: &[u8]) -> Result<bool> {
         match self.store {
             Store::Dir { .. } => Ok(self.keys(tag)?.0.contains(k)),
-            Store::Mem { .. } => self.mem_do(|m| m.keys.get(&tag).is_some_and(|s| s.contains(k))),
+            Store::Mem { .. } => {
+                if self.over_keys.get(&tag).is_some_and(|s| s.contains(k)) {
+                    return Ok(true);
+                }
+                self.mem_do(|m| m.keys.get(&tag).is_some_and(|s| s.contains(k)))
+            }
         }
     }
 
     pub fn key_put(&mut self, tag: u8, k: &[u8]) -> Result<()> {
-        self.before_write()?;
         fail_point()?;
         match self.store {
             Store::Dir { .. } => {
@@ -673,9 +765,10 @@ impl Scratch {
                 }
                 Ok(())
             }
-            Store::Mem { .. } => self.mem_do(|m| {
-                m.keys.entry(tag).or_default().insert(k.to_vec());
-            }),
+            Store::Mem { .. } => {
+                self.over_keys.entry(tag).or_default().insert(k.to_vec());
+                Ok(())
+            }
         }
     }
 
@@ -693,7 +786,16 @@ impl Scratch {
         };
         match self.store {
             Store::Dir { .. } => Ok(pick(&self.keys(tag)?.0)),
-            Store::Mem { .. } => self.mem_do(|m| m.keys.get(&tag).map(pick).unwrap_or_default()),
+            Store::Mem { .. } => {
+                let mut all: BTreeSet<Vec<u8>> = self
+                    .mem_do(|m| m.keys.get(&tag).map(pick).unwrap_or_default())?
+                    .into_iter()
+                    .collect();
+                if let Some(o) = self.over_keys.get(&tag) {
+                    all.extend(pick(o));
+                }
+                Ok(all.into_iter().take(n).collect())
+            }
         }
     }
 
@@ -708,10 +810,12 @@ impl Scratch {
         }
     }
 
-    /// Write back everything this call changed, and the run record last.
+    /// Write back everything this call changed, and the run record last:
+    /// the run is marked busy first, so that a failure in the middle of the
+    /// write-back leaves it to start again rather than half written.
     pub fn flush(&mut self, run: &[u8]) -> Result<()> {
-        self.busy = None;
         fail_point()?;
+        self.before_write()?;
         match &mut self.store {
             Store::Dir {
                 dir, files, keys, ..
@@ -733,7 +837,22 @@ impl Scratch {
                 }
                 std::fs::write(dir.join("run"), run).map_err(io)
             }
-            Store::Mem { .. } => self.mem_do(|m| m.run = Some(run.to_vec())),
+            Store::Mem { .. } => {
+                let over = std::mem::take(&mut self.over);
+                let over_keys = std::mem::take(&mut self.over_keys);
+                self.mem_do(|m| {
+                    for (k, v) in over {
+                        let n = v.len() as u64 + 32;
+                        if m.cells.insert(k, v).is_none() {
+                            m.bytes += n;
+                        }
+                    }
+                    for (t, set) in over_keys {
+                        m.keys.entry(t).or_default().extend(set);
+                    }
+                    m.run = Some(run.to_vec());
+                })
+            }
         }
     }
 }

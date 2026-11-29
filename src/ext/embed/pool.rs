@@ -326,8 +326,7 @@ impl Pool {
             let mut next = Vec::new();
             for &v in &frontier {
                 let mut nb = Vec::new();
-                f.each(g, v, false, |a| nb.push(a.other));
-                step(nb.len() as u64)?;
+                f.each(g, v, false, |a| nb.push(a.other))?;
                 for o in nb {
                     if seen.insert(o) {
                         next.push(o);

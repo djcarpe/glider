@@ -399,6 +399,28 @@ pub fn check() -> Result<()> {
     })
 }
 
+/// What the running statement's budget has left, for work that ends its
+/// own piece before the budget runs out (a procedure answering in slices):
+/// the steps left (None: no step budget) and the milliseconds left (None:
+/// no time budget, or no clock). None when no statement is metered on this
+/// thread. Counts nothing and stops nothing.
+pub fn remaining() -> Option<(Option<u64>, Option<u64>)> {
+    let m = METER.with(|cell| cell.get())?;
+    if m.stopped.is_some() {
+        return Some((Some(0), Some(0)));
+    }
+    let credit = CREDIT.with(|c| c.get()).min(CHUNK);
+    let steps = (m.steps_left < u64::MAX / 2).then(|| m.steps_left.saturating_add(credit));
+    #[cfg(not(target_arch = "wasm32"))]
+    let millis = m.deadline.map(|d| {
+        d.saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u64
+    });
+    #[cfg(target_arch = "wasm32")]
+    let millis = None;
+    Some((steps, millis))
+}
+
 /// Whether the running statement has been stopped by its budget.
 pub fn stopped() -> bool {
     METER.with(|cell| cell.get().is_some_and(|m| m.stopped.is_some()))

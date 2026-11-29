@@ -425,8 +425,8 @@ impl Layered {
     ) -> Result<()> {
         let d = self.def.dims;
         let mut nb: Vec<(u64, u32)> = Vec::new();
-        c.follow.each(g, id, false, |a| nb.push((a.other, a.etype)));
-        step(nb.len() as u64)?;
+        c.follow
+            .each(g, id, false, |a| nb.push((a.other, a.etype)))?;
         let mut sum = vec![0.0f64; d];
         let mut wsum = 0.0f64;
         for &(u, t) in &nb {

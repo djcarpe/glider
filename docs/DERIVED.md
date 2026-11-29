@@ -1853,17 +1853,21 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   engine's spill files go, or `glider-embed-<pid>/run-<token>/` in the
   system temp directory for a graph in memory; where there is no
   filesystem (WebAssembly) in memory, refused past `algorithm_memory()`.
-  Rows and sets are read and written in place through a page cache within
-  half of `algorithm_memory()`. None of it is logged, replicated,
+  Rows and sets are read and written through a page cache within half of
+  `algorithm_memory()`; a call's changes stay in the cache and are written
+  back when it ends (under a budget a call ends its piece before they
+  fill three quarters of it; one that must write back in the middle
+  marks its run busy first). None of it is logged, replicated,
   checkpointed into the database file or moves the revision: a call that
   writes no vector moves nothing (`a_runs_working_state_is_not_logged_and_lives_beside_the_database`),
   and a full run grows the database and the log as putting the same
   number of vectors with `vector::put` in one transaction does, within 5%
   (`a_full_run_costs_the_database_what_putting_its_vectors_costs`; the log
-  carries the vectors once, about 1.02 times their bytes). Each call writes
-  its run record busy before it writes anything and clears it as its
-  last act, so a call that fails (or is stopped) leaves its run busy and
-  the next call answers `replaced` (below, "After the independent
+  carries the vectors once, about 1.02 times their bytes). A call marks
+  its run record busy before its scratch files change and clears it as
+  its last act, so a call that fails after they changed leaves its run
+  busy and the next call answers `replaced`; one that fails or is stopped
+  before (the usual case, below "Budgets") costs only itself (below, "After the independent
   review"); a call rolled back after it ended leaves the log behind the
   run's record, and the next call answers the same. The scratch is
   removed when a run finishes, is refused, started again or cancelled,
@@ -2004,7 +2008,7 @@ measured by `mfg-bench --only embed`; the user-facing description is in
     run as it was (`a_call_that_fails_before_writing_costs_nothing`). A
     call can end its piece early, at the last record handled, the way
     `limit:` does: `Cx::take` returns false, the phase saves its cursor,
-    the call flushes and returns `next`. A budget will use the same exit.
+    the call flushes and returns `next`. A budget uses the same exit.
   - *The reason.* `restart` is gone; a cursor that cannot be carried on is
     `replaced`, the reason the slice beside this one adds for a cursor
     whose keeping is gone: the caller does the same thing (ask again
@@ -2093,9 +2097,51 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   slice: `vector::create` (a definition made from Rust), `unmark`, `has`,
   `metas_after` (a space's targets and revisions in slices), `touched`,
   `delete_seen`, and `Target::bytes`/`from_bytes` made public.
-- **Budgets (G2).** Every loop over nodes, edges or records passes through
-  `step(n)` in `src/ext/embed.rs`, per record handled (`Cx::take`) and
-  per node's edges.
+- **Budgets (G2).** Under a budget, a run in pieces completes, and a call
+  that runs out of budget costs at most its own work
+  (`tests/embed_budget.rs`).
+  - *Counting.* Every loop goes through `step(n)` (`meter::steps`): one
+    step a record (`Cx::take`), one a followed edge, counted as the
+    adjacency is walked (`Follow::each` over `for_each_adj_while` with a
+    `Tally`, so a hub stops where the budget does), one a vector put or
+    removed (`vector`). Keyspace scans and the scratch's set scans look at
+    the meter every 4,096 records or every page. With no budget `step`
+    is the meter's one thread-local decrement and `take` looks at nothing
+    more: the cost table's fastrp row is unchanged (bench/KNOWLEDGE.md).
+  - *Ending in time.* `meter::remaining()` (added to the budgets slice:
+    steps and milliseconds left, counting nothing) is read at each
+    record. A call ends its piece at the last record handled, as at
+    `limit:`, when what is left is no more than the most one record of
+    this run has taken (its own steps, not the vectors it wrote) plus
+    the writes still pending; under a time budget, once half of the time
+    is gone or less than twice the longest record is left. The most a
+    record takes is kept in the run record and, per graph object, space
+    and arguments, in the process.
+  - *Too little for one record* is refused before the record starts:
+    `the statement's step budget leaves N steps, and a record of this run
+    takes up to M ...: too little for one record; give max_steps of more
+    than ...` (and the same for time, when less is left than the
+    longest record seen, and for a call that takes more before its first
+    record than the budget leaves). Time is noisy: a run whose record once
+    took longer than a budget is refused that budget from then on. The first call of a
+    run knows nothing of a record's size: under too little it is stopped
+    (the budget's own error, as for any procedure), the stop teaches it,
+    and every later call under no more is refused. A run is never stopped
+    twice at the same place.
+  - *A stop costs only its call.* A stop is an error, never an early end:
+    the statement rolls back what the call wrote to the database, and the
+    call's scratch changes were never written back (they stay in the page
+    cache, or a memory run's overlay, until the call's last act), so the
+    run carries on from the cursor the last call answered. The budget is
+    looked at once more after the last vector is written; nothing after
+    that look counts a step. A stop inside a larger statement after the
+    call has returned would roll back writes its scratch records; the
+    next call then answers `replaced` (as for any statement rolled back
+    after the call), costing the run, not the database.
+  - *Statements.* embed commits nothing on its own: its writes are
+    `ext_write` and `vector` writes inside the statement, its scratch is
+    not the database, and it runs no `BEGIN`, `COMMIT`, `COMPACT` or
+    importer, so nothing in it meets `refuse_in_block`.
 - **Left out, as planned:** trained embeddings (`walks`, `graph2vec`),
   subtree counts (`wl`), networks trained by gradient descent, an
   approximate index, text models (the benchmark's stand-in text vector is

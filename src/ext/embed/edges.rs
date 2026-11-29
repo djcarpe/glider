@@ -176,12 +176,7 @@ impl Edges {
                     return Ok(false);
                 }
                 let mut es = Vec::new();
-                g.for_each_adj(id, Dir::Both, None, |a| {
-                    if follow.ok(a.etype) {
-                        es.push(a.edge)
-                    }
-                });
-                step(es.len() as u64)?;
+                follow.each(g, id, false, |a| es.push(a.edge))?;
                 for e in es {
                     mark_new(cx, b'e', e, 0)?;
                 }

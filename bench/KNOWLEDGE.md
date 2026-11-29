@@ -682,6 +682,15 @@ labelled `g11-scratch` in `bench/results/mfg.jsonl` (`g11-embed`: the
 first version, below under "What a run costs the database"). The change
 journal is installed first.
 
+**With no budget, the budgets cost nothing.** The same full `fastrp`
+(64 dimensions, three iterations, a 100k-node, 500k-edge graph in
+memory) with the budget wiring and without it (the slice just before
+it), one CPU pinned, alternating without / with / without again as a
+control, six rounds, ms: without 12003 11990 13495 13076 13274 14495
+(median 13175), with 11798 12314 13005 13136 13586 14821 (13070), control
+11783 12912 13297 13784 13180 13148 (13164). The difference (-0.8%) is
+inside the control's (-0.1%) spread.
+
 **The stand-in text vectors.** No text model is used anywhere: the
 harness gives every node a hashed bag of words over its text properties
 (`bench/src/embed.rs`: lowercased words, codes as each of their prefixes
