@@ -553,8 +553,11 @@ What is true now:
     another memory graph is another database (limit B). A committed revision of one lineage names one state
     across a reopen and a recovery (D2), so slices on the committed state
     stay fresh across them. Deterministic: no clock, no randomness, the
-    same bytes on both tiers, every toolchain and wasm. And stale is
-    sticky. Shown by `a_slice_read_inside_a_rolled_back_transaction_leaves_the_answer_stale`
+    same bytes on both tiers, every toolchain and wasm (shown by
+    `tests/slices_script.rs` and `bench/wasm/slices-check.mjs`: both run
+    `bench/wasm/slices-script.json`, slices across a rolled-back
+    transaction included, natively and in the wasm32 build, and check one
+    pinned digest of every result). And stale is sticky. Shown by `a_slice_read_inside_a_rolled_back_transaction_leaves_the_answer_stale`
     (the review's finding, for `colors`, `check.run` and `classes`),
     `another_transaction_reaching_the_same_positions_is_another_state`,
     `a_transaction_after_a_reopen_or_a_crash_at_the_same_positions_is_another_state`,
@@ -584,7 +587,12 @@ What is true now:
     one changed in any character, cut short or spliced from two is
     refused as an error (`a_cursor_changed_in_any_character_is_refused`
     tries every character, every cut and a splice). Recomputing the
-    digest on purpose is outside this. A
+    digest on purpose is outside this. Decided (third review): a cursor cut
+    back to exactly its position stays accepted, as a position a caller
+    builds, because those are documented and taken as they are; it starts
+    a new answer there, tied to no earlier slice, and the documents say so.
+    The digests are lowercase hex only, so a cursor retyped in capitals is
+    refused. A
     vector space's `kept` identifies its definition record (name,
     definition, the position it was made at), not its vectors: putting or
     deleting vectors leaves it unchanged, and a space dropped and made

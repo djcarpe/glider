@@ -551,6 +551,20 @@ fn a_cursor_changed_in_any_character_is_refused() {
             panic!("'{s}' (from '{stale}') was continued: {:?}", split(&r).1);
         }
     }
+    // Its digests in capitals: refused too.
+    let (pos, seal) = stale.split_once('@').unwrap();
+    let upper = format!("{pos}@{}", seal.to_uppercase());
+    let e = try_after(&mut g, &upper)
+        .err()
+        .expect("a cursor in capitals was continued");
+    assert!(e.to_string().contains("cut short or changed"), "{e}");
+    // Cut back to exactly its position, it is a position, as documented:
+    // a new answer from there, tied to no earlier slice, so the stale its
+    // cursor carried does not carry over.
+    let n = pos.trim_start_matches('#');
+    let r = query::execute(&mut g, &call.replace("{after}", &format!(", after: {n}"))).unwrap();
+    let (_, from_pos) = split(&r);
+    assert_eq!(from_pos.fresh, Some(Freshness::Fresh), "{pos}");
     // As given, it continues, and stays stale.
     let (_, e3) = split(&try_after(&mut g, &stale).unwrap());
     assert_eq!(e3.fresh, Some(Freshness::Stale));

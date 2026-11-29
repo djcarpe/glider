@@ -470,8 +470,10 @@ pub fn seal(procedure: &str, a: &Args, next: &Value, to: &Start) -> Value {
     Value::Text(format!("{body}-{check:016x}"))
 }
 
+/// 16 lowercase hex digits, as [`seal`] writes them (and only so: a digest
+/// retyped in capitals is a changed cursor).
 fn hex16(d: &str) -> Option<u64> {
-    if d.len() != 16 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if d.len() != 16 || !d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
     u64::from_str_radix(d, 16).ok()
@@ -481,7 +483,9 @@ fn hex16(d: &str) -> Option<u64> {
 /// hex digits and a `-`. A position a caller builds has no such tail.
 fn looks_sealed(t: &str) -> bool {
     t.rsplit_once('@').is_some_and(|(_, rest)| {
-        rest.len() > 17 && hex16(&rest[..16]).is_some() && &rest[16..17] == "-"
+        rest.len() > 17
+            && rest.as_bytes()[..16].iter().all(u8::is_ascii_hexdigit)
+            && rest.as_bytes()[16] == b'-'
     })
 }
 

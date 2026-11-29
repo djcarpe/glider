@@ -1,0 +1,22 @@
+[
+ "CREATE EXTENSION structure",
+ "CREATE EXTENSION check",
+ "CREATE EXTENSION changes",
+ "CREATE (:S {i: 0, v: 0})-[:HAS]->(:P {i: 0})",
+ "CREATE (:S {i: 1, v: 0})-[:HAS]->(:P {i: 1})",
+ "CREATE (:S {i: 2, v: 0})-[:HAS]->(:P {i: 2})",
+ "CREATE (:S {i: 3, v: 0})-[:HAS]->(:P {i: 3})",
+ "CREATE (:S {i: 4, v: 0})-[:HAS]->(:P {i: 4})",
+ "CREATE (:S {i: 5, v: 0})-[:HAS]->(:P {i: 5})",
+ "CREATE (:S {i: 6, v: 0})-[:HAS]->(:P {i: 6})",
+ "CREATE (:S {i: 7, v: 0})-[:HAS]->(:P {i: 7})",
+ "SLICES CALL structure.colors(depth: 2, limit: 3{after})",
+ "SLICES CALL check.run(limit: 4{after})",
+ "CALL structure.colors(depth: 2, store: 'k')",
+ "SLICES CALL structure.read(name: 'k', limit: 3{after})",
+ "MATCH (n) WHERE id(n) = 1 SET n.z = 1",
+ "CALL structure.read(name: 'k', fresh: 'require')",
+ "CALL changes.release(below: 5000)",
+ "CALL structure.plan(types: ['HAS'], labels: ['S'], store: 'd')",
+ "SLICES CALL structure.templates(dictionary: 'd', limit: 1{after})"
+]

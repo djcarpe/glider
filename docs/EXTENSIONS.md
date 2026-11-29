@@ -196,8 +196,15 @@ same in words, but its wording is not, and may change.
     number) is a position you chose and is taken as it is, unchecked; the
     journal takes no position it did not give. A cursor of `check.run`,
     `structure` or `vector` changed in any character (cut short, retyped,
-    its parts mixed with another's) is refused as an error: everything in
-    it that decides what the next slice says is under one check digest.
+    in capitals, its parts mixed with another's) is refused as an error:
+    everything in it that decides what the next slice says is under one
+    check digest, written in lowercase hex. One exception, by design: cut
+    back to exactly the position before its `@`, it is no longer a cursor
+    but a position, and is taken as one. A position starts a new answer
+    there, tied to no earlier slice: its end rows speak only for the
+    slices taken from it (their `revision` is the one at that first
+    slice, and nothing stale carries over), and for a kept record it is
+    not sealed to any keeping.
   - A cursor is good only on the database that issued it, at or past the
     revision it carries. `changes.since` checks both: a database behind
     the cursor's watermark answers `ahead`; a database of another
