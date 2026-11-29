@@ -48,7 +48,10 @@ fn cleanup(p: &Path) {
 /// Every statement's result as JSON (an error as `ERROR: <message>`), one
 /// a line.
 pub fn run_script(g: &mut Graph) -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/bench/wasm/context-script.json");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/bench/wasm/context-script.json"
+    );
     let script = std::fs::read_to_string(path).unwrap();
     let Json::Array(statements) = parse_json(&script).unwrap() else {
         panic!("the script is a list of statements")
@@ -98,5 +101,8 @@ fn calls_that_ask_for_nothing_new_give_the_bytes_they_gave_before() {
         assert_eq!(m, f, "statement {i}: the tiers differ");
     }
     assert_eq!(memory, file, "the tiers give the same bytes");
-    assert_eq!(got, PINNED, "the pinned bytes of calls that ask for nothing new");
+    assert_eq!(
+        got, PINNED,
+        "the pinned bytes of calls that ask for nothing new"
+    );
 }

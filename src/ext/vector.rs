@@ -1597,6 +1597,64 @@ pub fn search(g: &Graph, s: &Space, q: &[f64], opts: &Search) -> Result<Found> {
     Ok(Found { rows, scored })
 }
 
+/// Every stored vector of a node or edge space, in id order, with its
+/// score for a query from [`prepare`], for a caller that ranks them itself
+/// (`context.retrieve`'s vector seeds, which leave out what its caller may
+/// not see before ranking): `f(id, score)`, stopping when it returns
+/// false. One step a vector, as [`search`] counts; a vector of the wrong
+/// length or a score that is not finite is refused as [`search`] refuses
+/// it. A key space has no ids and is refused.
+pub fn each_score(
+    g: &Graph,
+    s: &Space,
+    q: &[f64],
+    f: &mut dyn FnMut(u64, f64) -> Result<bool>,
+) -> Result<()> {
+    if s.of == Of::Key {
+        return Err(Error::Msg(format!(
+            "space '{}' is about keys, which name no node; use a node space",
+            s.name
+        )));
+    }
+    let want = s.dims * 4;
+    let mut err = None;
+    g.ext_scan(NS, &rec_key(b'v', s.sid, &[]), &mut |k, v| {
+        let t = &k[5..];
+        let mut step_and_score = || -> Result<bool> {
+            step(1)?;
+            let id = match <[u8; 8]>::try_from(t) {
+                Ok(b) if v.len() == want => u64::from_be_bytes(b),
+                _ => {
+                    return Err(Error::Msg(format!(
+                        "space '{}' holds a vector of the wrong length for {}; CALL check.run(checks: ['derived']) names such records, and putting it again repairs it",
+                        s.name,
+                        Target::from_bytes(s.of, t).map_or_else(|| "a bad key".into(), |t| t.show(s.of))
+                    )))
+                }
+            };
+            let sc = score(s.metric, s.normalized, q, v);
+            if !sc.is_finite() {
+                return Err(Error::Msg(format!(
+                    "a score in space '{}' is not finite, which means a stored value is out of range; CALL check.run(checks: ['derived']) names it",
+                    s.name
+                )));
+            }
+            f(id, sc)
+        };
+        match step_and_score() {
+            Ok(go) => go,
+            Err(e) => {
+                err = Some(e);
+                false
+            }
+        }
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 // -------------------------------------------------------------- procedures
 
 fn installed_spaces_want(g: &Graph, of: Option<Of>) -> bool {
@@ -2160,25 +2218,29 @@ fn search_opts(a: &Args) -> Result<Search> {
     })
 }
 
-/// Search, then say how the searched space stands (D4): each row's state,
-/// and the space's counts in the message; with `fresh: "require"` anything
-/// but clean is an error.
-fn search_result(
-    g: &mut Graph,
+/// How a space stands for a read of it (D4), as the end row says it: which
+/// keeping of it (its definition record), the revision it is recorded
+/// complete at, and whether it is fresh, from the record at a constant
+/// cost or, where the vectors are counted (`counts`, or `require` on a
+/// space not recorded current), from the count. With `require`, a space
+/// (or a vector searched `from`) that is not fresh is refused: `refusal`
+/// says why, and the end row is to be given with reason `stale`.
+pub struct Standing {
+    pub end: End,
+    pub refusal: Option<String>,
+    current: Current,
+    note: String,
+}
+
+pub fn standing(
+    g: &Graph,
     s: &Space,
-    q: &[f64],
-    opts: &Search,
-    fresh: Freshness,
+    require: bool,
     counts: bool,
-    from: Option<(Fresh, String)>,
-) -> Result<QueryResult> {
+    from: Option<&(Fresh, String)>,
+) -> Result<Standing> {
     let judge = Judge::new(g, s);
     let cur = current(g, s)?;
-    let require = matches!(fresh, Freshness::Require);
-    // What the end row says about the space searched (D4): which keeping
-    // of it (its definition record), the revision it is recorded complete
-    // at, and whether it is fresh: from the record at a constant cost,
-    // or, where the vectors were counted, from the count.
     let kept = g
         .ext_get(NS, &def_key(&s.name))
         .map(|raw| slices::keeping_hex(slices::keeping("space", &s.name, &raw)));
@@ -2188,28 +2250,28 @@ fn search_result(
         fresh: Some(fresh),
         ..End::complete()
     };
-    let refuse = |end: End, why: String| {
-        Ok(slices::cannot(
-            &End {
-                reason: Some(slices::Reason::Stale),
-                ..end
-            },
-            Some(why),
-        ))
-    };
     let mut standing = match cur {
         Current::Yes { .. } => slices::Freshness::Fresh,
         _ => slices::Freshness::Unknown,
     };
+    let refused = |end: End, why: String, cur: Current| {
+        Ok(Standing {
+            end,
+            refusal: Some(why),
+            current: cur,
+            note: String::new(),
+        })
+    };
     if require {
-        if let Some((f, why)) = &from {
+        if let Some((f, why)) = from {
             if *f != Fresh::Fresh {
-                return refuse(
+                return refused(
                     about(standing),
                     format!(
                         "the vector searched from is {}: {why}; with fresh: \"require\" put it again first",
                         f.name()
                     ),
+                    cur.clone(),
                 );
             }
         }
@@ -2232,7 +2294,7 @@ fn search_result(
             slices::Freshness::Unknown
         };
         if require && !t.clean() {
-            return refuse(
+            return refused(
                 about(standing),
                 format!(
                     "space '{}' is not fresh ({}); with fresh: \"require\" that is an error. CALL vector.stale(space: '{}') lists them: put them again",
@@ -2240,6 +2302,7 @@ fn search_result(
                     t.say(),
                     s.name
                 ),
+                cur.clone(),
             );
         }
         tally_note = format!("; counted: {}", t.say());
@@ -2250,6 +2313,39 @@ fn search_result(
             ));
         }
     }
+    Ok(Standing {
+        end: about(standing),
+        refusal: None,
+        current: cur,
+        note: tally_note,
+    })
+}
+
+/// Search, then say how the searched space stands (D4): each row's state,
+/// and the space's counts in the message; with `fresh: "require"` anything
+/// but clean is an error.
+fn search_result(
+    g: &mut Graph,
+    s: &Space,
+    q: &[f64],
+    opts: &Search,
+    fresh: Freshness,
+    counts: bool,
+    from: Option<(Fresh, String)>,
+) -> Result<QueryResult> {
+    let judge = Judge::new(g, s);
+    let require = matches!(fresh, Freshness::Require);
+    let stand = standing(g, s, require, counts, from.as_ref())?;
+    if let Some(why) = stand.refusal {
+        return Ok(slices::cannot(
+            &End {
+                reason: Some(slices::Reason::Stale),
+                ..stand.end
+            },
+            Some(why),
+        ));
+    }
+    let (cur, tally_note) = (stand.current, stand.note);
     let found = search(g, s, q, opts)?;
     let mut rows = Vec::with_capacity(found.rows.len());
     for (t, sc) in &found.rows {
@@ -2282,7 +2378,7 @@ fn search_result(
         from_note,
         g.revision()
     ));
-    slices::finish(&mut r, &about(standing));
+    slices::finish(&mut r, &stand.end);
     Ok(r)
 }
 

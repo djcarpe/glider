@@ -357,37 +357,144 @@ pub fn search(
     top: usize,
     label: Option<u32>,
 ) -> (Vec<(u64, f64)>, usize, usize) {
+    search_with(
+        g,
+        q,
+        top,
+        label,
+        None,
+        &Order {
+            cmp: &|a, b| a.cmp(&b),
+            every: false,
+        },
+    )
+}
+
+/// The length the index records for a node's text, when it covers it.
+pub fn doc_len(g: &Graph, id: u64) -> Option<u64> {
+    g.ext_get(NS, &len_key(id)).map(|b| varint(&b))
+}
+
+/// What a search may see, for `context.retrieve(scope_...)`: only the
+/// postings of nodes `sees` lets through count, and the statistics are
+/// those of the visible documents alone (`docs`, their number and total
+/// length, which the caller counts), so that the scores are those an
+/// index over a graph holding only the visible nodes gives.
+pub struct Within<'a> {
+    pub sees: &'a dyn Fn(u64) -> bool,
+    pub docs: (u64, u64),
+}
+
+/// How [`search_with`] reads and ranks.
+pub struct Order<'a> {
+    /// Ties to the node this puts first.
+    pub cmp: &'a dyn Fn(u64, u64) -> std::cmp::Ordering,
+    /// Read every posting of a term, not the first [`MAX_POSTINGS`] by
+    /// id, so that which are read does not depend on ids
+    /// (`retrieve(identity:)`).
+    pub every: bool,
+}
+
+/// [`search`], within what may be seen, with ties to the node `cmp` puts
+/// first.
+pub fn search_with(
+    g: &Graph,
+    q: &str,
+    top: usize,
+    label: Option<u32>,
+    within: Option<&Within<'_>>,
+    order_by: &Order<'_>,
+) -> (Vec<(u64, f64)>, usize, usize) {
+    let cmp = order_by.cmp;
+    let cap = if order_by.every {
+        usize::MAX
+    } else {
+        MAX_POSTINGS
+    };
     let qt = query_terms(q);
-    let (docs, total) = stats(g);
+    let (docs, total) = match within {
+        Some(w) => w.docs,
+        None => stats(g),
+    };
     let n = docs.max(1) as f64;
     let avg = (total as f64 / n).max(1.0);
     let (k1, b) = (1.2, 0.75);
-    let mut terms: Vec<(String, u64)> = qt
-        .into_iter()
-        .filter_map(|t| {
-            let df = g.ext_get(NS, &df_key(&t)).map(|b| varint(&b))?;
-            Some((t, df))
-        })
-        .collect();
-    terms.sort_by_key(|t| t.1);
-    let mut acc = id_map::<(f64, Vec<(f64, u32)>)>();
-    let mut read = 0usize;
-    for (t, df) in &terms {
-        let idf = (1.0 + (n - *df as f64 + 0.5) / (*df as f64 + 0.5)).ln();
+    let prefix_of = |t: &str| {
         let mut prefix = vec![b'p'];
         prefix.extend_from_slice(t.as_bytes());
         prefix.push(0);
-        let mut count = 0usize;
-        g.ext_scan(NS, &prefix, &mut |k, v| {
-            let node = u64::from_be_bytes(k[k.len() - 8..].try_into().unwrap());
-            let f = varint(v) as u32;
+        prefix
+    };
+    // Within a scope a term's document frequency is its visible postings,
+    // all of them counted; the first MAX_POSTINGS of them are kept, as an
+    // index without the hidden nodes would read them.
+    let mut kept: Vec<Vec<(u64, u32)>> = Vec::new();
+    let mut read = 0usize;
+    let mut terms: Vec<(String, u64)> = match within {
+        None => qt
+            .into_iter()
+            .filter_map(|t| {
+                let df = g.ext_get(NS, &df_key(&t)).map(|b| varint(&b))?;
+                Some((t, df))
+            })
+            .collect(),
+        Some(w) => {
+            let mut out = Vec::new();
+            for t in qt {
+                if g.ext_get(NS, &df_key(&t)).is_none() {
+                    continue;
+                }
+                let mut df = 0u64;
+                let mut list = Vec::new();
+                g.ext_scan(NS, &prefix_of(&t), &mut |k, v| {
+                    // a posting is a node looked at; a stop is returned by the caller
+                    if crate::meter::spent(1) {
+                        return false;
+                    }
+                    read += 1;
+                    let node = u64::from_be_bytes(k[k.len() - 8..].try_into().unwrap());
+                    if !(w.sees)(node) {
+                        return true;
+                    }
+                    df += 1;
+                    if list.len() < cap {
+                        list.push((node, varint(v) as u32));
+                    }
+                    true
+                });
+                if df > 0 {
+                    out.push((t, df));
+                    kept.push(list);
+                }
+            }
+            out
+        }
+    };
+    let mut order: Vec<usize> = (0..terms.len()).collect();
+    order.sort_by_key(|&i| terms[i].1);
+    terms = order.iter().map(|&i| terms[i].clone()).collect();
+    let mut acc = id_map::<(f64, Vec<(f64, u32)>)>();
+    for (slot, (t, df)) in terms.iter().enumerate() {
+        let idf = (1.0 + (n - *df as f64 + 0.5) / (*df as f64 + 0.5)).ln();
+        let mut add = |node: u64, f: u32| {
             let e = acc.entry(node).or_insert((0.0, Vec::new()));
             // Without length normalisation for now; exact below.
             e.0 += idf * f as f64 * (k1 + 1.0) / (f as f64 + k1);
             e.1.push((idf, f));
+        };
+        if within.is_some() {
+            for &(node, f) in &kept[order[slot]] {
+                add(node, f);
+            }
+            continue;
+        }
+        let mut count = 0usize;
+        g.ext_scan(NS, &prefix_of(t), &mut |k, v| {
+            let node = u64::from_be_bytes(k[k.len() - 8..].try_into().unwrap());
+            add(node, varint(v) as u32);
             count += 1;
             // a posting is a node looked at; a stop is returned by the caller
-            count < MAX_POSTINGS && !crate::meter::spent(1)
+            count < cap && !crate::meter::spent(1)
         });
         read += count;
     }
@@ -395,7 +502,7 @@ pub fn search(
     // (node, partial score, (idf, tf) per matched term)
     type Scored = (u64, f64, Vec<(f64, u32)>);
     let mut cands: Vec<Scored> = acc.into_iter().map(|(id, (s, tf))| (id, s, tf)).collect();
-    cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| cmp(a.0, b.0)));
     cands.truncate((top * 16).max(256));
     let phrase = q.trim().to_lowercase();
     let mut out: Vec<(u64, f64)> = cands
@@ -422,7 +529,7 @@ pub fn search(
             (id, s)
         })
         .collect();
-    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| cmp(a.0, b.0)));
     out.truncate(top);
     (out, read, matched)
 }

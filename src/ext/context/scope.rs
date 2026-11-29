@@ -1,0 +1,308 @@
+//! What a caller of `context.retrieve` may see (G15).
+//!
+//! A scope is an allow-list: a node may be seen when it has one of
+//! `scope_labels:` (when given) and its value of `scope_key:` is exactly
+//! one of `scope_values:` (when given). Everything else is not there for
+//! the call: not visited, not counted, not scored, not mentioned, and an
+//! edge to it is not followed. The call then answers as it would on a copy
+//! of the graph from which every node outside the scope had been deleted.
+//!
+//! Exact means the same value of the same type, bit for bit
+//! ([`exact`](crate::ext::structure::exact)): `1` is not `1.0`, `0.0` is
+//! not `-0.0`, and a list value matches nothing. The engine's own
+//! comparison equates an integer with a float, which past 2^53 is not
+//! exact, so it is not used here.
+
+use crate::ext::Args;
+use crate::graph::{Error, Graph, Result};
+use crate::value::Value;
+
+/// The options of `retrieve`, every one of them: a call that uses any
+/// option G15 added is checked against this list, so that a misspelt
+/// option (a scope above all) is refused instead of ignored. A call that
+/// uses none of them is not checked, as before.
+pub(super) const OPTIONS: &[&str] = &[
+    "query",
+    "seeds",
+    "budget",
+    "depth",
+    "types",
+    "type",
+    "dir",
+    "labels",
+    "props",
+    "exclude",
+    "seen",
+    "format",
+    "alpha",
+    "normalize",
+    "max_chars",
+    "max_fanout",
+    "epsilon",
+    "top",
+    "label",
+    "keys",
+    "scan",
+    // G15
+    "weights",
+    "scope_labels",
+    "scope_key",
+    "scope_values",
+    "vector_space",
+    "vector",
+    "vector_of",
+    "vector_from",
+    "vector_top",
+    "vector_weight",
+    "fresh",
+    "identity",
+    "data",
+];
+
+/// The options G15 added; `fresh` is not among them, since a call before
+/// G15 could pass it (it was ignored, and still is unless a vector space
+/// is searched).
+const NEW: &[&str] = &[
+    "weights",
+    "scope_labels",
+    "scope_key",
+    "scope_values",
+    "vector_space",
+    "vector",
+    "vector_of",
+    "vector_from",
+    "vector_top",
+    "vector_weight",
+    "identity",
+    "data",
+];
+
+/// Whether the call asks for anything G15 added: an option it added,
+/// given a value other than null (`data: false` aside), or any option
+/// whose name begins with `scope`. That one is the exception to "a call
+/// that asks for nothing new is not checked": a misspelt scope
+/// (`scope_lables:`) ignored would show what the caller meant to hide, so
+/// it is refused instead.
+pub(super) fn asks_new(a: &Args) -> bool {
+    a.0.iter().any(|(k, v)| {
+        if k.starts_with("scope") {
+            return true;
+        }
+        if *v == Value::Null || (k == "data" && !v.truthy()) {
+            return false;
+        }
+        NEW.contains(&k.as_str())
+    })
+}
+
+/// Every option is one `retrieve` knows.
+pub(super) fn check_options(a: &Args) -> Result<()> {
+    for (k, _) in &a.0 {
+        if !OPTIONS.contains(&k.as_str()) {
+            let hint = if k.starts_with("scope") {
+                "; a scope is scope_labels:, scope_key: and scope_values:"
+            } else if k.starts_with("vector") {
+                "; vector seeds are vector_space:, vector: or vector_of:, vector_from:, vector_top: and vector_weight:"
+            } else {
+                ""
+            };
+            return Err(Error::Msg(format!(
+                "retrieve has no option '{k}'{hint}; CALL context.help() lists them"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What may be seen.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Scope {
+    /// False: everything may be seen (no scope given); nothing is checked.
+    pub on: bool,
+    /// Some: a node needs one of these labels (string ids; a name the
+    /// database has never seen is `u32::MAX`, which no node has).
+    labels: Option<Vec<u32>>,
+    /// Some: a node's value of this key (its string id, `None` when the
+    /// database has never seen the key) must be one of `values`.
+    key: Option<Option<u32>>,
+    /// The allowed values, each as its exact encoding.
+    values: Vec<Vec<u8>>,
+    /// The label names, for scanning their members.
+    pub label_names: Vec<String>,
+}
+
+fn exact(v: &Value) -> Vec<u8> {
+    let mut b = Vec::new();
+    crate::ext::structure::exact(&mut b, v);
+    b
+}
+
+impl Scope {
+    pub fn from(g: &Graph, a: &Args) -> Result<Scope> {
+        let mut s = Scope::default();
+        let present = |k: &str| a.get(k).is_some_and(|v| *v != Value::Null);
+        if present("scope_labels") {
+            let names = match a.get("scope_labels") {
+                Some(Value::List(items)) => items
+                    .iter()
+                    .map(|v| match v {
+                        Value::Text(t) => Ok(t.clone()),
+                        v => Err(Error::Msg(format!(
+                            "scope_labels: expected label names, got {v}"
+                        ))),
+                    })
+                    .collect::<Result<Vec<String>>>()?,
+                Some(Value::Text(t)) => vec![t.clone()],
+                Some(v) => {
+                    return Err(Error::Msg(format!(
+                        "scope_labels: expected a label name or a list of them, got {v}"
+                    )))
+                }
+                None => unreachable!(),
+            };
+            if names.is_empty() {
+                return Err(Error::Msg(
+                    "scope_labels: [] lets nothing be seen; name the labels that may be seen, or leave it out".into(),
+                ));
+            }
+            s.labels = Some(
+                names
+                    .iter()
+                    .map(|n| g.strings.lookup(n).unwrap_or(u32::MAX))
+                    .collect(),
+            );
+            s.label_names = names;
+            s.on = true;
+        }
+        match (present("scope_key"), present("scope_values")) {
+            (false, false) => {}
+            (true, false) | (false, true) => {
+                return Err(Error::Msg(
+                    "a scope by value needs both scope_key: (the property) and scope_values: (the values that may be seen)".into(),
+                ))
+            }
+            (true, true) => {
+                let key = match a.get("scope_key") {
+                    Some(Value::Text(k)) => k.clone(),
+                    Some(v) => {
+                        return Err(Error::Msg(format!(
+                            "scope_key: expected a property name, got {v}"
+                        )))
+                    }
+                    None => unreachable!(),
+                };
+                let values = match a.get("scope_values") {
+                    Some(Value::List(items)) => items.clone(),
+                    Some(v) => vec![v.clone()],
+                    None => unreachable!(),
+                };
+                if values.is_empty() {
+                    return Err(Error::Msg(
+                        "scope_values: [] lets nothing be seen; give the values that may be seen, or leave the scope by value out".into(),
+                    ));
+                }
+                for v in &values {
+                    if matches!(v, Value::Null | Value::List(_)) {
+                        return Err(Error::Msg(format!(
+                            "scope_values: each value must be a text, a number or a boolean, matched exactly; got {v}"
+                        )));
+                    }
+                }
+                s.key = Some(g.strings.lookup(&key));
+                s.values = values.iter().map(exact).collect();
+                s.on = true;
+            }
+        }
+        Ok(s)
+    }
+
+    /// Whether node `id` may be seen (and exists).
+    #[inline]
+    pub fn sees(&self, g: &Graph, id: u64) -> bool {
+        !self.on || self.check(g, id)
+    }
+
+    fn check(&self, g: &Graph, id: u64) -> bool {
+        let Some(n) = g.node_shared(id) else {
+            return false;
+        };
+        if let Some(ls) = &self.labels {
+            if !ls.iter().any(|&l| n.has_label(l)) {
+                return false;
+            }
+        }
+        if let Some(key) = self.key {
+            let Some(v) = key.and_then(|k| n.prop(k)) else {
+                return false;
+            };
+            if matches!(v, Value::List(_)) {
+                return false;
+            }
+            let e = exact(&v);
+            if !self.values.contains(&e) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Every node that may be seen, each once: label by label in id order
+    /// from the scope's labels' members when it has labels, every node in
+    /// id order otherwise; `f` false stops. A node looked at is a step.
+    pub fn each(&self, g: &Graph, f: &mut dyn FnMut(u64) -> Result<bool>) -> Result<()> {
+        let labels: Vec<Option<u32>> = match &self.labels {
+            Some(ls) => ls.iter().map(|&l| Some(l)).collect(),
+            None => vec![None],
+        };
+        let mut err = None;
+        let mut stop = false;
+        for (i, &l) in labels.iter().enumerate() {
+            if l == Some(u32::MAX) {
+                continue;
+            }
+            let mut from = 0u64;
+            loop {
+                let mut last = None;
+                let r = g.scan_nodes(l, from, 4096, &mut |id| {
+                    last = Some(id);
+                    if let Err(e) = crate::meter::step() {
+                        err = Some(e);
+                        return false;
+                    }
+                    // a node with an earlier scope label was given already
+                    if labels[..i]
+                        .iter()
+                        .any(|&p| p.is_some_and(|p| g.has_label(id, p)))
+                    {
+                        return true;
+                    }
+                    if !self.sees(g, id) {
+                        return true;
+                    }
+                    match f(id) {
+                        Ok(true) => true,
+                        Ok(false) => {
+                            stop = true;
+                            false
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            false
+                        }
+                    }
+                });
+                if let Some(e) = err.take() {
+                    return Err(e);
+                }
+                if stop {
+                    return Ok(());
+                }
+                match (r, last) {
+                    (Some((4096, _)), Some(l)) => from = l + 1,
+                    _ => break,
+                }
+            }
+        }
+        Ok(())
+    }
+}
