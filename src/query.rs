@@ -4533,6 +4533,7 @@ fn run_algorithm(g: &mut Graph, name: &str, args: &[(String, Value)]) -> Result<
     }
 
     match name.as_str() {
+        "louvain" | "ppr" | "steiner" => named::sliced(g, &name, args, dir, etype, tier),
         "pagerank" => {
             let p = proj!(dir, weight.as_deref());
             let note = if p.is_paged() { " (out of core)" } else { "" };
@@ -5104,7 +5105,7 @@ fn local_walk(
 fn default_dir(name: &str) -> Dir {
     match name {
         "triangles" | "clustering" | "kcore" | "components" | "wcc" | "communities"
-        | "labelprop" | "mst" => Dir::Both,
+        | "labelprop" | "mst" | "louvain" | "steiner" => Dir::Both,
         _ => Dir::Out,
     }
 }
@@ -5293,4 +5294,5 @@ fn write_edge_line(g: &Graph, id: u64, out: &mut String) {
 }
 
 mod bounded;
+mod named;
 pub use bounded::{execute_batch, import_jsonl_from, Cursor};

@@ -1679,3 +1679,678 @@ fn minimum_spanning_forest_counted<A: Adjacency + ?Sized, C: Count>(
     tally.flush();
     (chosen, total)
 }
+
+// ------------------------------------------------------------------ louvain
+
+/// Communities by modularity, in levels, as [`louvain`] found them.
+pub struct Louvain {
+    /// Per level, finest first: each node of that level's graph (at level
+    /// 0 a position of the view) to its community, which is a node of the
+    /// next level's graph. Communities are numbered from 0 in the order of
+    /// their first member by rank.
+    pub maps: Vec<StateVec<u64>>,
+    /// Per level: how many communities, and the partition's modularity.
+    pub levels: Vec<(u64, f64)>,
+}
+
+impl Louvain {
+    /// The community of position `v` at level `level` (0 the finest).
+    pub fn community(&mut self, v: usize, level: usize) -> u64 {
+        let mut x = v as u64;
+        for map in self.maps.iter_mut().take(level + 1) {
+            x = map.get(x as usize);
+        }
+        x
+    }
+}
+
+/// A level of the louvain hierarchy: integer weights, so every sum and
+/// every comparison is exact and the same on every tier and toolchain.
+trait Level {
+    fn n(&self) -> usize;
+    /// The weighted degree: the sum of the weights of `v`'s entries.
+    fn k(&mut self, v: usize) -> u64;
+    /// How many entries `v` has, for the step count.
+    fn entries(&mut self, v: usize) -> u64;
+    fn each(&mut self, v: usize, f: &mut dyn FnMut(usize, u64));
+}
+
+/// The view itself: every entry weighs one, whatever the projection's
+/// weights say.
+struct Base<'a, A: ?Sized>(&'a A);
+
+impl<A: Adjacency + ?Sized> Level for Base<'_, A> {
+    fn n(&self) -> usize {
+        self.0.len()
+    }
+    fn k(&mut self, v: usize) -> u64 {
+        self.0.degree(v) as u64
+    }
+    fn entries(&mut self, v: usize) -> u64 {
+        self.0.degree(v) as u64
+    }
+    fn each(&mut self, v: usize, f: &mut dyn FnMut(usize, u64)) {
+        self.0.each(v, &mut |t, _, _| f(t, 1));
+    }
+}
+
+/// A level made by collapsing the one below: one node per community, an
+/// entry per pair of communities with an edge between them, weighing the
+/// entries it stands for (a community's own entry: those inside it).
+struct Agg {
+    n: usize,
+    k: StateVec<u64>,
+    off: StateVec<u64>,
+    adj: StateVec<u64>,
+    w: StateVec<u64>,
+}
+
+impl Level for Agg {
+    fn n(&self) -> usize {
+        self.n
+    }
+    fn k(&mut self, v: usize) -> u64 {
+        self.k.get(v)
+    }
+    fn entries(&mut self, v: usize) -> u64 {
+        self.off.get(v + 1) - self.off.get(v)
+    }
+    fn each(&mut self, v: usize, f: &mut dyn FnMut(usize, u64)) {
+        let (lo, hi) = (self.off.get(v), self.off.get(v + 1));
+        for i in lo..hi {
+            f(self.adj.get(i as usize) as usize, self.w.get(i as usize));
+        }
+    }
+}
+
+/// Communities by modularity with levels (Blondel, Guillaume, Lambiotte
+/// and Lefebvre's method), over the view as an undirected graph: an edge
+/// is an entry in each endpoint's list (a self-loop two in its own), each
+/// weighing one. Deterministic, and exact: weights are integers, so the
+/// gain of a move, `k_in(C) * 2m - k_v * tot(C)`, is compared in integer
+/// arithmetic, never rounded.
+///
+/// Each level moves nodes one at a time, in `rank` order (position order
+/// when None), to the neighbouring community with the largest gain,
+/// staying put unless a move gains strictly, and among equal gains taking
+/// the community whose first node has the smallest rank; sweeps repeat
+/// until none moves, at most `max_iter` sweeps a level. Every move raises
+/// the modularity, so a level never ends below where it started. The
+/// communities found are then the nodes of the next level, numbered by
+/// their first member in rank order, until a level merges nothing or
+/// `max_levels` levels are made. Neighbour order never matters: what a
+/// node sees is a sum per community. So with `rank` taken from content,
+/// the communities and their numbers are the same for the same data
+/// under other ids.
+///
+/// Per-node state is `StateVec`s, spilling past the budget; the levels
+/// above the first hold one entry per pair of neighbouring communities.
+pub fn louvain<A: Adjacency + ?Sized>(
+    a: &A,
+    rank: Option<&mut StateVec<u64>>,
+    max_iter: u32,
+    max_levels: u32,
+) -> Louvain {
+    if crate::meter::active() {
+        louvain_counted(a, rank, max_iter, max_levels, Tally::new())
+    } else {
+        louvain_counted(a, rank, max_iter, max_levels, Free)
+    }
+}
+
+fn louvain_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    rank: Option<&mut StateVec<u64>>,
+    max_iter: u32,
+    max_levels: u32,
+    mut tally: C,
+) -> Louvain {
+    let n = a.len();
+    let mut out = Louvain {
+        maps: Vec::new(),
+        levels: Vec::new(),
+    };
+    // The order nodes are taken in (rank -> position) and the tie-break
+    // key of a level-0 community (the rank of the node that started it).
+    let mut order = StateVec::new(n, 0u64);
+    let mut ranks = StateVec::new(n, 0u64);
+    match rank {
+        Some(r) => {
+            for v in 0..n {
+                if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
+                    return out;
+                }
+                let k = r.get(v);
+                ranks.set(v, k);
+                order.set(k as usize, v as u64);
+            }
+        }
+        None => {
+            for v in 0..n {
+                if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
+                    return out;
+                }
+                ranks.set(v, v as u64);
+                order.set(v, v as u64);
+            }
+        }
+    }
+    let mut base = Base(a);
+    let first = level(
+        &mut base,
+        Some((&mut order, &mut ranks)),
+        max_iter,
+        &mut tally,
+    );
+    drop(order);
+    drop(ranks);
+    let Some((map, mut agg, q)) = first else {
+        tally.flush();
+        return out;
+    };
+    out.levels.push((agg.n as u64, q));
+    out.maps.push(map);
+    let mut below = n;
+    while (out.levels.len() as u32) < max_levels.max(1) && agg.n < below {
+        below = agg.n;
+        let Some((map, next, q)) = level(&mut agg, None, max_iter, &mut tally) else {
+            break;
+        };
+        if next.n == below {
+            // Nothing merged: the level is the one below again.
+            break;
+        }
+        out.levels.push((next.n as u64, q));
+        out.maps.push(map);
+        agg = next;
+    }
+    tally.flush();
+    out
+}
+
+/// One level: sweeps of moves, then the collapsed graph. None when the
+/// statement was stopped.
+fn level<L: Level, C: Count>(
+    g: &mut L,
+    mut order: Option<(&mut StateVec<u64>, &mut StateVec<u64>)>,
+    max_iter: u32,
+    tally: &mut C,
+) -> Option<(StateVec<u64>, Agg, f64)> {
+    let n = g.n();
+    let mut k = StateVec::new(n, 0u64);
+    let mut comm = StateVec::new(n, 0u64);
+    let mut tot = StateVec::new(n, 0u64);
+    let mut m2 = 0u64;
+    for v in 0..n {
+        if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
+            return None;
+        }
+        let kv = g.k(v);
+        k.set(v, kv);
+        comm.set(v, v as u64);
+        tot.set(v, kv);
+        m2 += kv;
+    }
+    let mut nw = StateVec::new(n, 0u64);
+    let mut touched: Vec<u64> = Vec::new();
+    let big = m2 as i128;
+    for _ in 0..max_iter.max(1) {
+        let mut moved = false;
+        for r in 0..n {
+            let v = match order.as_mut() {
+                Some((o, _)) => o.get(r) as usize,
+                None => r,
+            };
+            let e = g.entries(v);
+            if tally.spent(1 + e) {
+                return None;
+            }
+            let kv = k.get(v);
+            if kv == 0 {
+                continue;
+            }
+            let cv = comm.get(v);
+            touched.clear();
+            g.each(v, &mut |t, w| {
+                if t == v {
+                    return;
+                }
+                let c = comm.get(t);
+                let x = nw.get(c as usize);
+                if x == 0 {
+                    touched.push(c);
+                }
+                nw.set(c as usize, x + w);
+            });
+            let t_cv = tot.get(cv as usize) - kv;
+            tot.set(cv as usize, t_cv);
+            let gain = |win: u64, tt: u64| win as i128 * big - kv as i128 * tt as i128;
+            let mut best = cv;
+            let mut best_gain = gain(nw.get(cv as usize), t_cv);
+            let mut best_tie = 0u64;
+            for &c in &touched {
+                if c == cv {
+                    continue;
+                }
+                let gc = gain(nw.get(c as usize), tot.get(c as usize));
+                let tie = match order.as_mut() {
+                    Some((_, rk)) => rk.get(c as usize),
+                    None => c,
+                };
+                if gc > best_gain || (gc == best_gain && best != cv && tie < best_tie) {
+                    best = c;
+                    best_gain = gc;
+                    best_tie = tie;
+                }
+            }
+            tally.add(touched.len() as u64);
+            let tb = tot.get(best as usize);
+            tot.set(best as usize, tb + kv);
+            if best != cv {
+                comm.set(v, best);
+                moved = true;
+            }
+            for &c in &touched {
+                nw.set(c as usize, 0);
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    drop(tot);
+    // Number the communities by their first member in rank order.
+    let mut label = StateVec::new(n, NONE);
+    let mut map = StateVec::new(n, 0u64);
+    let mut count = 0u64;
+    for r in 0..n {
+        if r % SCAN == 0 && tally.spent(SCAN.min(n - r) as u64) {
+            return None;
+        }
+        let v = match order.as_mut() {
+            Some((o, _)) => o.get(r) as usize,
+            None => r,
+        };
+        let c = comm.get(v) as usize;
+        let mut l = label.get(c);
+        if l == NONE {
+            l = count;
+            label.set(c, l);
+            count += 1;
+        }
+        map.set(v, l);
+    }
+    drop(label);
+    drop(comm);
+    let n2 = count as usize;
+    // Members grouped by community, in rank order within each.
+    let mut start = StateVec::new(n2 + 1, 0u64);
+    for v in 0..n {
+        if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
+            return None;
+        }
+        let c = map.get(v) as usize;
+        let s = start.get(c + 1);
+        start.set(c + 1, s + 1);
+    }
+    for c in 0..n2 {
+        let s = start.get(c) + start.get(c + 1);
+        start.set(c + 1, s);
+    }
+    let mut fill = StateVec::new(n2, 0u64);
+    let mut members = StateVec::new(n, 0u64);
+    for r in 0..n {
+        if r % SCAN == 0 && tally.spent(SCAN.min(n - r) as u64) {
+            return None;
+        }
+        let v = match order.as_mut() {
+            Some((o, _)) => o.get(r) as usize,
+            None => r,
+        };
+        let c = map.get(v) as usize;
+        let f = fill.get(c);
+        let at = start.get(c) + f;
+        fill.set(c, f + 1);
+        members.set(at as usize, v as u64);
+    }
+    drop(fill);
+    // The collapsed graph, and the modularity of this level's partition.
+    let mut total = 0u64;
+    for v in 0..n {
+        if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
+            return None;
+        }
+        total += g.entries(v);
+    }
+    let mut agg = Agg {
+        n: n2,
+        k: StateVec::new(n2, 0u64),
+        off: StateVec::new(n2 + 1, 0u64),
+        adj: StateVec::new(total as usize, 0u64),
+        w: StateVec::new(total as usize, 0u64),
+    };
+    let mut nw = StateVec::new(n2, 0u64);
+    let mut used = 0u64;
+    let mut q = 0.0f64;
+    let m2f = m2 as f64;
+    for c in 0..n2 {
+        let (lo, hi) = (start.get(c), start.get(c + 1));
+        let mut kc = 0u64;
+        touched.clear();
+        for i in lo..hi {
+            let v = members.get(i as usize) as usize;
+            let e = g.entries(v);
+            if tally.spent(1 + e) {
+                return None;
+            }
+            kc += k.get(v);
+            g.each(v, &mut |t, w| {
+                let d = map.get(t);
+                let x = nw.get(d as usize);
+                if x == 0 {
+                    touched.push(d);
+                }
+                nw.set(d as usize, x + w);
+            });
+        }
+        crate::meter::sort(&mut touched);
+        let mut inside = 0u64;
+        for &d in &touched {
+            let x = nw.get(d as usize);
+            if d as usize == c {
+                inside = x;
+            }
+            agg.adj.set(used as usize, d);
+            agg.w.set(used as usize, x);
+            used += 1;
+            nw.set(d as usize, 0);
+        }
+        agg.off.set(c + 1, used);
+        agg.k.set(c, kc);
+        if m2 > 0 {
+            let share = kc as f64 / m2f;
+            q += inside as f64 / m2f - share * share;
+        }
+    }
+    Some((map, agg, q))
+}
+
+// ------------------------------------------------------------------ steiner
+
+/// A tree connecting given nodes, as [`steiner`] found it (positions of
+/// the view).
+pub struct Steiner {
+    /// The tree's nodes, the given ones it connects included, ascending.
+    pub nodes: Vec<usize>,
+    /// The tree's edges: (one end, the other, edge id), by edge id.
+    pub edges: Vec<(usize, usize, u64)>,
+    /// Given nodes it does not connect: in no path from the nodes it does.
+    pub unreached: Vec<usize>,
+}
+
+/// A small tree connecting the `terminals` (positions), by Mehlhorn's
+/// construction of the Kou, Markowsky and Berman approximation, with
+/// every edge counting one: grow a shortest-path region round every
+/// terminal at once, join the regions along the cheapest edge between
+/// each pair that touch, take a minimum spanning tree of the terminals
+/// over those joins, and write each join out as its path through the two
+/// regions. Its edges are at most `2 (1 - 1/l)` times the fewest any tree
+/// connecting them has, `l` the leaves of such a tree (so under twice,
+/// and exact for two terminals: a shortest path).
+///
+/// Terminals not connected to one another give one tree for the group
+/// holding most of them (ties to the group of the first by rank); the
+/// rest are `unreached`. Every choice between equals goes by `rank`
+/// (position when None): which region reaches a node first at a distance,
+/// through which parent, which join of two regions, and in which order
+/// joins are taken; among parallel edges, by `tie(edge)` then edge id.
+/// So with ranks and ties from content, the tree is the same for the same
+/// data under other ids.
+pub fn steiner<A: Adjacency + ?Sized>(
+    a: &A,
+    terminals: &[usize],
+    rank: Option<&mut StateVec<u64>>,
+    tie: &dyn Fn(u64) -> u64,
+) -> std::io::Result<Steiner> {
+    if crate::meter::active() {
+        steiner_counted(a, terminals, rank, tie, Tally::new())
+    } else {
+        steiner_counted(a, terminals, rank, tie, Free)
+    }
+}
+
+fn steiner_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    terminals: &[usize],
+    mut rank: Option<&mut StateVec<u64>>,
+    tie: &dyn Fn(u64) -> u64,
+    mut tally: C,
+) -> std::io::Result<Steiner> {
+    use crate::storage::extsort::Sorter;
+    let n = a.len();
+    let empty = Steiner {
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        unreached: Vec::new(),
+    };
+    let rk = |v: usize, rank: &mut Option<&mut StateVec<u64>>| match rank {
+        Some(r) => r.get(v),
+        None => v as u64,
+    };
+    // Terminals by rank: their index is what every tie goes by.
+    let mut terms: Vec<(u64, usize)> = terminals.iter().map(|&p| (rk(p, &mut rank), p)).collect();
+    crate::meter::sort(&mut terms);
+    terms.dedup();
+    let t = terms.len();
+    if t == 0 {
+        return Ok(empty);
+    }
+    let mut dist = StateVec::new(n, u32::MAX);
+    let mut src = StateVec::new(n, 0u32);
+    let mut par = StateVec::new(n, NONE);
+    let mut prank = StateVec::new(n, 0u64);
+    let mut pedge = StateVec::new(n, 0u64);
+    let mut cur: SpillQueue<u64> = SpillQueue::new();
+    for (i, &(_, p)) in terms.iter().enumerate() {
+        dist.set(p, 0);
+        src.set(p, i as u32);
+        cur.push_back(p as u64);
+    }
+    // Regions grow a layer at a time; a node reached at the same distance
+    // from several nodes of the layer before keeps the least (region,
+    // parent's rank, edge), whatever order the layer is in.
+    let mut d = 0u32;
+    while !cur.is_empty() {
+        let mut next: SpillQueue<u64> = SpillQueue::new();
+        while let Some(u) = cur.pop_front() {
+            let u = u as usize;
+            if tally.spent(1 + a.degree(u) as u64) {
+                return Ok(empty);
+            }
+            let su = src.get(u);
+            let ru = rk(u, &mut rank);
+            a.each(u, &mut |w, _, e| {
+                let dw = dist.get(w);
+                if dw == u32::MAX {
+                    dist.set(w, d + 1);
+                    src.set(w, su);
+                    par.set(w, u as u64);
+                    prank.set(w, ru);
+                    pedge.set(w, e);
+                    next.push_back(w as u64);
+                } else if dw == d + 1 {
+                    let (sw, rw, ew) = (src.get(w), prank.get(w), pedge.get(w));
+                    let better = (su, ru)
+                        .cmp(&(sw, rw))
+                        .then_with(|| (tie(e), e).cmp(&(tie(ew), ew)))
+                        .is_lt();
+                    if better {
+                        src.set(w, su);
+                        par.set(w, u as u64);
+                        prank.set(w, ru);
+                        pedge.set(w, e);
+                    }
+                }
+            });
+        }
+        cur = next;
+        d += 1;
+    }
+    // The cheapest edge between each pair of regions that touch.
+    let dir = crate::ooc::temp_dir();
+    let budget = (crate::ooc::budget_left().unwrap_or(64 << 20) / 4).max(64 << 10) as usize;
+    let mut joins = Sorter::new(&dir, "steiner-joins", budget)?;
+    for u in 0..n {
+        if tally.spent(1 + a.degree(u) as u64) {
+            return Ok(empty);
+        }
+        let du = dist.get(u);
+        if du == u32::MAX {
+            continue;
+        }
+        let su = src.get(u);
+        let ru = rk(u, &mut rank);
+        let mut found: Vec<(usize, u64)> = Vec::new();
+        a.each(u, &mut |w, _, e| found.push((w, e)));
+        for (w, e) in found {
+            let dw = dist.get(w);
+            let sw = src.get(w);
+            if dw == u32::MAX || sw == su {
+                continue;
+            }
+            let rw = rk(w, &mut rank);
+            let len = du as u64 + dw as u64 + 1;
+            // Seen from the region of the lower index.
+            let (sa, sb, ra, rb, ua, ub) = if su < sw {
+                (su, sw, ru, rw, u, w)
+            } else {
+                (sw, su, rw, ru, w, u)
+            };
+            let mut key = Vec::with_capacity(48);
+            key.extend_from_slice(&sa.to_be_bytes());
+            key.extend_from_slice(&sb.to_be_bytes());
+            key.extend_from_slice(&len.to_be_bytes());
+            key.extend_from_slice(&ra.to_be_bytes());
+            key.extend_from_slice(&rb.to_be_bytes());
+            key.extend_from_slice(&tie(e).to_be_bytes());
+            key.extend_from_slice(&e.to_be_bytes());
+            let mut val = Vec::with_capacity(16);
+            val.extend_from_slice(&(ua as u64).to_be_bytes());
+            val.extend_from_slice(&(ub as u64).to_be_bytes());
+            joins.push(&key, &val)?;
+        }
+    }
+    // The best join of each pair, then all of them by length for Kruskal.
+    let mut sorted = joins.finish()?;
+    let mut byl = Sorter::new(&dir, "steiner-kruskal", budget)?;
+    let mut last: Option<[u8; 8]> = None;
+    while let Some((k, v)) = sorted.next()? {
+        if tally.spent(1) {
+            return Ok(empty);
+        }
+        let pair: [u8; 8] = k[..8].try_into().unwrap();
+        if last == Some(pair) {
+            continue;
+        }
+        last = Some(pair);
+        let mut key = k[8..16].to_vec();
+        key.extend_from_slice(&k);
+        byl.push(&key, &v)?;
+    }
+    let mut parent: Vec<u32> = (0..t as u32).collect();
+    fn find(p: &mut [u32], mut x: u32) -> u32 {
+        while p[x as usize] != x {
+            let up = p[p[x as usize] as usize];
+            p[x as usize] = up;
+            x = up;
+        }
+        x
+    }
+    let mut chosen: Vec<(u32, u32, usize, usize, u64)> = Vec::new();
+    let mut sorted = byl.finish()?;
+    while let Some((k, v)) = sorted.next()? {
+        if tally.spent(1) {
+            return Ok(empty);
+        }
+        let sa = u32::from_be_bytes(k[8..12].try_into().unwrap());
+        let sb = u32::from_be_bytes(k[12..16].try_into().unwrap());
+        let e = u64::from_be_bytes(k[k.len() - 8..].try_into().unwrap());
+        let (x, y) = (find(&mut parent, sa), find(&mut parent, sb));
+        if x == y {
+            continue;
+        }
+        parent[x.max(y) as usize] = x.min(y);
+        let ua = u64::from_be_bytes(v[..8].try_into().unwrap()) as usize;
+        let ub = u64::from_be_bytes(v[8..16].try_into().unwrap()) as usize;
+        chosen.push((sa, sb, ua, ub, e));
+    }
+    // The group holding most terminals; ties to the first terminal's.
+    let mut size = vec![0u32; t];
+    for i in 0..t as u32 {
+        let r = find(&mut parent, i);
+        size[r as usize] += 1;
+    }
+    let mut group = find(&mut parent, 0);
+    for i in 0..t as u32 {
+        let r = find(&mut parent, i);
+        if size[r as usize] > size[group as usize] {
+            group = r;
+        }
+    }
+    let mut in_tree = StateVec::new(n, false);
+    let mut nodes: Vec<usize> = Vec::new();
+    let mut edges: Vec<(usize, usize, u64)> = Vec::new();
+    let mut walk = |x0: usize,
+                    in_tree: &mut StateVec<bool>,
+                    nodes: &mut Vec<usize>,
+                    edges: &mut Vec<(usize, usize, u64)>,
+                    tally: &mut C|
+     -> bool {
+        let mut x = x0;
+        while !in_tree.get(x) {
+            if tally.spent(1) {
+                return false;
+            }
+            in_tree.set(x, true);
+            nodes.push(x);
+            if dist.get(x) == 0 {
+                break;
+            }
+            let p = par.get(x) as usize;
+            edges.push((x, p, pedge.get(x)));
+            x = p;
+        }
+        true
+    };
+    for &(sa, _, ua, ub, e) in &chosen {
+        if find(&mut parent, sa) != group {
+            continue;
+        }
+        if !walk(ua, &mut in_tree, &mut nodes, &mut edges, &mut tally)
+            || !walk(ub, &mut in_tree, &mut nodes, &mut edges, &mut tally)
+        {
+            return Ok(empty);
+        }
+        edges.push((ua, ub, e));
+    }
+    let mut unreached = Vec::new();
+    for (i, &(_, p)) in terms.iter().enumerate() {
+        if find(&mut parent, i as u32) == group {
+            if !in_tree.get(p) {
+                in_tree.set(p, true);
+                nodes.push(p);
+            }
+        } else {
+            unreached.push(p);
+        }
+    }
+    crate::meter::sort(&mut nodes);
+    edges.sort_by_key(|e| e.2);
+    unreached.sort_unstable();
+    tally.flush();
+    Ok(Steiner {
+        nodes,
+        edges,
+        unreached,
+    })
+}
