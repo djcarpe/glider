@@ -90,7 +90,7 @@ fn rest(
 const CALLS: [&str; 3] = [
     "CALL structure.colors(depth: 2, limit: 3{after})",
     "CALL check.run(checks: ['endpoints', 'adjacency', 'counters'], limit: 4{after})",
-    "CALL structure.classes(by: 'neighbours', labels: ['P'], keys: ['i'], min_size: 1, limit: 2{after})",
+    "CALL structure.colors(depth: 1, labels: ['P'], limit: 2{after})",
 ];
 
 /// Review finding 1: a slice read inside a transaction that then rolls

@@ -710,6 +710,77 @@ What is true now:
   wording, except that `expand`'s and a chain's may now end with the
   `; more:` clause every sliced message has.
 
+## Continuations over a changed graph (*built*, G20)
+
+*Built (G20). Shown by `tests/continuations.rs`; the contract is in
+`docs/EXTENSIONS.md`, "What a cursor is good for".*
+
+The review of the first language binding found `structure.templates`
+with `dictionary:` and `instances:` continuing, after the root its cursor
+stopped at stopped being an instance, with an empty slice and `complete:
+true` (24 of 29 instances lost; the end row said `fresh: "stale"`, and
+nothing said rows were missing). The cause was older than G19: a cursor
+that names a row by its place in a list worked out at each call, or by the
+node it was about, cannot be continued once that list is another.
+
+What is true now:
+
+- **A key carries on; a place in a computed list is refused.** Every
+  procedure that answers in slices from the graph as it is now was put in
+  one of two kinds. Those whose cursor names a key of the documented
+  order (`colors`, chains, `check.run`, `vector.stale`, `vector.spaces`,
+  `expand` of a template's roots, `changes.since`) continue with the rows
+  whose key comes after it, as they did. Those whose cursor is a place in
+  a list made at each call (`templates` in all its forms, `classes`,
+  `paths` of patterns, `plan`'s candidates, `expand` of a chain) are
+  refused, as data, with a new reason `moved`, once the graph is not the
+  one the slices before read: for an answer not about a kept record, the
+  state its first slice read (G19's digest of lineage, committed revision
+  and the open transaction's records) or a slice already stale; for one
+  about a kept dictionary or colouring, a record that was fresh and is not
+  now, or, once it was stale, a graph that is not the state the cursor
+  then carries (a `K` cursor of such an answer ends with `.` and that
+  digest). Decided: refusing rather than carrying the row's sort key in the
+  cursor, because a sort key changes the cursor's text, and so every
+  answer on an unchanged graph, which must stay byte for byte as it was;
+  and because an order worked out at each call (savings, sizes, member
+  order by identity values) can move every row, so a key of the old order
+  would still mix two lists. Within one transaction that writes nothing
+  between slices, or in one slice, these answers are whole.
+- **A position that is gone.** `templates(instances: "<id>")` found its
+  place by looking for the root id among the instances, and an id that was
+  no longer one matched nothing: it now takes the root's place in member
+  order, whether or not it is an instance (a position a caller writes that
+  is not a node at all is refused as an error when instances are named by
+  identity, since where it falls cannot be told).
+- **The harness.** For every sliced procedure (16 forms), three slice
+  sizes and six changes after the first slice (delete the row it stopped
+  at, make it stop qualifying, make the row before it stop qualifying,
+  add one that sorts before it, add one that sorts after it, delete the
+  last), it continues to the end and compares with the whole answer asked
+  afresh on the changed graph: every row of it that sorts after the
+  anchor, by the documented order and the reference's own columns, is in
+  the slices that followed, none twice, and the last end row does not say
+  fresh; for the second kind it expects exactly the `moved` refusal, and
+  every change is checked to have written. Run against the code before
+  this slice, it found the defect in seven forms of five procedures:
+  `templates` (its list, `instances: "<id>"` with and without
+  `dictionary:`, and `instances: "*"`), `classes`, `paths` of patterns and
+  `plan`. Chain expansion is refused by design here; its rows have no key
+  the harness can place, so its earlier behaviour was not measured; and
+  `instances: "*", grouped: true` takes a second slice only past 100,000
+  roots, which this graph does not reach (it is of the refused kind by the
+  same check in the dispatcher).
+- **Messages and counts.** A count a message states ("30 instances of
+  template ...") is of the graph as that slice read it, and since a
+  continuation of these answers now reads the same graph or is refused,
+  it is the count of the answer's rows. Messages are otherwise unchanged.
+- **Nothing else changes.** On an unchanged graph every answer is byte
+  for byte what it was (`tests/slices_script.rs` and
+  `bench/wasm/slices-check.mjs` keep their pinned digest); the checks are
+  a few comparisons a call, no loop. G19's tests that wrote between slices
+  of `classes` and `templates` now expect `moved` there.
+
 ## Budgets for procedures (*built*, G2)
 
 The statement budget (`QueryLimits::max_millis`, `max_steps`) holds for every
@@ -2121,3 +2192,4 @@ tests, and adds its section to `docs/EXTENSIONS.md` and its numbers to
 | G17 | an approximate vector index, if G14 calls for one | G14 |
 | G18 | committed watermarks; one shape, as data, for answers in slices (*built*) | G5, G6, G8 |
 | G19 | what a caller acts on is data; cursors sealed to a keeping; `expand` in slices (*built*) | G18 |
+| G20 | a continuation never ends as complete when rows that should follow it exist (*built*) | G19 |

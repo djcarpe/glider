@@ -231,6 +231,31 @@ impl Extension for Structure {
                 }
             }
         }
+        // An answer whose rows are in an order worked out from the graph
+        // at each call, and whose cursor names a place in that list: if
+        // the graph is not the one its slices read, the place cannot be
+        // found again, and the continuation says so (docs/EXTENSIONS.md,
+        // "What a cursor is good for").
+        let ordered = sliced && ordered(procedure, a);
+        if let Some(s) = start.filter(|_| ordered) {
+            let fresh_now = keeping.as_ref().and_then(|k| k.as_ref()).map(|k| k.fresh);
+            if slices::moved(&s, now, fresh_now) {
+                let end = match keeping.as_ref().and_then(|k| k.as_ref()) {
+                    Some(k) => End {
+                        kept: Some(slices::keeping_hex(k.kept)),
+                        revision: Some(k.revision),
+                        fresh: Some(slices::Freshness::Stale),
+                        ..End::cannot(slices::Reason::Moved, None)
+                    },
+                    None => End {
+                        revision: Some(s.revision),
+                        fresh: Some(slices::Freshness::Stale),
+                        ..End::cannot(slices::Reason::Moved, None)
+                    },
+                };
+                return Ok(slices::cannot(&end, Some(moved_message(procedure))));
+            }
+        }
         let _known = match &keeping {
             Some(Some(k)) => Some(Known::set(g, k.at, k.fresh)),
             _ => None,
@@ -283,7 +308,7 @@ impl Extension for Structure {
                     slices::set_end(&mut r, &end);
                 }
             }
-            slices::close(&mut r, procedure, asked, start, now);
+            slices::close_ordered(&mut r, procedure, asked, start, now, ordered);
         }
         Ok(r)
     }
@@ -645,6 +670,30 @@ impl Record {
             "the {what} kept as '{name}' was kept again or dropped since this answer's first slice, so the next slice would come from another keeping; ask again from the start without after:"
         )
     }
+}
+
+/// Whether a call's rows are in an order worked out from the graph at each
+/// call, with a cursor that names a place in that list rather than a key
+/// of the graph: `templates` (its list, and its instances in any of their
+/// forms), `classes`, `paths` (its patterns; its chains are named by node
+/// id), `plan` (its candidates) and the expansion of a chain (a place in
+/// the run). `colors`, `read` and the expansion of a template's roots
+/// (a place in the caller's list of roots) name keys, and carry on.
+fn ordered(procedure: &str, a: &Args) -> bool {
+    match procedure {
+        "templates" | "classes" | "plan" => true,
+        "paths" => !a
+            .str("kind")
+            .is_some_and(|k| k.eq_ignore_ascii_case("chains")),
+        "expand" => a.str("of").is_some_and(|o| o.starts_with("chain:")),
+        _ => false,
+    }
+}
+
+fn moved_message(procedure: &str) -> String {
+    format!(
+        "structure.{procedure} lists its rows in an order worked out from the graph at each call, and the graph is not the one the slices before read, so where the cursor stopped cannot be found in the order now; ask again from the start without after: (one slice, with a larger limit:, or every slice inside one transaction that writes nothing between them, reads one state)"
+    )
 }
 
 /// The kept record a call of `procedure` reads, when it reads one.
