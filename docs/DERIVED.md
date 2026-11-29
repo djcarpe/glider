@@ -2188,9 +2188,28 @@ What is true now:
   (`the_text_never_counts_more_than_its_budget_and_kept_budgets_change_nothing`,
   1,600 random calls; the old shape overran in some of them, which the old
   shape still does, since property 7 keeps its bytes).
-- **What it costs a caller who asks for nothing new**: a branch on "is
-  there a scope" per adjacency entry, the counts by type in a pass of their
-  own, and nothing else on the path; measured below.
+- **What it costs a caller who asks for nothing new**: nothing measured.
+  The unscoped walk (`Walk::adj`) and the unscoped text search
+  (`text::search`) are the branch point's code; the scoped forms are beside
+  them. A first version checked "may this neighbour be seen" on every
+  adjacency entry without a scope, and the cost measurement caught it: a
+  sweep of today's seeds-only calls at 100k nodes about a third slower
+  (medians 490 and 690 ms, adjacent runs of one build within 17%); since,
+  585 and 595 ms (`bench/KNOWLEDGE.md`, "Context", where the runs, the
+  control and the load are). Every run of both builds gave the same digest
+  of every answer.
+- **What the features cost, and what they buy** (`bench/KNOWLEDGE.md`,
+  "Context", the manufacturing graph at 10k, 100k and 1M nodes): vector
+  seeds from a supplied text space lift "which instructions are about the
+  same thing" from the anchor from 0.04 / 0.05 / 0.00 to 0.90 / 0.76 / 0.23
+  at 1,000 tokens, and with a scope to 0.65 at 1M; they do nothing for
+  lookups, multi-hop questions, aggregates or effective dates. A scope
+  helps where other plants filled the budget (all kinds from the words at
+  1M and 4,000 tokens: 0.19 to 0.29) and can hurt where its statistics
+  rank the search otherwise (similarity from the words at 100k: 0.39 to
+  0.33). A scope by value with the text index costs a pass over every node
+  a call (0.8-1.1 s at 1M against 50 ms); keeping a scope's statistics
+  between calls is not built.
 
 Left for G16, as planned:
 
