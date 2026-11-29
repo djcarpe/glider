@@ -260,6 +260,12 @@ fn chain() -> Vec<(&'static str, &'static str)> {
         ("FF", "CALL embed.fastrp(space: '{}', from: 'P', mix: 0.5, iterations: 1)"),
         ("PFF", "CALL embed.propagate(space: '{}', from: 'FF', hops: 1, labels: ['A'])"),
         ("EPP", "CALL embed.edges(space: '{}', from: 'PP', op: 'difference', type_weight: 0)"),
+        ("W", "CALL embed.wl(space: '{}', depth: 2, dims: 32, labels: ['A', 'B'])"),
+        ("WB", "CALL embed.wl(space: '{}', depth: 1, dims: 16, dir: 'both', props: ['k'], types: ['X'])"),
+        ("WP", "CALL embed.wl(space: '{}', depth: 2, dims: 32, by: 'property', key: 'k')"),
+        ("WG", "CALL embed.wl(space: '{}', depth: 2, dims: 32, by: 'graph', labels: ['C'])"),
+        ("PW", "CALL embed.propagate(space: '{}', from: 'W', hops: 1)"),
+        ("OW", "CALL embed.pool(space: '{}', from: 'W', by: 'property', key: 'k')"),
     ]
 }
 
@@ -362,6 +368,9 @@ fn an_update_never_works_from_what_a_cut_short_run_left() {
         "CALL embed.pool(space: '{}', from: 'src', by: 'radius', radius: 1, identity: ['code'], labels: ['C'])",
         "CALL embed.pool(space: '{}', from: 'src', by: 'graph')",
         "CALL embed.edges(space: '{}', from: 'src', op: 'mean')",
+        "CALL embed.wl(space: '{}', depth: 2, dims: 16, labels: ['A', 'B'])",
+        "CALL embed.wl(space: '{}', depth: 2, dims: 16, by: 'property', key: 'k')",
+        "CALL embed.wl(space: '{}', depth: 1, dims: 16, by: 'graph')",
     ];
     let limit = 5;
     let mut cases = 0;
@@ -452,6 +461,9 @@ fn a_failed_write_anywhere_in_a_run_costs_only_work() {
         "CALL embed.pool(space: '{}', from: 'src', by: 'property', key: 'k')",
         "CALL embed.pool(space: '{}', from: 'src', by: 'radius', radius: 1, labels: ['C'])",
         "CALL embed.edges(space: '{}', from: 'src', op: 'hadamard')",
+        "CALL embed.wl(space: '{}', depth: 3, dims: 64)",
+        "CALL embed.wl(space: '{}', depth: 2, dims: 16, by: 'property', key: 'k', dir: 'both')",
+        "CALL embed.wl(space: '{}', depth: 2, dims: 16, by: 'graph', labels: ['A'])",
     ];
     let mut failures_tried = 0;
     scratch_pages(Some(1));

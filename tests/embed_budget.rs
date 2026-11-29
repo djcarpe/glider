@@ -260,6 +260,15 @@ fn procedures() -> Vec<(&'static str, &'static str)> {
             "E",
             "CALL embed.edges(space: '{}', from: 'src', op: 'hadamard', type_weight: 0.3)",
         ),
+        ("W", "CALL embed.wl(space: '{}', depth: 2, dims: 32)"),
+        (
+            "WP",
+            "CALL embed.wl(space: '{}', depth: 2, dims: 32, by: 'property', key: 'k', dir: 'both')",
+        ),
+        (
+            "WG",
+            "CALL embed.wl(space: '{}', depth: 1, dims: 32, by: 'graph')",
+        ),
     ]
 }
 
@@ -607,7 +616,7 @@ fn a_stop_in_the_middle_of_a_call_costs_only_that_call() {
     // Records of fastrp, propagate and pools by radius look at edges and
     // grow past what the budget held; other pools' and edges' records
     // are a step or two each, and are refused before they are stopped.
-    for n in ["F", "FM", "P", "OR"] {
+    for n in ["F", "FM", "P", "OR", "W"] {
         assert!(stopped.contains(&n), "{n} was never stopped: {stopped:?}");
     }
 }
