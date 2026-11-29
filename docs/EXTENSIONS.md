@@ -1076,7 +1076,7 @@ CALL structure.quotient(by: "colors", depth: 4, types: [...], labels: ["Station"
 CALL structure.quotient(by: "colors", colors: "designs", store: "plant")
 CALL structure.quotient(name: "plant", fresh: "require", after: ..., limit: 100)
 CALL structure.quotient(name: "plant", text: true)                     the text, a line a row
-CALL structure.expand(of: "q.plant~9c0e4b1d22a7f310.Q3")                Q3's members, from the graph
+CALL structure.expand(of: "q.plant~8714e9ad56e01fc8.Q6")                Q6's members, from the graph
 CALL structure.quotients()
 CALL structure.drop(quotient: "plant")
 CALL structure.plan(types: [...], quotient: "plant", lambda: 0.5)
@@ -1139,7 +1139,9 @@ wrote), or once the colouring it was classed by is kept again;
 lists them (`name, revision, fresh, classes, edge_rows, nodes, edges, code,
 args, kept`).
 
-**The text, `glider-compact/2`.** `text: true` gives the quotient as
+**The text, `glider-compact/2`.** (Below, the manufacturing graph at 10,000
+nodes by station design: Q6 is the 120 stations of one design without a
+deviation; its handle is `q.plant~8714e9ad56e01fc8.Q6`.) `text: true` gives the quotient as
 lines, one `line` a row, in slices like the rows; the first row is the
 header and the legend. Version 2 is version 1 and two more kinds of line,
 which only a quotient's text has, so a text says version 2 only when it
@@ -1163,13 +1165,15 @@ has them, and every plain or compact text is version 1 as before.
   `CALL structure.expand(of: "<handle>")` lists what the line stands for.
 
 ```
-# glider-compact/2 quotient q.plant~9c0e4b1d22a7f310
+# glider-compact/2 quotient q.plant~8714e9ad56e01fc8
 # Qk *n: a class of n distinct nodes, never one node and never one thing; ...
-Q1 *4142 :WorkInstruction revision="A" ~number:4142/4142 ~scope:2/4142 ~text:2380/4142 ->0
-Q2 *3159 :WorkElement ~code:3159/3159 ~name:310/3159 ~seq:30/3159 ->10557
-Q9 *118 :Station % ~code:118/118 ~name:2/118 ~number:20/118 ->236
-E1 Q2 -USES_TOOL-> Q12 *3836
-E4 Q9 -HAS_SIDE-> Q6 *236
+Q1 *4142 :WorkInstruction ~number:4142/4142 ~revision:2/4142 ~scope:2/4142 ~text:142/4142 ~title:125/4142 ->203
+Q2 *3159 :WorkElement ~code:3159/3159 ~name:65/3159 ~seq:15/3159 ~std_time_seconds:84/3159 ->14397
+Q6 *120 :Station % ~code:120/120 ~commissioned:111/120 ~name:16/120 ~number:120/120 ~takt_seconds:65/120 ->240
+Q12 *33 :Line ~code:33/33 ~name:26/33 ~rate_per_hour:25/33 ->395
+E1 Q2 -HAS_INSTRUCTION-> Q1 *4075 ~from:1158/4075 ~to:627/916
+E2 Q2 -USES_TOOL-> Q8 *3836
+E13 Q12 -HAS_STATION-> Q6 *120
 ```
 
 **Lossy, in `plan`.** `plan(quotient: "<kept name>")` weighs a kept

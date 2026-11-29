@@ -1810,12 +1810,14 @@ fn louvain_counted<A: Adjacency + ?Sized, C: Count>(
         maps: Vec::new(),
         levels: Vec::new(),
     };
-    // The order nodes are taken in (rank -> position) and the tie-break
-    // key of a level-0 community (the rank of the node that started it).
-    let mut order = StateVec::new(n, 0u64);
-    let mut ranks = StateVec::new(n, 0u64);
-    match rank {
+    // With ranks, the order nodes are taken in (rank -> position) and the
+    // tie-break key of a level-0 community (the rank of the node that
+    // started it); without, positions are ranks and neither is needed.
+    let mut base = Base(a);
+    let first = match rank {
         Some(r) => {
+            let mut order = StateVec::new(n, 0u64);
+            let mut ranks = StateVec::new(n, 0u64);
             for v in 0..n {
                 if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
                     return out;
@@ -1824,26 +1826,15 @@ fn louvain_counted<A: Adjacency + ?Sized, C: Count>(
                 ranks.set(v, k);
                 order.set(k as usize, v as u64);
             }
+            level(
+                &mut base,
+                Some((&mut order, &mut ranks)),
+                max_iter,
+                &mut tally,
+            )
         }
-        None => {
-            for v in 0..n {
-                if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
-                    return out;
-                }
-                ranks.set(v, v as u64);
-                order.set(v, v as u64);
-            }
-        }
-    }
-    let mut base = Base(a);
-    let first = level(
-        &mut base,
-        Some((&mut order, &mut ranks)),
-        max_iter,
-        &mut tally,
-    );
-    drop(order);
-    drop(ranks);
+        None => level(&mut base, None, max_iter, &mut tally),
+    };
     let Some((map, mut agg, q)) = first else {
         tally.flush();
         return out;
