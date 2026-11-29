@@ -435,3 +435,41 @@ fn scope_options_are_checked_against_the_list() {
     // A call that asks for nothing new is not checked, as before.
     ok(&mut g, "CALL context.retrieve(seeds: [1], budgte: 100)");
 }
+
+/// Whether a space is fresh, when it must be counted, is counted over what
+/// may be seen: a stale vector of a hidden node neither refuses a scoped
+/// call nor shows in it.
+#[test]
+fn a_hidden_nodes_stale_vector_does_not_refuse_a_scoped_call() {
+    let mut g = Graph::memory();
+    ok(&mut g, "CREATE EXTENSION context");
+    ok(&mut g, "CREATE EXTENSION changes");
+    ok(&mut g, "CREATE EXTENSION vector");
+    ok(
+        &mut g,
+        "CREATE (:I {name: 'a', plant: 'P1'})-[:R]->(:I {name: 'b', plant: 'P1'})",
+    );
+    ok(&mut g, "CREATE (:I {name: 'c', plant: 'P2'})");
+    ok(
+        &mut g,
+        "CALL vector.create(space: 'v', dims: 2, metric: 'cosine', labels: ['I'])",
+    );
+    ok(&mut g, "CALL vector.put(space: 'v', ids: [1, 2, 3], vectors: [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]])");
+    ok(&mut g, "CALL vector.complete(space: 'v')");
+    ok(&mut g, "MATCH (n {name: 'c'}) SET n.name = 'changed'");
+    let call = |scope: &str| {
+        format!(
+            "CALL context.retrieve(vector_space: 'v', vector: [1.0, 0.2], fresh: 'require'{scope})"
+        )
+    };
+    let all = ok(&mut g, &call(""));
+    assert_eq!(
+        glider::ext::slices::end_of(&all).unwrap().reason,
+        Some(glider::ext::slices::Reason::Stale)
+    );
+    let scoped = ok(&mut g, &call(", scope_key: 'plant', scope_values: ['P1']"));
+    let end = glider::ext::slices::end_of(&scoped).unwrap();
+    assert_eq!(end.reason, None);
+    assert_eq!(end.fresh, Some(glider::ext::slices::Freshness::Fresh));
+    assert!(!text_of(&scoped).contains("n3"));
+}

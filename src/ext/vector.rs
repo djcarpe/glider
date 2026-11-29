@@ -1183,8 +1183,25 @@ fn has_vector(g: &Graph, s: &Space, id: u64) -> bool {
 /// none. Reads every vector's metadata and journal entry, and every member
 /// of its labels.
 pub fn tally(g: &Graph, s: &Space, judge: &Judge) -> Result<Tally> {
+    tally_where(g, s, judge, None)
+}
+
+/// [`tally`] of the vectors and label members of the nodes `keep` lets
+/// through (node and edge spaces: by id), for a reader that may see only
+/// those (`context.retrieve`'s scope).
+pub fn tally_where(
+    g: &Graph,
+    s: &Space,
+    judge: &Judge,
+    keep: Option<&dyn Fn(u64) -> bool>,
+) -> Result<Tally> {
     let mut t = Tally::default();
     each_record(g, b'm', s, None, &mut |tb, v| {
+        if let (Some(k), Ok(b)) = (keep, <[u8; 8]>::try_from(tb)) {
+            if !k(u64::from_be_bytes(b)) {
+                return Ok(true);
+            }
+        }
         let rev = Meta::decode(v).map_or(u64::MAX, |m| m.revision);
         match judge.judge(g, tb, rev).0 {
             Fresh::Fresh => t.fresh += 1,
@@ -1194,6 +1211,9 @@ pub fn tally(g: &Graph, s: &Space, judge: &Judge) -> Result<Tally> {
         Ok(true)
     })?;
     each_member(g, s, None, &mut |_, id| {
+        if keep.is_some_and(|k| !k(id)) {
+            return Ok(true);
+        }
         if !has_vector(g, s, id) {
             t.missing += 1;
         }
@@ -2224,7 +2244,10 @@ fn search_opts(a: &Args) -> Result<Search> {
 /// cost or, where the vectors are counted (`counts`, or `require` on a
 /// space not recorded current), from the count. With `require`, a space
 /// (or a vector searched `from`) that is not fresh is refused: `refusal`
-/// says why, and the end row is to be given with reason `stale`.
+/// says why, and the end row is to be given with reason `stale`. With
+/// `keep`, a count counts only the vectors and label members of the nodes
+/// it lets through; the record is the whole space's (a space recorded
+/// current is current in every part).
 pub struct Standing {
     pub end: End,
     pub refusal: Option<String>,
@@ -2238,6 +2261,7 @@ pub fn standing(
     require: bool,
     counts: bool,
     from: Option<&(Fresh, String)>,
+    keep: Option<&dyn Fn(u64) -> bool>,
 ) -> Result<Standing> {
     let judge = Judge::new(g, s);
     let cur = current(g, s)?;
@@ -2285,7 +2309,7 @@ pub fn standing(
         tally_note = "; fresh required: established from the record, without a count".into();
     }
     if counts || (require && !known) {
-        let t = tally(g, s, &judge)?;
+        let t = tally_where(g, s, &judge, keep)?;
         standing = if t.clean() {
             slices::Freshness::Fresh
         } else if t.stale > 0 || t.missing > 0 {
@@ -2335,7 +2359,7 @@ fn search_result(
 ) -> Result<QueryResult> {
     let judge = Judge::new(g, s);
     let require = matches!(fresh, Freshness::Require);
-    let stand = standing(g, s, require, counts, from.as_ref())?;
+    let stand = standing(g, s, require, counts, from.as_ref(), None)?;
     if let Some(why) = stand.refusal {
         return Ok(slices::cannot(
             &End {

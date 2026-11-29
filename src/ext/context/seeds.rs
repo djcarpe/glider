@@ -429,7 +429,9 @@ pub(super) fn search(
         }
     };
     // How the space stands, as `vector.search` says it (D4).
-    let st = vector::standing(g, &into, require, false, from_state.as_ref())?;
+    let sees = |id: u64| see.sees(g, id);
+    let keep: Option<&dyn Fn(u64) -> bool> = if see.on { Some(&sees) } else { None };
+    let st = vector::standing(g, &into, require, false, from_state.as_ref(), keep)?;
     if let Some(why) = st.refusal {
         return Ok(Some(Found::Refused(
             End {

@@ -2126,7 +2126,16 @@ What is true now:
   shared: `vector::standing`): its `kept`, `revision` and `fresh` are in
   the end row, and with `fresh: "require"` a space (or the vector searched
   from) not fresh is refused as data, reason `stale`, the cannot-answer
-  shape. Shown by `vector_seeds_are_the_nearest_with_their_scores_as_weights`
+  shape. Under a scope, a count (asked for by `require` on a space not
+  recorded current) counts only the vectors and label members that may be
+  seen, so a hidden node's stale vector neither refuses the call nor shows
+  in it (`a_hidden_nodes_stale_vector_does_not_refuse_a_scoped_call`, which
+  failed when the count was the whole space's); the record that a space is
+  current is the whole space's, true of every part. Decided: that record,
+  like `revision`, describes the database, not the scope (`undetermined`
+  says something was written since it, as the revision moving does), and
+  a copy with nodes deleted has lost it, so the comparison with such a copy
+  holds for spaces not recorded current. Shown by `vector_seeds_are_the_nearest_with_their_scores_as_weights`
   (against `vector.search` and `vector.similar`, every metric, with ties),
   `vector_seeds_weigh_together_what_they_are_told_against_the_others` and
   `fresh_require_refuses_as_data_and_spaces_that_differ_are_never_mixed`.
