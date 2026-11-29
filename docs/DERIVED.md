@@ -2081,7 +2081,7 @@ What is true now, and what this slice decided where the plan was open:
 - A vector never stands in for a node. A search returns ids and scores;
   what the node is comes from the graph.
 
-## `embed`: vectors from structure (fastrp, propagate, pool, edges *built*)
+## `embed`: vectors from structure (fastrp, propagate, pool, edges, wl *built*)
 
 Procedures that compute a space from the graph, with no model and no
 dependency, deterministic for a seed (D7):
@@ -2092,7 +2092,7 @@ dependency, deterministic for a seed (D7):
 | `embed.propagate` (*built*, G11) | each node's vector blended with its neighbours' from an existing space, by edge type and distance: structure added to a text space, staying in that space | the nodes within reach, exactly |
 | `embed.walks` | random walks and skip-gram training (DeepWalk; node2vec with `p` and `q`; edge types as tokens for typed graphs) | walks from the changed nodes with the rest held still; a full run when drift passes a threshold |
 | `embed.ppr` | a sketch of each node's personalised PageRank | the nodes within reach |
-| `embed.wl` | a hashed count of Weisfeiler-Lehman subtrees: for a node's surroundings, a set of nodes, a community, or the whole graph | the sets touched |
+| `embed.wl` (*built*, G12) | a hashed count of Weisfeiler-Lehman subtrees: for a node's surroundings, a set of nodes, or the whole graph | the nodes within reach, exactly; the sets they are in; the graph's whole |
 | `embed.graph2vec` | a trained vector per set of nodes over those subtree counts | as `embed.walks` |
 | `embed.pool` (*built*, G11) | a vector for a set (surroundings, community, graph) from its members' vectors | the sets touched |
 | `embed.edges` (*built*, G11) | a vector per edge from its endpoints and its type | the edges touched |
@@ -2565,6 +2565,64 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   cannot export or take an image), so no two runs can be confused by
   it; a token or a nonce is an identity, never a result.
 
+- **`embed.wl` (G12).** What a neighbourhood, a set or the graph is built
+  like, comparable across databases (the code is
+  `src/ext/embed/wl.rs`; the user-facing description in
+  docs/EXTENSIONS.md).
+  - *Colours* are `structure.colors`' for the same `types:`, `dir:` and
+    `props:`: the depth-0 hash, the refinement and the edge term are
+    one code (`structure::colour0`, `refine`, `edge_term`), called by
+    both. A run computes them depth by depth into its scratch (16 bytes a
+    node a depth), not logged, gone when the run ends.
+  - *Targets and features.* A node's vector counts the nodes within
+    `depth` followed hops, each with its colours at the depths `k` with
+    `k + hops <= depth`, so it depends on the node's surroundings to
+    `depth` hops and nothing else; a set's (`by: "property"`, grouped as
+    `embed.pool` groups, through `embed.pool`'s own grouping code) and the
+    graph's (`by: "graph"`) count every member's colours at every depth.
+    A feature (depth `k`, colour `c`) adds the sign of the top bit of
+    `h = SipHash(W, k, c)` to element `lo(h) mod dims`; counts are summed
+    as integers, stored as 32-bit floats (exact below 2^24 an element), in
+    a cosine space that is not normalised.
+  - *What it means.* The inner product of two vectors is the subtree
+    kernel (the pairs of equal colours at equal depths, one from each)
+    plus a collision term: for each element, the products of different
+    features' signs and counts that land on it. It is zero when no
+    element holds two features present in the two targets, and otherwise
+    has mean zero and variance at most (|a|^2 |b|^2 + k^2) / dims
+    (Weinberger et al., 2009). Colours collide with probability under
+    n^2 / 2^129 at a depth (structure's bound); a node pair the colours
+    tell apart at `depth` has different vectors unless the hash of its
+    depth-`depth` features collides as well.
+  - *Content only.* Names and values, never ids, enter the colours and
+    the features, and integer sums do not depend on order: the same
+    content under other ids, in another load order, on the file tier or
+    in another database gives the same bits
+    (`vectors_depend_on_content_only_across_ids_orders_tiers_and_databases`).
+  - *Updates.* The journal's node and adjacency changes, widened `depth`
+    times against the followed direction, are every node whose colours or
+    vector can have changed; node targets among them are recomputed, and
+    no others (`an_update_recomputes_the_targets_a_change_can_reach_and_no_others`
+    counts them). Colours are recomputed over that set widened `depth`
+    times along the followed direction, depth `k` within `depth - k` of
+    it. A set is recomputed when a reached node is or was in it, with all
+    its members' colours (so a large set costs its size on every change
+    that reaches it); the graph's vector whenever anything changed.
+  - *Runs.* Everything the other procedures' runs guarantee holds, shown
+    by the same harnesses with `wl` added: chains of spaces updated in
+    pieces (`W`, `WB`, `WP`, `WG`, and `PW`, `OW` derived from `W`), a
+    run cut short after every piece, every single write failed, budgets
+    and stops, the end row, cursor, hold and identities
+    (`tests/embed_chains.rs`, `tests/embed_budget.rs`,
+    `tests/embed_end_row.rs`). Shared with `embed.pool`: a node that
+    stays in its group on an update now leaves its membership records as
+    they were (before, they were deleted and written again).
+  - *The kernel, checked* (`inner_products_are_the_subtree_kernel_computed_directly`):
+    colours from `structure.colors`, surroundings from a breadth-first
+    walk, features hashed as written above; at 8,192 dimensions every
+    product equals the kernel plus exactly the collision terms, and the
+    kernel itself where nothing collides; at 64 dimensions the same, and
+    at least 8/9 of the pairs within three standard deviations.
 - **Left out, as planned:** trained embeddings (`walks`, `graph2vec`),
   subtree counts (`wl`), networks trained by gradient descent, an
   approximate index, text models (the benchmark's stand-in text vector is
