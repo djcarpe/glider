@@ -43,7 +43,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 mod ident;
-mod scope;
+pub(crate) mod scope;
 mod seeds;
 
 use std::rc::Rc;
@@ -67,6 +67,21 @@ const PROCEDURES: &[Spec] = &[
         name: "retrieve",
         args: "(query, seeds, weights, budget, depth, types, dir, labels, props, exclude, seen, format, alpha, normalize, max_chars, max_fanout, epsilon, top, label, keys, scan, scope_labels, scope_key, scope_values, vector_space, vector, vector_of, vector_from, vector_top, vector_weight, fresh, identity, data)",
         doc: "A connected, relevance-ranked subgraph around the seeds (given, the best search hits for query, the nearest in a vector space) that fits budget tokens, within what a scope lets be seen",
+    },
+    Spec {
+        name: "keep_scope",
+        args: "(scope_labels, scope_key, scope_values)",
+        doc: "Keep the text index's statistics for a scope, so that retrieve with that scope and words reads one record instead of the scope; writes keep it current",
+    },
+    Spec {
+        name: "drop_scope",
+        args: "(scope_labels, scope_key, scope_values)",
+        doc: "Drop the kept statistics of a scope",
+    },
+    Spec {
+        name: "scopes",
+        args: "()",
+        doc: "The scopes whose statistics are kept, with their documents and total length",
     },
     Spec {
         name: "search",
@@ -188,6 +203,23 @@ impl Extension for Context {
                 Ok(QueryResult::message("dropped the text index"))
             }
             "paths" => paths(g, a),
+            "keep_scope" | "drop_scope" => keep_scope(g, a, procedure == "keep_scope"),
+            "scopes" => {
+                let rows = text::scopes(g)
+                    .into_iter()
+                    .map(|(c, d, t)| {
+                        vec![
+                            Value::Text(text::scope_shown(g, &c)),
+                            Value::Int(d as i64),
+                            Value::Int(t as i64),
+                        ]
+                    })
+                    .collect();
+                Ok(QueryResult::table(
+                    vec!["scope".into(), "documents".into(), "length".into()],
+                    rows,
+                ))
+            }
             "schema" => Ok(text_result(schema(g, a.usize("sample", 200))?)),
             _ => unreachable!("dispatch checks the procedure list"),
         }
@@ -602,6 +634,9 @@ struct Hits {
     scanned: usize,
     matched: usize,
     indexed: bool,
+    /// Under a scope, with the index: whether the scope's statistics came
+    /// from a kept record (`Some(true)`) or a pass over the scope.
+    kept: Option<bool>,
 }
 
 /// A candidate's term counts, kept until document frequencies are known.
@@ -674,17 +709,29 @@ fn search_in(
     // The index answers unless the caller asked for a bounded scan or for
     // keys the index may not cover.
     if o.scan == usize::MAX && o.keys.is_empty() && text::config(g).is_some() {
+        let mut kept = None;
         let (mut scored, read, matched) = if see.on {
             // the statistics of the visible documents: their number and
-            // total length, as an index over them alone would hold them
-            let (mut docs, mut total) = (0u64, 0u64);
-            see.each(g, &mut |id| {
-                if let Some(len) = text::doc_len(g, id) {
-                    docs += 1;
-                    total += len;
+            // total length, as an index over them alone would hold them,
+            // kept for this scope (`context.keep_scope`) or counted
+            let (docs, total) = match text::scope_stats(g, &see.canonical()) {
+                Some(st) => {
+                    kept = Some(true);
+                    st
                 }
-                Ok(true)
-            })?;
+                None => {
+                    kept = Some(false);
+                    let (mut docs, mut total) = (0u64, 0u64);
+                    see.each(g, &mut |id| {
+                        if let Some(len) = text::doc_len(g, id) {
+                            docs += 1;
+                            total += len;
+                        }
+                        Ok(true)
+                    })?;
+                    (docs, total)
+                }
+            };
             let sees = |id: u64| see.sees(g, id);
             let within = text::Within {
                 sees: &sees,
@@ -711,6 +758,7 @@ fn search_in(
             scanned: read,
             matched,
             indexed: true,
+            kept,
         });
     }
     let keep = (o.top * 8).max(256);
@@ -838,7 +886,79 @@ fn search_in(
         scanned,
         matched,
         indexed: false,
+        kept: None,
     })
+}
+
+/// `keep_scope` / `drop_scope`: the text index's statistics for one scope,
+/// counted once (a pass over the scope's nodes, a step a node) and kept
+/// current by every node write after, in the writing transaction, as the
+/// index's own statistics are. Retrieve with that scope and words then
+/// reads one record instead of the scope. Building or dropping the index
+/// drops them, `CLEAR` wipes them, a rollback takes them back.
+fn keep_scope(g: &mut Graph, a: &Args, keep: bool) -> Result<QueryResult> {
+    for (k, _) in &a.0 {
+        if !["scope_labels", "scope_key", "scope_values"].contains(&k.as_str()) {
+            return Err(Error::Msg(format!(
+                "{} takes scope_labels:, scope_key: and scope_values:, not '{k}'",
+                if keep { "keep_scope" } else { "drop_scope" }
+            )));
+        }
+    }
+    let see = Scope::from(g, a)?;
+    if !see.on {
+        return Err(Error::Msg(
+            "give the scope: scope_labels:, or scope_key: and scope_values:, as retrieve takes them"
+                .into(),
+        ));
+    }
+    if text::config(g).is_none() {
+        return Err(Error::Msg(
+            "there is no text index to keep a scope's statistics for; CALL context.index() first"
+                .into(),
+        ));
+    }
+    let canonical = see.canonical();
+    if !keep {
+        let dropped = text::drop_scope(g, &canonical)?;
+        return Ok(QueryResult::table(
+            vec!["dropped".into()],
+            vec![vec![Value::Bool(dropped)]],
+        ));
+    }
+    let (mut docs, mut total) = (0u64, 0u64);
+    see.each(g, &mut |id| {
+        if let Some(len) = text::doc_len(g, id) {
+            docs += 1;
+            total += len;
+        }
+        Ok(true)
+    })?;
+    let mut shown = String::from("{");
+    let mut first = true;
+    for k in ["scope_labels", "scope_key", "scope_values"] {
+        if let Some(v) = a.get(k).filter(|v| **v != Value::Null) {
+            if !first {
+                shown.push(',');
+            }
+            first = false;
+            write_json_string(k, &mut shown);
+            shown.push(':');
+            v.write_json(&mut shown);
+        }
+    }
+    shown.push('}');
+    text::keep_scope(g, &canonical, &shown, docs, total)?;
+    let mut r = QueryResult::table(
+        vec!["scope".into(), "documents".into(), "length".into()],
+        vec![vec![
+            Value::Text(shown),
+            Value::Int(docs as i64),
+            Value::Int(total as i64),
+        ]],
+    );
+    r.touched = 1;
+    Ok(r)
 }
 
 // ------------------------------------------------------------------ retrieve
@@ -1389,12 +1509,22 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     } else {
         Scope::default()
     };
-    let mut ident = if new {
+    let ident = if new {
         let keys = a.strs("identity");
         (!keys.is_empty()).then(|| Ident::new(g, keys))
     } else {
         None
     };
+    // With identity, every handle must name one node among what may be
+    // seen, checked by the indexes on the identity keys.
+    let ident_labels = match &ident {
+        Some(_) => ident::labels_seen(g, &see),
+        None => Vec::new(),
+    };
+    // Facts about the database as a whole (the revision, a space's
+    // record) move with writes a scope hides: under a scope they are
+    // given only when asked for by name.
+    let facts = !see.on || a.bool("database_facts", false);
     let budget = a.usize("budget", 1000).max(32);
     let depth = a.usize("depth", 3) as u32;
     let alpha = a.f64("alpha", 0.2).clamp(0.01, 0.99);
@@ -1436,10 +1566,12 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         .map(|(id, w)| (id, w, Source::Given))
         .collect();
     let mut how = "seeds";
+    let mut statistics: Option<bool> = None;
     if let Some(q) = a.str("query") {
         let mut o = SearchOpts::from(g, a)?;
         o.top = a.usize("top", 3).max(1);
         let hits = search_in(g, &q, &o, &see, ident.as_ref())?;
+        statistics = hits.kept;
         if seeds.is_empty() {
             how = "search";
         }
@@ -1469,7 +1601,7 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
                 "vector_weight: how much the vector seeds weigh together against the other seeds together, a positive number (1 by default)".into(),
             ));
         }
-        match seeds::search(g, a, &see, ident.as_ref())? {
+        match seeds::search(g, a, &see, ident.as_ref(), facts)? {
             None => {}
             Some(seeds::Found::Refused(end, why)) => return Ok(slices::cannot(&end, Some(why))),
             Some(seeds::Found::Seeds(mut hits, name, end)) => {
@@ -1512,10 +1644,6 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         &see,
         ident.as_ref(),
     )?;
-    if let Some(i) = ident.as_mut() {
-        let mut reached = mass.keys().copied();
-        i.scope(g, &mut reached)?;
-    }
     let ident = ident.as_ref();
     // How a node is written: `n12`, or by identity.
     let handles: std::cell::RefCell<IdMap<(String, Option<String>)>> =
@@ -1838,6 +1966,13 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         }
     };
 
+    // Every handle the answer writes names one node among what may be
+    // seen; checked in the answer's own order, so the first that does not
+    // is the same on every replica.
+    if let Some(i) = ident {
+        i.check_all(g, &see, &ident_labels, &order)?;
+    }
+
     let summary = format!(
         "{} of {} reached nodes, {} edges in ~{} tokens{}",
         pk.nodes.len(),
@@ -1913,7 +2048,20 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     };
     let end = || match &space {
         Some((_, e)) => e.clone(),
-        None => seeds::plain_end(g),
+        None => seeds::plain_end(g, facts),
+    };
+    // Under a scope, the committed revision only when asked for by name.
+    let revision_value = || {
+        if facts {
+            Value::Int(g.revision() as i64)
+        } else {
+            Value::Null
+        }
+    };
+    let statistics_value = || match statistics {
+        Some(true) => Value::Text("kept".into()),
+        Some(false) => Value::Text("counted".into()),
+        None => Value::Null,
     };
     let tail = |r: &mut QueryResult| {
         r.message = Some(summary.clone());
@@ -1958,10 +2106,11 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
                                 .get(&id)
                                 .map_or(Value::Null, |s| Value::Text(s.clone())),
                         );
-                        row.push(Value::Int(g.revision() as i64));
+                        row.push(revision_value());
                         row.push(Value::Int(reached as i64));
                         row.push(Value::Text(left_out.clone()));
                         row.push(space_value());
+                        row.push(statistics_value());
                     }
                     row
                 })
@@ -1974,7 +2123,15 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
                 "card".into(),
             ];
             if new {
-                for c in ["seed", "left", "revision", "reached", "left_out", "space"] {
+                for c in [
+                    "seed",
+                    "left",
+                    "revision",
+                    "reached",
+                    "left_out",
+                    "space",
+                    "statistics",
+                ] {
                     columns.push(c.into());
                 }
             }
@@ -1988,12 +2145,13 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
                 push_data(
                     &mut r,
                     full as i64,
-                    g.revision(),
+                    revision_value(),
                     reached,
                     seeds_json,
                     left_out,
                     expand,
                     space_value(),
+                    statistics_value(),
                 );
             }
             tail(&mut r);
@@ -2018,12 +2176,13 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
                 push_data(
                     &mut r,
                     full as i64,
-                    g.revision(),
+                    revision_value(),
                     reached,
                     seeds_json,
                     left_out,
                     expand,
                     space_value(),
+                    statistics_value(),
                 );
             }
             tail(&mut r);
@@ -2037,21 +2196,23 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
 fn push_data(
     r: &mut QueryResult,
     budget: i64,
-    revision: u64,
+    revision: Value,
     reached: usize,
     seeds: &str,
     left_out: &str,
     expand: &str,
     space: Value,
+    statistics: Value,
 ) {
     for (c, v) in [
         ("budget", Value::Int(budget)),
-        ("revision", Value::Int(revision as i64)),
+        ("revision", revision),
         ("reached", Value::Int(reached as i64)),
         ("seeds", Value::Text(seeds.to_string())),
         ("left_out", Value::Text(left_out.to_string())),
         ("expand", Value::Text(expand.to_string())),
         ("space", space),
+        ("statistics", statistics),
     ] {
         r.columns.push(c.into());
         r.rows[0].push(v);

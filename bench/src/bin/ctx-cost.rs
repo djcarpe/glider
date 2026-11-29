@@ -85,23 +85,51 @@ fn main() {
             g.commit().unwrap();
         }
     }
-    let kinds: Vec<(&str, &str)> = if new {
+    // (name, extra arguments, a scope to keep first, one sweep only)
+    let value = "scope_key: '_plant', scope_values: ['P1']";
+    let labels = "scope_labels: ['WorkInstruction', 'WorkElement', 'Tool', 'Part']";
+    let kinds: Vec<(String, String, Option<&str>, bool)> = if new {
         vec![
-            ("today", ""),
+            ("today".into(), String::new(), None, false),
             (
-                "scope",
-                ", scope_key: '_plant', scope_values: ['P0', 'P1', 'P2', 'P3']",
+                "value_scope_counted".into(),
+                format!(", {value}"),
+                None,
+                true,
             ),
             (
-                "scope_quarter",
-                ", scope_key: '_plant', scope_values: ['P1']",
+                "value_scope_kept".into(),
+                format!(", {value}"),
+                Some(value),
+                false,
             ),
-            ("identity", ", identity: 'code'"),
+            (
+                "label_scope_counted".into(),
+                format!(", {labels}"),
+                None,
+                true,
+            ),
+            (
+                "label_scope_kept".into(),
+                format!(", {labels}"),
+                Some(labels),
+                false,
+            ),
+            ("today_again".into(), String::new(), None, false),
         ]
     } else {
-        vec![("today", "")]
+        vec![("today".into(), String::new(), None, false)]
     };
-    for (kind, extra) in kinds {
+    for (kind, extra, keep, once) in kinds {
+        if let Some(sc) = keep {
+            let t = Instant::now();
+            query::execute(&mut g, &format!("CALL context.keep_scope({sc})")).unwrap();
+            eprintln!(
+                "keep_scope({sc}): {:.0} ms",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let sweeps = if once { 1 } else { sweeps };
         let mut times = Vec::new();
         let mut digest = 0xcbf2_9ce4_8422_2325u64;
         for sweep in 0..sweeps {

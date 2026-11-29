@@ -222,6 +222,10 @@ fn world(
         .collect();
     for g in [&mut a, &mut b] {
         load(g, d);
+        // identity: checks each handle by these indexes
+        for l in LABELS {
+            ok(g, &format!("CREATE INDEX ON :{l}(code)"));
+        }
         ok(g, "CREATE EXTENSION context");
         if index {
             ok(g, "CALL context.index()");
@@ -266,6 +270,7 @@ fn world(
 fn compare(seed: u64, rounds: usize, calls: usize, file: bool) -> (usize, usize) {
     let mut r = Rng(seed);
     let (mut answered, mut errors) = (0, 0);
+    let mut hidden_writes = 0usize;
     for round in 0..rounds {
         let n = 12 + r.below(70) as usize;
         let hub = r.chance(1, 2);
@@ -288,16 +293,58 @@ fn compare(seed: u64, rounds: usize, calls: usize, file: bool) -> (usize, usize)
             let without = format!("CALL context.retrieve({args})");
             let ra = run(&mut w.a, &with);
             let rb = run(&mut w.b, &without);
+            // The same scope on the copy lets everything there be seen, and
+            // answers by the scope's rules: every byte the same, the
+            // revision (withheld under a scope) included.
+            let rs = run(&mut w.b, &with);
+            assert_eq!(
+                shown(&ra, &[], &[]),
+                shown(&rs, &[], &[]),
+                "round {round}, the same scope on the copy\n{with}"
+            );
             match &ra {
                 Ok(_) => answered += 1,
                 Err(_) => errors += 1,
             }
-            let sa = shown(&ra, &["revision"], &["revision"]);
-            let sb = shown(&rb, &["revision"], &["revision"]);
+            // Without a scope the copy gives the database's facts (the
+            // revision, a space's record) and has no scope statistics.
+            let sa = shown(&ra, &["revision", "statistics"], &["revision", "fresh"]);
+            let sb = shown(&rb, &["revision", "statistics"], &["revision", "fresh"]);
             assert_eq!(
                 sa, sb,
                 "round {round}, index {index}, vectors {vectors}\n{with}\n-- on the copy without what is hidden --\n{without}"
             );
+            let whole = shown(&ra, &[], &[]);
+            // With the scope's statistics kept, the same bytes but for
+            // the column that says where they came from.
+            if index {
+                let keep = format!("CALL context.keep_scope({})", &scope.args[2..]);
+                ok(&mut w.a, &keep);
+                let rk = run(&mut w.a, &with);
+                assert_eq!(
+                    shown(&rk, &["statistics"], &[]),
+                    shown(&ra, &["statistics"], &[]),
+                    "with kept statistics\n{with}"
+                );
+                if let Ok(r) = &rk {
+                    if let Some(i) = r.columns.iter().position(|c| c == "statistics") {
+                        assert_ne!(
+                            r.rows[0][i],
+                            glider::value::Value::Text("counted".into()),
+                            "{with}"
+                        );
+                    }
+                }
+                ok(&mut w.a, &keep.replace("keep_scope", "drop_scope"));
+            }
+            // Writes to what is hidden change nothing the scoped call returns.
+            hidden_write(&mut r, &mut w.a, &d, &scope, vectors);
+            let again = shown(&run(&mut w.a, &with), &[], &[]);
+            assert_eq!(
+                whole, again,
+                "a write to what is hidden changed the answer\n{with}"
+            );
+            hidden_writes += 1;
         }
         if file {
             for f in ["a", "b"] {
@@ -305,7 +352,64 @@ fn compare(seed: u64, rounds: usize, calls: usize, file: bool) -> (usize, usize)
             }
         }
     }
+    assert!(hidden_writes > 0);
     (answered, errors)
+}
+
+/// One write to what the scope hides: a property of a hidden node, a new
+/// hidden node, an edge from a visible node to a hidden one, a hidden
+/// node's vector, or a hidden node deleted.
+fn hidden_write(r: &mut Rng, g: &mut Graph, d: &Data, scope: &Drawn, vectors: bool) {
+    let hidden: Vec<u64> = (0..d.nodes.len())
+        .filter(|&i| !scope.sees(&d.nodes[i]) && g.node(i as u64 + 1).is_some())
+        .map(|i| i as u64 + 1)
+        .collect();
+    let visible: Vec<u64> = (0..d.nodes.len())
+        .filter(|&i| scope.sees(&d.nodes[i]))
+        .map(|i| i as u64 + 1)
+        .collect();
+    match (r.below(5), hidden.is_empty()) {
+        (0, false) => {
+            let h = *r.pick(&hidden);
+            g.set_node_prop(
+                h,
+                "note",
+                Value::Text(format!(
+                    "{} bolt torque",
+                    "x".repeat(r.below(3000) as usize)
+                )),
+            )
+            .unwrap();
+        }
+        (1, false) if !visible.is_empty() => {
+            let (v, h) = (*r.pick(&visible), *r.pick(&hidden));
+            g.add_edge(v, h, "R", Vec::new()).unwrap();
+        }
+        (2, false) if vectors => {
+            let h = *r.pick(&hidden);
+            ok(
+                g,
+                &format!(
+                    "CALL vector.put(space: 'v', ids: [{h}], vectors: [[0.5, 0.25, 0.125, 1.0]])"
+                ),
+            );
+        }
+        (3, false) => {
+            let h = *r.pick(&hidden);
+            g.delete_node(h).unwrap();
+        }
+        _ => {
+            // a new node no scope lets be seen: a label none names, no group
+            g.add_node(
+                &["Z".to_string()],
+                vec![
+                    ("name".to_string(), Value::Text("seal torque bolt".into())),
+                    ("code".to_string(), Value::Text(format!("z{}", r.next()))),
+                ],
+            )
+            .unwrap();
+        }
+    }
 }
 
 #[test]

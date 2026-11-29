@@ -110,6 +110,9 @@ pub(super) fn resolve(
 ) -> Result<HashMap<String, u64>> {
     let mut want: HashMap<String, Vec<u64>> = HashMap::new();
     let mut keys: Vec<(String, Option<u32>)> = Vec::new();
+    let mut labels: Option<Vec<String>> = None;
+    let mut scan = false;
+    let mut scanned: std::collections::HashSet<String> = Default::default();
     for n in asked {
         if let Name::Handle(h) = n {
             let k = handle_key(h).ok_or_else(|| {
@@ -117,32 +120,56 @@ pub(super) fn resolve(
                     "{key}: '{h}' is not a handle; pass it as the text wrote it, @key=value"
                 ))
             })?;
-            if !keys.iter().any(|(x, _)| *x == k) {
-                let id = g.strings.lookup(&k);
-                keys.push((k, id));
+            if want.contains_key(h) {
+                continue;
             }
-            want.entry(h.clone()).or_default();
+            // by the indexes on the key, when every label a visible node
+            // can carry has one; otherwise by a scan of what may be seen
+            let ls = labels.get_or_insert_with(|| super::ident::labels_seen(g, see));
+            let found = match super::ident::handle_value(h, &k) {
+                Some(v) => super::ident::holders(g, see, ls, &k, &v)?,
+                None => None,
+            };
+            match found {
+                Some(ids) => {
+                    want.insert(h.clone(), ids);
+                }
+                None => {
+                    scan = true;
+                    scanned.insert(h.clone());
+                    if !keys.iter().any(|(x, _)| *x == k) {
+                        let id = g.strings.lookup(&k);
+                        keys.push((k, id));
+                    }
+                    want.insert(h.clone(), Vec::new());
+                }
+            }
         }
     }
     if want.is_empty() {
         return Ok(HashMap::new());
     }
-    see.each(g, &mut |id| {
-        let Some(n) = g.node_shared(id) else {
-            return Ok(true);
-        };
-        for (k, kid) in &keys {
-            if let Some(v) = kid.and_then(|kid| n.prop(kid)) {
-                if v == Value::Null {
-                    continue;
-                }
-                if let Some(ids) = want.get_mut(&Ident::written(k, &v)) {
-                    ids.push(id);
+    if scan {
+        see.each(g, &mut |id| {
+            let Some(n) = g.node_shared(id) else {
+                return Ok(true);
+            };
+            for (k, kid) in &keys {
+                if let Some(v) = kid.and_then(|kid| n.prop(kid)) {
+                    if v == Value::Null {
+                        continue;
+                    }
+                    let h = Ident::written(k, &v);
+                    if scanned.contains(&h) {
+                        if let Some(ids) = want.get_mut(&h) {
+                            ids.push(id);
+                        }
+                    }
                 }
             }
-        }
-        Ok(true)
-    })?;
+            Ok(true)
+        })?;
+    }
     let mut out = HashMap::new();
     for (h, ids) in want {
         match ids.len() {
@@ -152,7 +179,7 @@ pub(super) fn resolve(
             }
             n => {
                 return Err(Error::Msg(format!(
-                    "{key}: '{h}' names {n} nodes; pass the nN handle of the one you mean"
+                    "{key}: '{h}' is the value of {n} nodes that may be seen, so it names none of them; pass an nN handle, or make the value unique"
                 )))
             }
         }
@@ -322,6 +349,7 @@ pub(super) fn search(
     a: &Args,
     see: &Scope,
     ident: Option<&Ident>,
+    facts: bool,
 ) -> Result<Option<Found>> {
     let asked =
         a.0.iter()
@@ -432,11 +460,23 @@ pub(super) fn search(
     let sees = |id: u64| see.sees(g, id);
     let keep: Option<&dyn Fn(u64) -> bool> = if see.on { Some(&sees) } else { None };
     let st = vector::standing(g, &into, require, false, from_state.as_ref(), keep)?;
+    // Under a scope, what the space's record says about the database
+    // (when it was recorded complete, whether anything at all has been
+    // written since) moves with hidden writes: the end row gives it only
+    // when asked for (`database_facts: true`), and otherwise a freshness
+    // established for what may be seen (`fresh: "require"`), or unknown.
+    let mut end = st.end;
+    if !facts {
+        end.revision = None;
+        if !require {
+            end.fresh = Some(crate::ext::slices::Freshness::Unknown);
+        }
+    }
     if let Some(why) = st.refusal {
         return Ok(Some(Found::Refused(
             End {
                 reason: Some(Reason::Stale),
-                ..st.end
+                ..end
             },
             why,
         )));
@@ -474,14 +514,14 @@ pub(super) fn search(
         .map(|b| (b.id, weight_of(into.metric, b.score)))
         .collect();
     hits.retain(|(_, w)| *w > 0.0);
-    Ok(Some(Found::Seeds(hits, into.name.clone(), st.end)))
+    Ok(Some(Found::Seeds(hits, into.name.clone(), end)))
 }
 
 /// The end row of an answer that read no kept record: complete, with the
 /// committed revision it read.
-pub(super) fn plain_end(g: &Graph) -> End {
+pub(super) fn plain_end(g: &Graph, facts: bool) -> End {
     End {
-        revision: Some(g.revision()),
+        revision: facts.then(|| g.revision()),
         ..End::complete()
     }
 }

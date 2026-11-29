@@ -59,6 +59,7 @@ pub(super) const OPTIONS: &[&str] = &[
     "fresh",
     "identity",
     "data",
+    "database_facts",
 ];
 
 /// The options G15 added; `fresh` is not among them, since a call before
@@ -77,6 +78,7 @@ const NEW: &[&str] = &[
     "vector_weight",
     "identity",
     "data",
+    "database_facts",
 ];
 
 /// Whether the call asks for anything G15 added: an option it added,
@@ -131,6 +133,8 @@ pub(super) struct Scope {
     values: Vec<Value>,
     /// The label names, for scanning their members.
     pub label_names: Vec<String>,
+    /// The key's name.
+    key_name: Option<String>,
     /// What the walk has asked already (a node is asked once for each
     /// adjacency entry that reaches it), up to [`REMEMBER`] nodes.
     known: RefCell<IdMap<bool>>,
@@ -225,6 +229,7 @@ impl Scope {
                     }
                 }
                 s.key = Some(g.strings.lookup(&key));
+                s.key_name = Some(key);
                 s.values = values;
                 s.on = true;
             }
@@ -232,6 +237,93 @@ impl Scope {
         Ok(s)
     }
 
+    /// What the scope is, as bytes that are the same exactly when two
+    /// scopes let the same nodes be seen by their definition: the labels
+    /// sorted and once each, the key, the values exactly encoded, sorted
+    /// and once each. The key of its kept statistics.
+    pub fn canonical(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let put = |b: &[u8], out: &mut Vec<u8>| {
+            out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            out.extend_from_slice(b);
+        };
+        let mut labels = self.label_names.clone();
+        labels.sort();
+        labels.dedup();
+        out.push(self.labels.is_some() as u8);
+        out.extend_from_slice(&(labels.len() as u32).to_be_bytes());
+        for l in &labels {
+            put(l.as_bytes(), &mut out);
+        }
+        match &self.key_name {
+            None => out.push(0),
+            Some(k) => {
+                out.push(1);
+                put(k.as_bytes(), &mut out);
+                let mut vs: Vec<Vec<u8>> = self
+                    .values
+                    .iter()
+                    .map(|v| {
+                        let mut b = Vec::new();
+                        crate::ext::structure::exact(&mut b, v);
+                        b
+                    })
+                    .collect();
+                vs.sort();
+                vs.dedup();
+                out.extend_from_slice(&(vs.len() as u32).to_be_bytes());
+                for v in &vs {
+                    put(v, &mut out);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The scope a [`Scope::canonical`] form describes, for judging node
+/// images (labels and properties by name) as a write hook sees them.
+pub(crate) fn image(b: &[u8]) -> Option<Image> {
+    let mut at = 0usize;
+    let u32_at = |at: &mut usize| -> Option<u32> {
+        let v = u32::from_be_bytes(b.get(*at..*at + 4)?.try_into().ok()?);
+        *at += 4;
+        Some(v)
+    };
+    let bytes = |at: &mut usize| -> Option<Vec<u8>> {
+        let n = u32_at(at)? as usize;
+        let v = b.get(*at..*at + n)?.to_vec();
+        *at += n;
+        Some(v)
+    };
+    let has_labels = *b.first()? == 1;
+    at += 1;
+    let n = u32_at(&mut at)?;
+    let mut labels = Vec::new();
+    for _ in 0..n {
+        labels.push(String::from_utf8(bytes(&mut at)?).ok()?);
+    }
+    let mut key = None;
+    let mut values = Vec::new();
+    match *b.get(at)? {
+        0 => at += 1,
+        _ => {
+            at += 1;
+            key = Some(String::from_utf8(bytes(&mut at)?).ok()?);
+            let n = u32_at(&mut at)?;
+            for _ in 0..n {
+                values.push(bytes(&mut at)?);
+            }
+        }
+    }
+    (at == b.len()).then_some(Image {
+        labels: has_labels.then_some(labels),
+        key,
+        values,
+    })
+}
+
+impl Scope {
     /// Whether node `id` may be seen (and exists).
     #[inline]
     pub fn sees(&self, g: &Graph, id: u64) -> bool {
@@ -328,5 +420,37 @@ impl Scope {
             }
         }
         Ok(())
+    }
+}
+
+/// A scope as a write hook judges it: by the names in a node's image.
+pub(crate) struct Image {
+    labels: Option<Vec<String>>,
+    key: Option<String>,
+    /// Exactly encoded.
+    values: Vec<Vec<u8>>,
+}
+
+impl Image {
+    pub(crate) fn sees(&self, labels: &[String], props: &[(String, Value)]) -> bool {
+        if let Some(ls) = &self.labels {
+            if !labels.iter().any(|l| ls.contains(l)) {
+                return false;
+            }
+        }
+        if let Some(k) = &self.key {
+            let Some((_, v)) = props.iter().find(|(pk, _)| pk == k) else {
+                return false;
+            };
+            if matches!(v, Value::Null | Value::List(_)) {
+                return false;
+            }
+            let mut b = Vec::new();
+            crate::ext::structure::exact(&mut b, v);
+            if !self.values.contains(&b) {
+                return false;
+            }
+        }
+        true
     }
 }

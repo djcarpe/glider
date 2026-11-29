@@ -175,6 +175,13 @@ pub fn on_node_write(
 ) -> Result<()> {
     let old = before.and_then(|(l, p)| doc_terms(c, l, p));
     let new = after.and_then(|(l, p)| doc_terms(c, l, p));
+    keep_scopes_on_write(
+        g,
+        before,
+        after,
+        old.as_ref().map(|d| d.1),
+        new.as_ref().map(|d| d.1),
+    )?;
     if old == new {
         return Ok(());
     }
@@ -226,7 +233,7 @@ pub struct Built {
 }
 
 fn clear_data(g: &mut Graph) -> Result<()> {
-    for prefix in [&b"p"[..], b"f", b"l", b"s"] {
+    for prefix in [&b"p"[..], b"f", b"l", b"s", SCOPE, SCOPE_NAME] {
         loop {
             let mut batch = Vec::new();
             g.ext_scan(NS, prefix, &mut |k, _| {
@@ -347,6 +354,130 @@ pub fn build(g: &mut Graph, c: &Config, flush_terms: usize) -> Result<Built> {
 pub fn drop_index(g: &mut Graph) -> Result<()> {
     clear_data(g)?;
     g.ext_write(NS, Vec::new(), vec![CONFIG.to_vec()])
+}
+
+// ------------------------------------------------------- kept scope statistics
+
+/// The prefix of kept statistics for a scope (`context.keep_scope`):
+/// `q` and the scope's canonical form -> its documents and their total
+/// length, kept current by every node write, as the index's own `s` is.
+const SCOPE: &[u8] = b"q";
+/// `r` and the canonical form -> the scope as the caller gave it, JSON.
+const SCOPE_NAME: &[u8] = b"r";
+
+fn scope_key(canonical: &[u8]) -> Vec<u8> {
+    let mut k = SCOPE.to_vec();
+    k.extend_from_slice(canonical);
+    k
+}
+
+/// The kept statistics of a scope: (documents, total length), None when
+/// none are kept for it. One lookup; a record present is current, since
+/// every write keeps it so in its own transaction and building or dropping
+/// the index removes it.
+pub fn scope_stats(g: &Graph, canonical: &[u8]) -> Option<(u64, u64)> {
+    let b = g.ext_get(NS, &scope_key(canonical))?;
+    let mut r = Reader::new(&b);
+    Some((r.varint().ok()?, r.varint().ok()?))
+}
+
+pub fn keep_scope(
+    g: &mut Graph,
+    canonical: &[u8],
+    shown: &str,
+    docs: u64,
+    total: u64,
+) -> Result<()> {
+    let mut name = SCOPE_NAME.to_vec();
+    name.extend_from_slice(canonical);
+    g.ext_write(
+        NS,
+        vec![
+            (scope_key(canonical), stats_val(docs, total)),
+            (name, shown.as_bytes().to_vec()),
+        ],
+        Vec::new(),
+    )
+}
+
+/// The scope as `keep_scope` was given it.
+pub fn scope_shown(g: &Graph, canonical: &[u8]) -> String {
+    let mut name = SCOPE_NAME.to_vec();
+    name.extend_from_slice(canonical);
+    g.ext_get(NS, &name)
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default()
+}
+
+pub fn drop_scope(g: &mut Graph, canonical: &[u8]) -> Result<bool> {
+    let k = scope_key(canonical);
+    if g.ext_get(NS, &k).is_none() {
+        return Ok(false);
+    }
+    let mut name = SCOPE_NAME.to_vec();
+    name.extend_from_slice(canonical);
+    g.ext_write(NS, Vec::new(), vec![k, name])?;
+    Ok(true)
+}
+
+/// Every kept scope: (canonical form, documents, total length).
+pub fn scopes(g: &Graph) -> Vec<(Vec<u8>, u64, u64)> {
+    let mut out = Vec::new();
+    g.ext_scan(NS, SCOPE, &mut |k, v| {
+        let mut r = Reader::new(v);
+        if let (Ok(d), Ok(t)) = (r.varint(), r.varint()) {
+            out.push((k[SCOPE.len()..].to_vec(), d, t));
+        }
+        true
+    });
+    out
+}
+
+/// After a node write, each kept scope's statistics: take off what the
+/// node counted before if it could be seen then, add what it counts now if
+/// it can be seen now. A database with no kept scope pays one seek.
+fn keep_scopes_on_write(
+    g: &mut Graph,
+    before: Option<NodeView<'_>>,
+    after: Option<NodeView<'_>>,
+    old_len: Option<u32>,
+    new_len: Option<u32>,
+) -> Result<()> {
+    let kept = scopes(g);
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let mut puts = Vec::new();
+    for (canonical, docs, total) in kept {
+        let Some(scope) = super::context::scope::image(&canonical) else {
+            continue;
+        };
+        let was = match (before, old_len) {
+            (Some((l, p)), Some(n)) if scope.sees(l, p) => Some(n as u64),
+            _ => None,
+        };
+        let now = match (after, new_len) {
+            (Some((l, p)), Some(n)) if scope.sees(l, p) => Some(n as u64),
+            _ => None,
+        };
+        if was == now {
+            continue;
+        }
+        let (mut d, mut t) = (docs, total);
+        if let Some(n) = was {
+            d = d.saturating_sub(1);
+            t = t.saturating_sub(n);
+        }
+        if let Some(n) = now {
+            d += 1;
+            t += n;
+        }
+        puts.push((scope_key(&canonical), stats_val(d, t)));
+    }
+    if puts.is_empty() {
+        return Ok(());
+    }
+    g.ext_write(NS, puts, Vec::new())
 }
 
 /// BM25 through the index: (node, score) best first, the postings read,

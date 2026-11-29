@@ -110,6 +110,9 @@ fn call(r: &mut Rng, d: &Data, vectors: bool) -> String {
 
 fn prepare(g: &mut Graph, d: &Data, ids: &[u64], index: bool, vecs: Option<&[Vec<f64>]>) {
     ok(g, "CREATE EXTENSION context");
+    for l in LABELS {
+        ok(g, &format!("CREATE INDEX ON :{l}(code)"));
+    }
     if index {
         ok(g, "CALL context.index()");
     }
@@ -193,75 +196,84 @@ fn the_same_data_under_other_ids_gives_the_same_bytes_for_the_same_call() {
     assert_eq!(compared, 750);
 }
 
-/// Handles follow the compact notation's rule: `@key=value` when no other
-/// node the walk reached has that value, `n<id>` with the value kept on
-/// the card otherwise or without one; and every handle passed back names
-/// its node.
+/// Every handle an answer writes names its node alone among what may be
+/// seen, and is accepted back for it; where the values cannot give that
+/// (two visible nodes share one, or one has none) the call is refused with
+/// an error that names the value, before any handle is written. With
+/// indexes on the identity key the check is a lookup a node; without, a
+/// pass over what may be seen, with the same answers.
 #[test]
-fn handles_follow_the_notation_and_name_their_node_when_passed_back() {
-    let mut g = Graph::memory();
-    ok(&mut g, "CREATE EXTENSION context");
-    ok(
-        &mut g,
-        "CREATE (:S {name: 'one', code: 'X'})-[:R]->(:S {name: 'two', code: 'Y'})",
-    );
-    ok(
-        &mut g,
-        "MATCH (a {code: 'Y'}) CREATE (a)-[:R]->(:S {name: 'three', code: 'Y'})",
-    );
-    ok(
-        &mut g,
-        "MATCH (a {code: 'X'}) CREATE (a)-[:R]->(:S {name: 'four'})",
-    );
-    let r = ok(
-        &mut g,
-        "CALL context.retrieve(seeds: ['@code=\"X\"'], identity: 'code', budget: 400)",
-    );
-    let t = text_of(&r);
-    assert!(t.contains("@code=\"X\":S name=\"one\"\n"), "{t}");
-    assert!(
-        t.contains("n2:S name=\"two\" code=\"Y\""),
-        "a shared value keeps the id: {t}"
-    );
-    assert!(t.contains("n3:S name=\"three\" code=\"Y\""), "{t}");
-    assert!(
-        t.contains("n4:S name=\"four\""),
-        "no value keeps the id: {t}"
-    );
-    assert!(t.contains("@code=\"X\" -R-> "), "{t}");
-    // passing back: a unique handle names its node; a shared one is refused
-    let e = fails(
-        &mut g,
-        "CALL context.retrieve(seeds: ['@code=\"Y\"'], identity: 'code')",
-    );
-    assert!(e.contains("names 2 nodes"), "{e}");
-    let back = ok(
-        &mut g,
-        "CALL context.retrieve(seeds: ['@code=\"X\"'], data: true, depth: 0)",
-    );
-    assert!(text_of(&back).starts_with("# context: 1 nodes, 0 edges; seeds n1\n"));
-    // a handle that names nothing is an id that does not exist
-    let e = fails(
-        &mut g,
-        "CALL context.retrieve(seeds: ['@code=\"Z\"'], identity: 'code')",
-    );
-    assert!(e.contains("needs seeds"), "{e}");
-    let e = fails(
-        &mut g,
-        "CALL context.retrieve(seeds: ['@code'], identity: 'code')",
-    );
-    assert!(e.contains("not a handle"), "{e}");
-    // rows name a node written by identity by its handle alone
-    let rows = ok(
-        &mut g,
-        "CALL context.retrieve(seeds: ['@code=\"X\"'], identity: 'code', format: 'rows')",
-    );
-    assert_eq!(rows.rows[0][0], Value::Null);
-    assert_eq!(rows.rows[0][1], Value::Text("@code=\"X\"".into()));
-    // scan: reads by id, which identity cannot follow
-    let e = fails(
-        &mut g,
-        "CALL context.retrieve(query: 'one', scan: 3, identity: 'code')",
-    );
-    assert!(e.contains("scan:"), "{e}");
+fn every_handle_written_names_its_node_among_what_may_be_seen() {
+    for indexed in [true, false] {
+        let mut g = Graph::memory();
+        ok(&mut g, "CREATE EXTENSION context");
+        if indexed {
+            ok(&mut g, "CREATE INDEX ON :P(code)");
+        }
+        let id = |g: &mut Graph, code: Option<&str>, name: &str, plant: i64| {
+            let mut props = vec![
+                ("name".to_string(), Value::Text(name.into())),
+                ("plant".to_string(), Value::Int(plant)),
+            ];
+            if let Some(c) = code {
+                props.push(("code".to_string(), Value::Text(c.into())));
+            }
+            g.add_node(&["P".to_string()], props).unwrap()
+        };
+        let a = id(&mut g, Some("a"), "torque", 1);
+        let b = id(&mut g, Some("x"), "seal", 1);
+        // the reviewer's case: another visible node with code x, far away
+        let _far = id(&mut g, Some("x"), "bolt", 1);
+        // a hidden node with code a: the scope does not see it
+        let _hidden = id(&mut g, Some("a"), "hidden", 2);
+        g.add_edge(a, b, "X", vec![]).unwrap();
+        let call = |seed: &str, scope: &str| {
+            format!(
+                "CALL context.retrieve(seeds: ['{seed}'], budget: 400, identity: 'code'{scope})"
+            )
+        };
+        let scope = ", scope_key: 'plant', scope_values: [1]";
+        // the far node's twin makes @code="x" name two: refused, naming it
+        let e = fails(&mut g, &call("@code=\"a\"", scope));
+        assert!(
+            e.contains("@code=\"x\" is the value of 2 nodes that may be seen"),
+            "{e}"
+        );
+        // once unique, every handle written is accepted back for its node
+        g.set_node_prop(_far, "code", Value::Text("far".into()))
+            .unwrap();
+        let r = ok(&mut g, &call("@code=\"a\"", scope));
+        let t = text_of(&r);
+        assert!(t.contains("@code=\"a\":P name=\"torque\""), "{t}");
+        assert!(t.contains("@code=\"x\":P name=\"seal\""), "{t}");
+        let by_id = t.split(|c: char| !c.is_alphanumeric()).any(|w| {
+            w.len() > 1 && w.starts_with('n') && w[1..].chars().all(|c| c.is_ascii_digit())
+        });
+        assert!(!by_id, "no node id is written: {t}");
+        for h in ["@code=\"a\"", "@code=\"x\""] {
+            let back = ok(&mut g, &call(h, &format!("{scope}, depth: 0")));
+            assert!(
+                text_of(&back).starts_with(&format!("# context: 1 nodes, 0 edges; seeds {h}\n"))
+            );
+        }
+        // without the scope the hidden twin of @code="a" is seen: refused
+        let e = fails(&mut g, &call("@code=\"x\"", ""));
+        assert!(e.contains("@code=\"a\" is the value of 2 nodes"), "{e}");
+        // a node with no value cannot be written by identity
+        let n = id(&mut g, None, "nameless", 1);
+        g.add_edge(b, n, "X", vec![]).unwrap();
+        let e = fails(&mut g, &call("@code=\"x\"", scope));
+        assert!(e.contains("has no code"), "{e}");
+        // a handle that names nothing is an id that does not exist
+        let e = fails(&mut g, &call("@code=\"zz\"", scope));
+        assert!(e.contains("needs seeds"), "{e}");
+        let e = fails(&mut g, &call("@code", scope));
+        assert!(e.contains("not a handle"), "{e}");
+        // scan: reads by id, which identity cannot follow
+        let e = fails(
+            &mut g,
+            "CALL context.retrieve(query: 'one', scan: 3, identity: 'code')",
+        );
+        assert!(e.contains("scan:"), "{e}");
+    }
 }

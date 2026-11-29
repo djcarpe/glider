@@ -431,8 +431,19 @@ fn what_a_caller_acts_on_is_data_and_a_read_never_writes() {
     assert_eq!(
         got.columns,
         [
-            "context", "nodes", "edges", "tokens", "budget", "revision", "reached", "seeds",
-            "left_out", "expand", "space", "slice"
+            "context",
+            "nodes",
+            "edges",
+            "tokens",
+            "budget",
+            "revision",
+            "reached",
+            "seeds",
+            "left_out",
+            "expand",
+            "space",
+            "statistics",
+            "slice"
         ]
     );
     assert_eq!(col(&got, "revision"), &Value::Int(before as i64));
