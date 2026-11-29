@@ -357,17 +357,74 @@ pub fn search(
     top: usize,
     label: Option<u32>,
 ) -> (Vec<(u64, f64)>, usize, usize) {
-    search_with(
-        g,
-        q,
-        top,
-        label,
-        None,
-        &Order {
-            cmp: &|a, b| a.cmp(&b),
-            every: false,
-        },
-    )
+    let qt = query_terms(q);
+    let (docs, total) = stats(g);
+    let n = docs.max(1) as f64;
+    let avg = (total as f64 / n).max(1.0);
+    let (k1, b) = (1.2, 0.75);
+    let mut terms: Vec<(String, u64)> = qt
+        .into_iter()
+        .filter_map(|t| {
+            let df = g.ext_get(NS, &df_key(&t)).map(|b| varint(&b))?;
+            Some((t, df))
+        })
+        .collect();
+    terms.sort_by_key(|t| t.1);
+    let mut acc = id_map::<(f64, Vec<(f64, u32)>)>();
+    let mut read = 0usize;
+    for (t, df) in &terms {
+        let idf = (1.0 + (n - *df as f64 + 0.5) / (*df as f64 + 0.5)).ln();
+        let mut prefix = vec![b'p'];
+        prefix.extend_from_slice(t.as_bytes());
+        prefix.push(0);
+        let mut count = 0usize;
+        g.ext_scan(NS, &prefix, &mut |k, v| {
+            let node = u64::from_be_bytes(k[k.len() - 8..].try_into().unwrap());
+            let f = varint(v) as u32;
+            let e = acc.entry(node).or_insert((0.0, Vec::new()));
+            // Without length normalisation for now; exact below.
+            e.0 += idf * f as f64 * (k1 + 1.0) / (f as f64 + k1);
+            e.1.push((idf, f));
+            count += 1;
+            // a posting is a node looked at; a stop is returned by the caller
+            count < MAX_POSTINGS && !crate::meter::spent(1)
+        });
+        read += count;
+    }
+    let matched = acc.len();
+    // (node, partial score, (idf, tf) per matched term)
+    type Scored = (u64, f64, Vec<(f64, u32)>);
+    let mut cands: Vec<Scored> = acc.into_iter().map(|(id, (s, tf))| (id, s, tf)).collect();
+    cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    cands.truncate((top * 16).max(256));
+    let phrase = q.trim().to_lowercase();
+    let mut out: Vec<(u64, f64)> = cands
+        .into_iter()
+        .filter(|(id, _, _)| label.map_or(true, |l| g.has_label(*id, l)))
+        .map(|(id, _, tf)| {
+            let len = g
+                .ext_get(NS, &len_key(id))
+                .map(|b| varint(&b))
+                .unwrap_or(avg as u64) as f64;
+            let mut s: f64 = tf
+                .iter()
+                .map(|&(idf, f)| {
+                    idf * f as f64 * (k1 + 1.0) / (f as f64 + k1 * (1.0 - b + b * len / avg))
+                })
+                .sum();
+            for key in ["name", "title"] {
+                if let Some(Value::Text(v)) = g.node_prop(id, key) {
+                    if v.trim().to_lowercase() == phrase {
+                        s += 10.0;
+                    }
+                }
+            }
+            (id, s)
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.truncate(top);
+    (out, read, matched)
 }
 
 /// The length the index records for a node's text, when it covers it.

@@ -42,6 +42,8 @@ fn main() {
     let sweeps: usize = arg(&args, "--sweeps").map_or(7, |s| s.parse().unwrap());
     let label = arg(&args, "--label").unwrap_or_else(|| "build".into());
     let new = args.iter().any(|a| a == "--new");
+    // `--only seeds` or `--only query`: one form of the call alone
+    let only = arg(&args, "--only");
     let mut g = Graph::memory();
     let mut r = BufReader::with_capacity(1 << 20, File::open(data.join("graph.jsonl")).unwrap());
     query::import_jsonl_from(&mut g, &mut r, 1 << 20).unwrap();
@@ -107,6 +109,9 @@ fn main() {
             for (anchors, q) in &questions {
                 for budget in [250, 1000, 4000] {
                     for mode in 0..2 {
+                        if only.as_deref() == Some(["seeds", "query"][1 - mode]) {
+                            continue;
+                        }
                         let (src, params) = if mode == 0 {
                             if anchors.is_empty() {
                                 continue;

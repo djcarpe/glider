@@ -897,7 +897,30 @@ impl Walk {
     /// Neighbours along allowed edges, up to `cap` (+1, so the caller can
     /// tell it was cut). Each is (edge, other, type, outgoing).
     fn adj(&self, g: &Graph, id: u64, dir: Dir, cap: usize, out: &mut Vec<(u64, u64, u32, bool)>) {
-        self.adj_in(g, id, dir, cap, &Scope::default(), out)
+        out.clear();
+        let sides: &[(Dir, bool)] = match dir {
+            Dir::Out => &[(Dir::Out, true)],
+            Dir::In => &[(Dir::In, false)],
+            Dir::Both => &[(Dir::Out, true), (Dir::In, false)],
+        };
+        // every edge scanned counts, followed or not; a hub's scan stops
+        // with the statement
+        let mut tally = crate::meter::Tally::new();
+        for &(d, outgoing) in sides {
+            let go = g.for_each_adj_while(id, d, self.etype, |a| {
+                if tally.spent(1) {
+                    return false;
+                }
+                if self.edge_ok(a.etype) {
+                    out.push((a.edge, a.other, a.etype, outgoing));
+                }
+                out.len() <= cap
+            });
+            if !go {
+                break;
+            }
+        }
+        tally.flush();
     }
 
     /// [`Walk::adj`] over the neighbours that may be seen: one that may
@@ -911,6 +934,10 @@ impl Walk {
         see: &Scope,
         out: &mut Vec<(u64, u64, u32, bool)>,
     ) {
+        if !see.on {
+            // the walk as it was, without a check per entry
+            return self.adj(g, id, dir, cap, out);
+        }
         out.clear();
         let sides: &[(Dir, bool)] = match dir {
             Dir::Out => &[(Dir::Out, true)],
@@ -1099,7 +1126,9 @@ struct Cand2 {
     s: f64,
     node: u64,
     edge: u64,
-    key: Option<(Rc<[u8]>, Rc<[u8]>)>,
+    /// Boxed, so that a candidate without it stays three words and a
+    /// pointer: the frontier holds many.
+    key: Option<Box<(Rc<[u8]>, Rc<[u8]>)>>,
 }
 impl PartialEq for Cand2 {
     fn eq(&self, o: &Self) -> bool {
@@ -1115,7 +1144,7 @@ impl PartialOrd for Cand2 {
 impl Ord for Cand2 {
     fn cmp(&self, o: &Self) -> Ordering {
         let by_score = self.s.total_cmp(&o.s);
-        match (&self.key, &o.key) {
+        match (self.key.as_deref(), o.key.as_deref()) {
             (Some((n, e)), Some((on, oe))) => by_score
                 .then_with(|| on.cmp(n))
                 .then_with(|| oe.cmp(e))
@@ -1608,7 +1637,7 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
                 }
                 None => Vec::new(),
             };
-            (i.key(g, node), Rc::from(ek))
+            Box::new((i.key(g, node), Rc::from(ek)))
         });
         Cand2 { s, node, edge, key }
     };
@@ -1624,12 +1653,6 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             let cut = match ident {
                 None => {
                     walk.adj_in(g, v, Dir::Both, max_fanout, &see, &mut adj);
-                    for &(_, _, t, _) in &adj {
-                        match by_type.iter_mut().find(|x| x.0 == t) {
-                            Some(x) => x.1 += 1,
-                            None => by_type.push((t, 1)),
-                        }
-                    }
                     adj.len() > max_fanout
                 }
                 Some(i) => {
@@ -1670,6 +1693,13 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
                 }
             };
             for &(edge, other, t, outgoing) in &adj {
+                // with identity every neighbour was counted above
+                if ident.is_none() {
+                    match by_type.iter_mut().find(|x| x.0 == t) {
+                        Some(x) => x.1 += 1,
+                        None => by_type.push((t, 1)),
+                    }
+                }
                 if pk.in_set.contains(&other) {
                     let (from, to) = if outgoing { (v, other) } else { (other, v) };
                     let (c, groupable) = pk.edge_cost(&render, g, &h, edge, from, to, t);
