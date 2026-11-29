@@ -2198,12 +2198,24 @@ fn instances(
         })
         .collect();
     members.sort();
+    // Where `after` falls in member order, whether or not it is still a
+    // member: a root that stopped being an instance (or a position a
+    // caller wrote) does not take the members after it with it.
+    let anchor = match after {
+        0 => None,
+        id if g.node_shared(id).is_some() || h.names.identity.is_empty() => {
+            Some(order_key(g, &h.names, id))
+        }
+        id => {
+            return Err(Error::Msg(format!(
+                "after: {id} is not a node of this graph, so where it falls among instances named by identity cannot be told; ask from the start without after:"
+            )))
+        }
+    };
     let mut rows = Vec::new();
     let mut more = false;
-    let mut past = after == 0;
-    for (_, id) in members {
-        if !past {
-            past = id == after;
+    for (key, id) in members {
+        if anchor.as_ref().is_some_and(|k| key <= *k) {
             continue;
         }
         if rows.len() == limit {

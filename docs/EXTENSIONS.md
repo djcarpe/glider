@@ -180,6 +180,7 @@ same in words, but its wording is not, and may change.
   | `stale` | `fresh: "require"` was asked and the kept record (or the space searched) is not known to be fresh; `kept`, `revision` and `fresh` say which keeping and how it stands, and the message is the one the error used to carry. Recompute it, or ask with `fresh: "report"` |
   | `replaced` | what the cursor continues is gone: a keeping of the record kept again or dropped since the answer's first slice, or an `embed` run that can no longer be carried on (another call started it again or it finished, a later call of it gave another cursor, a node, an edge or a source or target space changed since its last call, its last call failed after writing beside the database or was rolled back after it returned, or its working state is not this database object's: reopened, recovered, restored or replicated). Either way ask again from the start, without `after:`; an `embed` update asked again starts from the last finished run |
   | `keep_again` | the record was kept by an earlier version that does not record what it holds, so it is answered only whole, and this answer does not fit in one slice; no cursor is handed out. Keep it again (`structure.colors(store:)` or `structure.plan(store:)`), then read it in slices |
+  | `moved` | the answer's rows are in an order worked out from the graph at each call (see below), its cursor names a place in that list, and the graph is not the one its slices read: the place cannot be found again. Nothing the cursor continues is gone (unlike `replaced`: the kept record, if there is one, is the same keeping); only the graph its order is worked out from changed. Ask again from the start: in one slice (a larger `limit:`), or with every slice inside one transaction that writes nothing between them |
 
   For every journal reason but `ahead`, rebuild what was derived from a scan of the
   graph, then ask from a revision at or above `oldest` (or, without one,
@@ -228,9 +229,39 @@ same in words, but its wording is not, and may change.
     one answer. A write to the graph is not another keeping: the answer
     goes on and its end row says `fresh: "stale"`, and every later end row
     of the answer then says so too.
+  - A continuation never ends as complete while rows that should follow
+    it exist. A cursor names where its slice stopped in the answer's
+    documented order, and what happens when the graph changes under it
+    depends on what that place is:
+    - *A key* (`colors`: a node id; `paths(kind: "chains")`: the chain's
+      first interior id; `check.run`: a record's key; `vector.stale`: a
+      vector's target, then a missing node's id; `vector.spaces`: a name;
+      `expand` of a template: a place in the caller's list of roots;
+      `changes.since`: a kind and an id). A continuation gives the rows
+      whose key comes after it in the graph as it is now: a row that went
+      away, stopped qualifying or came before does not take the rows after
+      it with it, and a row that came after is given.
+    - *A place in a list worked out from the graph at each call*
+      (`templates`, in all its forms: its templates, a template's
+      instances, `instances: "*"` and `grouped: true`, with or without
+      `dictionary:`; `classes`; `paths` of patterns; `plan`'s candidates;
+      `expand` of a chain). Such a place cannot be found again in another
+      list, so once the graph is not the one the slices before read (for
+      an answer about a kept dictionary or colouring: the record was fresh
+      and is not, or the graph is not the state the cursor carries), the
+      continuation is refused as data, reason `moved`, never answered with
+      what is left of the list.
+    - *A run* (`embed.fastrp`, `propagate`, `pool`, `edges`). Its answer
+      is not a list read from the graph but the run's own progress (what it
+      wrote, and where its next call goes on), and a continuation after a
+      node, an edge or a source or target space changed is refused as
+      `replaced` (see the `embed` section). Asked on an unchanged graph, nothing about
+      these answers is different. A root id given as `after:` to
+      `templates(instances: "<id>")` is that root's place in member order,
+      whether or not it is an instance now.
   - Every other answer of `check.run`, `structure` and `vector` in slices
-    (`check.run`; `colors`, `classes`, `templates`, `paths`, `plan` and
-    `expand` computed in the call; `vector.stale` and `vector.spaces`)
+    (`check.run`; `colors`, `paths` of chains and `expand` of a template
+    computed in the call; `vector.stale` and `vector.spaces`)
     goes on when the database moves between its slices, and says so: its
     end rows give the committed revision at its first slice as `revision`,
     and `fresh` turns `"stale"` from the first slice that reads another

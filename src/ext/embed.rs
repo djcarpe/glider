@@ -1898,6 +1898,7 @@ fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Resu
                 stale: true,
                 state: kept.unwrap_or(0),
                 revision: revision_at_start,
+                graph: None,
             },
         ))))
     };

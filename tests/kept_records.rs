@@ -411,10 +411,31 @@ fn an_answer_in_slices_not_about_a_kept_record_says_when_the_database_moved_duri
             assert_eq!(e.kept, None);
         }
         // A write between slices: it goes on, and from then on says the
-        // database moved since the first slice.
+        // database moved since the first slice. An answer whose rows are
+        // in an order worked out at each call (classes, templates) is
+        // refused instead, as moved, since its place in the list cannot be
+        // found again (G20).
+        let ordered = src.contains("classes") || src.contains("templates");
         for inside in [false, true] {
             if inside {
                 q(&mut g, "BEGIN");
+            }
+            if ordered {
+                let first = q(&mut g, &src.replace("{after}", ""));
+                let next = end(&first).next.unwrap();
+                q(&mut g, "CREATE (:Note {n: 1})");
+                let r = q(
+                    &mut g,
+                    &src.replace("{after}", &format!(", after: {}", lit(&next))),
+                );
+                let e = end(&r);
+                assert_eq!(e.reason, Some(Reason::Moved), "{src}: {:?}", r.message);
+                assert_eq!(e.fresh, Some(Freshness::Stale));
+                assert!(e.next.is_none());
+                if inside {
+                    q(&mut g, "ROLLBACK");
+                }
+                continue;
             }
             let at = g.revision();
             let mut n = 0;
