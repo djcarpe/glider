@@ -383,7 +383,10 @@ fn louvain(g: &Graph, runs: usize) {
         let lv = algo::louvain(&p, None, 50, 32);
         lv.levels.last().map(|x| x.1).unwrap_or(0.0)
     };
-    report("louvain", race(runs, &mut || bare_louvain(&p), &mut || engine()));
+    report(
+        "louvain",
+        race(runs, &mut || bare_louvain(&p), &mut || engine()),
+    );
     if std::env::var("AA").is_ok() {
         report(
             "louvain A/A",
@@ -407,7 +410,7 @@ fn bare_louvain<A: Adjacency + ?Sized>(a: &A) -> f64 {
     }
     enum L<'a, A: ?Sized> {
         Base(&'a A),
-        Agg(Agg),
+        Agg(Box<Agg>),
     }
     impl<A: Adjacency + ?Sized> L<'_, A> {
         fn n(&self) -> usize {
@@ -598,7 +601,7 @@ fn bare_louvain<A: Adjacency + ?Sized>(a: &A) -> f64 {
             }
         }
         q_top = q;
-        g = L::Agg(agg);
+        g = L::Agg(Box::new(agg));
     }
     q_top
 }

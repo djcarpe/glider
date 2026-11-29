@@ -124,8 +124,8 @@ fn check(g: &mut Graph, given: &[u64], t: &Tree) {
         comp.insert(s, s);
         while let Some(u) = q.pop_front() {
             for &v in adj.get(&u).map(|v| v.as_slice()).unwrap_or(&[]) {
-                if !comp.contains_key(&v) {
-                    comp.insert(v, s);
+                if let std::collections::hash_map::Entry::Vacant(e) = comp.entry(v) {
+                    e.insert(s);
                     q.push_back(v);
                 }
             }
@@ -207,7 +207,7 @@ fn optimum(n: usize, adj: &[Vec<usize>], terms: &[usize]) -> usize {
                 k += 1;
             }
         }
-        if k - 1 >= best {
+        if k > best {
             continue;
         }
         let mut seen = vec![false; n];
