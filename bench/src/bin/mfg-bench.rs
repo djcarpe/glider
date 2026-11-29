@@ -1,7 +1,7 @@
 //! mfg-bench: the baseline over a manufacturing graph from `mfg-gen`.
 //!
 //!   mfg-bench --data DIR [--tiers memory,file] [--budgets 250,1000,4000]
-//!             [--only stats,retrieve,check,structure,templates,changes,vector,...] [--dims 64,384,768]
+//!             [--only stats,retrieve,check,structure,templates,changes,vector,embed,...] [--dims 64,384,768]
 //!             [--out FILE] [--label NAME] [--detail]
 //!
 //! Loads DIR/graph.jsonl into glider (in memory, and as a file in DIR), then
@@ -41,6 +41,7 @@ const MEASURES: &[(&str, Measure)] = &[
     ("templates", templates),
     ("changes", changes),
     ("vector", vector),
+    ("embed", embed),
 ];
 
 type Measure = fn(&mut Run) -> Result<(), String>;
@@ -1606,6 +1607,652 @@ fn vector(run: &mut Run) -> Result<(), String> {
         if run.tier == "file" {
             run.g.checkpoint().map_err(|e| e.to_string())?;
         }
+    }
+    Ok(())
+}
+
+/// Dimensions of the stand-in text vectors, and of the structural ones.
+const EMBED_TEXT_DIMS: usize = 128;
+const EMBED_DIMS: usize = 64;
+/// Nodes and edges changed before the spaces are brought up to date.
+const EMBED_CHANGES: usize = 100;
+/// Stations whose nearest neighbours are scored, at most.
+const ALIKE_SAMPLE: usize = 1_000;
+/// Stations and lines a pooled vector is looked for from, at most.
+const POOL_PROBES: usize = 100;
+/// The hierarchy under a station or a line, with the local instructions.
+const UNDER: &[&str] = &[
+    "HAS_STATION",
+    "HAS_SIDE",
+    "HAS_LOCATION",
+    "HAS_ELEMENT",
+    "HAS_INSTRUCTION",
+];
+
+/// What an `embed` call carried to its end cost.
+struct Cost {
+    r: QueryResult,
+    ms: f64,
+    calls: u64,
+    rss_before: u64,
+    rss_added: u64,
+    /// The revision moved: log bytes, which is also what a replica is sent.
+    log: u64,
+    /// The database's bytes before and after (the file tier checkpointed
+    /// both times, so the log is folded in).
+    db_before: u64,
+    db_after: u64,
+    /// The largest the run's working directory was between two calls.
+    scratch_peak: u64,
+}
+
+fn dir_bytes(p: &Path) -> u64 {
+    let mut n = 0;
+    let mut stack = vec![p.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                match e.metadata() {
+                    Ok(m) if m.is_dir() => stack.push(e.path()),
+                    // Bytes actually held: the row files are sparse.
+                    Ok(m) => n += disk_bytes(&m),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    n
+}
+
+#[cfg(unix)]
+fn disk_bytes(m: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    m.blocks() * 512
+}
+
+#[cfg(not(unix))]
+fn disk_bytes(m: &std::fs::Metadata) -> u64 {
+    m.len()
+}
+
+fn scratch_dir(g: &Graph) -> PathBuf {
+    if g.path().is_some() {
+        g.temp_dir().join("embed")
+    } else {
+        std::env::temp_dir().join(format!("glider-embed-{}", std::process::id()))
+    }
+}
+
+/// An `embed` call repeated until it is done.
+fn embed_call(run: &mut Run, src: &str) -> Result<Cost, String> {
+    if run.tier == "file" {
+        run.g.checkpoint().map_err(|e| e.to_string())?;
+    }
+    let db_before = run.g.file_len();
+    let (rss_before, _) = rss_mb();
+    reset_peak();
+    let rev = run.g.revision();
+    let t = Instant::now();
+    let mut calls = 0;
+    let mut scratch_peak = 0;
+    let mut call = src.to_string();
+    let r = loop {
+        // The end row says where the run stopped: read it, not the rows
+        // `Run::run` keeps.
+        let r = query::execute(&mut run.g, &call).map_err(|e| format!("{call}: {e}"))?;
+        calls += 1;
+        let (_, end) = glider::ext::slices::split(&r)
+            .ok_or_else(|| format!("{call}: no end row in {:?}: {:?}", r.columns, r.rows))?;
+        if end.complete_() {
+            break r;
+        }
+        let Some(Value::Text(next)) = end.next else {
+            return Err(format!("{src}: {:?}", r.message));
+        };
+        scratch_peak = scratch_peak.max(dir_bytes(&scratch_dir(&run.g)));
+        call = format!("{}, after: '{next}')", src.trim_end_matches(')'));
+    };
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    let (_, peak) = rss_mb();
+    let log = run.g.revision() - rev;
+    if run.tier == "file" {
+        run.g.checkpoint().map_err(|e| e.to_string())?;
+    }
+    Ok(Cost {
+        r,
+        ms,
+        calls,
+        rss_before,
+        rss_added: peak.saturating_sub(rss_before),
+        log,
+        db_before,
+        db_after: run.g.file_len(),
+        scratch_peak,
+    })
+}
+
+fn embed_vectors(g: &Graph, name: &str) -> std::collections::BTreeMap<Vec<u8>, Vec<u32>> {
+    use glider::ext::vector as vx;
+    let s = vx::space(g, name).unwrap();
+    let mut out = std::collections::BTreeMap::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let batch = vx::metas_after(g, &s, after.as_deref(), 10_000);
+        if batch.is_empty() {
+            break;
+        }
+        for (t, _) in batch {
+            let (v, _) = vx::get(g, &s, &vx::Target::from_bytes(s.of, &t).unwrap()).unwrap();
+            out.insert(t.clone(), v.iter().map(|x| x.to_bits()).collect());
+            after = Some(t);
+        }
+    }
+    out
+}
+
+/// The best `top` of a space for a query, as targets.
+fn nearest(
+    g: &Graph,
+    name: &str,
+    q: &[f64],
+    top: usize,
+    labels: &[&str],
+    exclude: Option<u64>,
+) -> Result<Vec<glider::ext::vector::Target>, String> {
+    use glider::ext::vector as vx;
+    let s = vx::space(g, name).ok_or("no space")?;
+    let q = vx::prepare(&s, q).map_err(|e| e.to_string())?;
+    let found = vx::search(
+        g,
+        &s,
+        &q,
+        &vx::Search {
+            top,
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            min_score: None,
+            exclude: exclude.map(vx::Target::Id),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(found.rows.into_iter().map(|(t, _)| t).collect())
+}
+
+fn target_id(t: &glider::ext::vector::Target) -> u64 {
+    match t {
+        glider::ext::vector::Target::Id(i) => *i,
+        glider::ext::vector::Target::Key(k) => k
+            .rsplit(':')
+            .next()
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(0),
+    }
+}
+
+/// Bring every space up to date and say what it cost against its full run,
+/// and (to 150,000 nodes) whether it is a full run's bytes.
+fn embed_updates(
+    run: &mut Run,
+    calls: &[(&str, &str, String)],
+    full_ms: &std::collections::BTreeMap<String, f64>,
+    round: &str,
+    n: usize,
+) -> Result<(), String> {
+    for (proc_, space, call) in calls {
+        let up = format!("{}, update: true)", call.trim_end_matches(')'));
+        let c = embed_call(run, &up)?;
+        let r = &c.r;
+        let mut o = Obj::new()
+            .s("round", round)
+            .s("procedure", proc_)
+            .s("space", space)
+            .s("mode", &cell(r, 0, "mode").to_string())
+            .i("ms", c.ms as i64)
+            .i("full_ms", full_ms[*space] as i64)
+            .u("calls", c.calls)
+            .u("rss_before_mb", c.rss_before)
+            .u("rss_added_mb", c.rss_added)
+            .u("log_bytes", c.log)
+            .u("db_bytes_before", c.db_before)
+            .u("db_bytes_after", c.db_after)
+            .i("affected", num(&cell(r, 0, "affected")))
+            .i("recomputed", num(&cell(r, 0, "recomputed")))
+            .i("written", num(&cell(r, 0, "written")))
+            .i("removed", num(&cell(r, 0, "removed")));
+        if n <= 150_000 {
+            let reference = call.replacen(&format!("space: '{space}'"), "space: 'reference'", 1);
+            embed_call(run, &reference)?;
+            let exact = embed_vectors(&run.g, space) == embed_vectors(&run.g, "reference");
+            run.run("CALL vector.drop(space: 'reference')", &[])?;
+            o = o.b("exact", exact);
+        }
+        run.emit("embed.update", o);
+    }
+    Ok(())
+}
+
+/// `embed`: vectors computed from the graph, scored against its truth.
+///
+/// - `embed.text`: the stand-in text vectors (`glider_bench::embed`), one
+///   per node with text, put into space `text`;
+/// - `embed.run`: each procedure's full run (and `fastrp` in slices of
+///   100,000 records): ms, calls, memory added, log bytes, vectors, bytes;
+/// - `embed.alike`: stations' nearest stations under `fastrp`, from the
+///   node start and from the labels start, scored against the designs
+///   (precision at k, recall at k, R-precision), beside depth-4 colours;
+/// - `embed.found`: the questions' stand-in vectors searched in `text` and
+///   in `near` (`propagate` over every edge type): recall and precision of
+///   the expected ids among the first k that are not anchors;
+/// - `embed.pool`: a local instruction's text under a station (a line)
+///   searched among the pooled station (line) vectors and, for comparison,
+///   among stations (lines) in `text`;
+/// - `embed.update`, in two rounds: `catalogue` (100 instruction texts,
+///   standard ones among them, and 100 `USES_TOOL` edges change) and
+///   `local` (100 local instruction texts and 100 `DEPENDS_ON` edges
+///   between work elements), each space brought up to date: ms against
+///   the full run's, nodes within reach, recomputed, written, and (to
+///   150,000 nodes) whether it is byte for byte a full run's.
+fn embed(run: &mut Run) -> Result<(), String> {
+    use glider::ext::vector as vx;
+    use glider_bench::embed::{self as ev, Bow};
+    for e in ["changes", "vector", "embed", "structure"] {
+        run.run(&format!("CREATE EXTENSION IF NOT EXISTS {e}"), &[])?;
+    }
+    let ids = run.g.node_ids();
+    let n = ids.len();
+
+    // The stand-in text vectors.
+    let t = Instant::now();
+    let mut bow = Bow::new(EMBED_TEXT_DIMS);
+    for &id in &ids {
+        bow.count(&ev::node_text(&run.g, id));
+    }
+    run.run(
+        &format!("CALL vector.create(space: 'text', dims: {EMBED_TEXT_DIMS}, metric: 'cosine', model: 'standin-bow', model_version: '1')"),
+        &[],
+    )?;
+    let text = vx::space(&run.g, "text").unwrap();
+    let mut made = 0u64;
+    for chunk in ids.chunks(vx::MAX_BATCH) {
+        let items: Vec<vx::Item> = chunk
+            .iter()
+            .filter_map(|&id| {
+                bow.vector(&ev::node_text(&run.g, id)).map(|v| vx::Item {
+                    target: vx::Target::Id(id),
+                    vector: v,
+                    hash: None,
+                })
+            })
+            .collect();
+        made += items.len() as u64;
+        vx::put(&mut run.g, &text, &items).map_err(|e| e.to_string())?;
+    }
+    let text_ms = t.elapsed().as_secs_f64() * 1e3;
+    let text_bytes = space_field(run, "text", "bytes")?;
+    run.emit(
+        "embed.text",
+        Obj::new()
+            .u("dims", EMBED_TEXT_DIMS as u64)
+            .u("vectors", made)
+            .i("ms", text_ms as i64)
+            .i("bytes", text_bytes),
+    );
+
+    // Full runs.
+    let design = shapes::types_arg(shapes::DESIGN_TYPES);
+    let under = shapes::types_arg(UNDER);
+    let calls: Vec<(&str, &str, String)> = vec![
+        ("fastrp", "shape", format!("CALL embed.fastrp(space: 'shape', dims: {EMBED_DIMS}, iterations: 4, types: {design}, dir: 'out', seed: 1)")),
+        ("fastrp", "shape_l", format!("CALL embed.fastrp(space: 'shape_l', dims: {EMBED_DIMS}, iterations: 4, types: {design}, dir: 'out', seed: 1, start: 'labels')")),
+        ("propagate", "near", "CALL embed.propagate(space: 'near', from: 'text', hops: 2, weights: [1, 0.5, 0.25])".into()),
+        ("pool", "station_pool", format!("CALL embed.pool(space: 'station_pool', from: 'text', by: 'radius', radius: 4, labels: ['Station'], types: {under}, dir: 'out')")),
+        ("pool", "line_pool", format!("CALL embed.pool(space: 'line_pool', from: 'text', by: 'radius', radius: 5, labels: ['Line'], types: {under}, dir: 'out')")),
+        ("edges", "uses", "CALL embed.edges(space: 'uses', from: 'shape', types: ['USES_TOOL', 'CONSUMES'])".into()),
+    ];
+    let mut full_ms = std::collections::BTreeMap::new();
+    for (proc_, space, call) in &calls {
+        let c = embed_call(run, call)?;
+        full_ms.insert(space.to_string(), c.ms);
+        let vectors = space_field(run, space, "vectors")?;
+        let bytes = space_field(run, space, "bytes")?;
+        run.emit(
+            "embed.run",
+            Obj::new()
+                .s("procedure", proc_)
+                .s("space", space)
+                .s("mode", "full")
+                .i("ms", c.ms as i64)
+                .u("calls", c.calls)
+                .u("rss_before_mb", c.rss_before)
+                .u("rss_added_mb", c.rss_added)
+                .u("log_bytes", c.log)
+                .u("db_bytes_before", c.db_before)
+                .u("db_bytes_after", c.db_after)
+                .u("algorithm_memory", run.g.algorithm_memory())
+                .i("vectors", vectors)
+                .i("bytes", bytes),
+        );
+    }
+    // fastrp in slices.
+    let sliced = format!("CALL embed.fastrp(space: 'shape_s', dims: {EMBED_DIMS}, iterations: 4, types: {design}, dir: 'out', seed: 1, limit: 100000)");
+    let c = embed_call(run, &sliced)?;
+    let same = embed_vectors(&run.g, "shape_s") == embed_vectors(&run.g, "shape");
+    run.emit(
+        "embed.run",
+        Obj::new()
+            .s("procedure", "fastrp")
+            .s("space", "shape_s")
+            .s("mode", "full, slices of 100000")
+            .i("ms", c.ms as i64)
+            .u("calls", c.calls)
+            .u("rss_before_mb", c.rss_before)
+            .u("rss_added_mb", c.rss_added)
+            .u("log_bytes", c.log)
+            .u("db_bytes_before", c.db_before)
+            .u("db_bytes_after", c.db_after)
+            .u("scratch_peak_bytes", c.scratch_peak)
+            .b("same_as_one_call", same),
+    );
+    run.run("CALL vector.drop(space: 'shape_s')", &[])?;
+
+    // Built alike: stations' nearest stations against their designs.
+    let design_of: std::collections::BTreeMap<u64, u64> =
+        run.stations.iter().map(|s| (s.id, s.design)).collect();
+    let mut per_design: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
+    for s in run.stations {
+        *per_design.entry(s.design).or_default() += 1;
+    }
+    let stride = (run.stations.len() / ALIKE_SAMPLE).max(1);
+    let sample: Vec<u64> = run.stations.iter().step_by(stride).map(|s| s.id).collect();
+    // Depth-4 colours, the exact class to compare with.
+    run.run(
+        &format!("CALL structure.colors(depth: {}, types: {design}, dir: 'out', labels: ['Station'], limit: 1, store: 'embedcmp')", shapes::DESIGN_DEPTH),
+        &[],
+    )?;
+    let mut colour = std::collections::BTreeMap::new();
+    let mut after = 0i64;
+    loop {
+        let (r, _) = run.run(
+            &format!("CALL structure.read(name: 'embedcmp', after: {after})"),
+            &[],
+        )?;
+        if r.rows.is_empty() {
+            break;
+        }
+        after = r.rows.last().unwrap()[0].as_i64().unwrap_or(0);
+        colour.extend(shapes::colours(&r));
+    }
+    let mut by_colour: std::collections::BTreeMap<&str, Vec<u64>> =
+        std::collections::BTreeMap::new();
+    for s in run.stations {
+        if let Some(c) = colour.get(&s.id) {
+            by_colour.entry(c.as_str()).or_default().push(s.id);
+        }
+    }
+    let (mut cp, mut cr, mut cp_n, mut alone) = (0.0, 0.0, 0usize, 0usize);
+    for &id in &sample {
+        let d = design_of[&id];
+        let rel = per_design[&d] - 1;
+        let same: Vec<u64> = colour
+            .get(&id)
+            .and_then(|c| by_colour.get(c.as_str()))
+            .map(|v| v.iter().copied().filter(|&x| x != id).collect())
+            .unwrap_or_default();
+        let hit = same.iter().filter(|x| design_of[x] == d).count();
+        if same.is_empty() {
+            alone += 1;
+        } else {
+            cp += hit as f64 / same.len() as f64;
+            cp_n += 1;
+        }
+        if rel > 0 {
+            cr += hit as f64 / rel as f64;
+        }
+    }
+    for space in ["shape", "shape_l"] {
+        let t = Instant::now();
+        let ks = [1usize, 5, 10, 50];
+        let mut p = [0.0f64; 4];
+        let mut rc = [0.0f64; 4];
+        let (mut rp, mut with_rel) = (0.0f64, 0usize);
+        let s = vx::space(&run.g, space).unwrap();
+        for &id in &sample {
+            let d = design_of[&id];
+            let rel = per_design[&d] - 1;
+            let q: Vec<f64> = vx::get(&run.g, &s, &vx::Target::Id(id))
+                .ok_or("a station without a vector")?
+                .0
+                .iter()
+                .map(|x| *x as f64)
+                .collect();
+            let top = rel.clamp(50, vx::MAX_ROWS);
+            let near = nearest(&run.g, space, &q, top, &["Station"], Some(id))?;
+            let hits: Vec<bool> = near
+                .iter()
+                .map(|t| design_of.get(&target_id(t)) == Some(&d))
+                .collect();
+            for (i, k) in ks.iter().enumerate() {
+                let h = hits.iter().take(*k).filter(|x| **x).count() as f64;
+                p[i] += h / (*k).min(hits.len()).max(1) as f64;
+                if rel > 0 {
+                    rc[i] += h / rel as f64;
+                }
+            }
+            if rel > 0 {
+                with_rel += 1;
+                rp += hits.iter().take(rel).filter(|x| **x).count() as f64 / rel as f64;
+            }
+        }
+        let m = sample.len().max(1) as f64;
+        let wr = with_rel.max(1) as f64;
+        let mut o = Obj::new()
+            .s("space", space)
+            .u("stations", run.stations.len() as u64)
+            .u("sampled", sample.len() as u64);
+        for (i, k) in ks.iter().enumerate() {
+            o = o
+                .raw(&format!("p_at_{k}"), &format!("{:.3}", p[i] / m))
+                .raw(&format!("r_at_{k}"), &format!("{:.4}", rc[i] / wr));
+        }
+        o = o
+            .raw("r_precision", &format!("{:.3}", rp / wr))
+            .raw(
+                "colour_precision",
+                &format!("{:.3}", cp / cp_n.max(1) as f64),
+            )
+            .raw("colour_recall", &format!("{:.3}", cr / wr))
+            .u("colour_alone", alone as u64)
+            .i("ms", (t.elapsed().as_secs_f64() * 1e3) as i64);
+        run.emit("embed.alike", o);
+    }
+
+    // Found by its surroundings: the questions.
+    for space in ["text", "near"] {
+        for k in [10usize, 50] {
+            let mut by: std::collections::BTreeMap<String, (usize, f64, f64)> =
+                std::collections::BTreeMap::new();
+            for qn in run.questions {
+                let Some(qv) = bow.vector(&qn.query) else {
+                    continue;
+                };
+                let near = nearest(&run.g, space, &qv, k + qn.anchors.len(), &[], None)?;
+                let found: Vec<u64> = near
+                    .iter()
+                    .map(target_id)
+                    .filter(|i| !qn.anchors.contains(i))
+                    .take(k)
+                    .collect();
+                let (r, p) = ev::recall_precision(&qn.expected, &found);
+                for kind in [qn.kind.clone(), "all".into()] {
+                    let e = by.entry(kind).or_default();
+                    e.0 += 1;
+                    e.1 += r;
+                    e.2 += p;
+                }
+            }
+            for (kind, (count, r, p)) in by {
+                run.emit(
+                    "embed.found",
+                    Obj::new()
+                        .s("space", space)
+                        .u("k", k as u64)
+                        .s("kind", &kind)
+                        .u("questions", count as u64)
+                        .raw("recall", &format!("{:.3}", r / count as f64))
+                        .raw("precision", &format!("{:.3}", p / count as f64)),
+                );
+            }
+        }
+    }
+
+    // A pooled vector found by a question about what is under it.
+    let lines = run.g.nodes_with_label("Line");
+    for (what, label, pooled, list) in [
+        (
+            "station",
+            "Station",
+            "station_pool",
+            run.stations.iter().map(|s| s.id).collect::<Vec<_>>(),
+        ),
+        ("line", "Line", "line_pool", lines.clone()),
+    ] {
+        let stride = (list.len() / POOL_PROBES).max(1);
+        let (mut probes, mut hit_pool, mut hit_text, mut design_top) = (0u64, 0u64, 0u64, 0u64);
+        let wi = run.g.strings.lookup("WorkInstruction");
+        for &id in list.iter().step_by(stride) {
+            let sub = shapes::subtree(&run.g, id, UNDER);
+            let Some(&inst) = sub
+                .iter()
+                .filter(|&&x| wi.is_some_and(|l| run.g.has_label(x, l)))
+                .min()
+            else {
+                continue;
+            };
+            let Some(qv) = bow.vector(&ev::node_text(&run.g, inst)) else {
+                continue;
+            };
+            probes += 1;
+            let near = nearest(&run.g, pooled, &qv, 10, &[], None)?;
+            if near.iter().any(|t| target_id(t) == id) {
+                hit_pool += 1;
+            }
+            if what == "station" {
+                if let Some(t) = near.first() {
+                    if design_of.get(&target_id(t)) == design_of.get(&id) {
+                        design_top += 1;
+                    }
+                }
+            }
+            let plain = nearest(&run.g, "text", &qv, 10, &[label], None)?;
+            if plain.iter().any(|t| target_id(t) == id) {
+                hit_text += 1;
+            }
+        }
+        let mut o = Obj::new()
+            .s("of", what)
+            .u("probes", probes)
+            .u("pooled_hit_at_10", hit_pool)
+            .u("text_hit_at_10", hit_text);
+        if what == "station" {
+            o = o.u("pooled_same_design_at_1", design_top);
+        }
+        run.emit("embed.pool", o);
+    }
+
+    // Bring every space up to date after a hundred node and edge changes.
+    let wis = run.g.nodes_with_label("WorkInstruction");
+    let wes = run.g.nodes_with_label("WorkElement");
+    let tools = run.g.nodes_with_label("Tool");
+    let changed: Vec<u64> = wis
+        .iter()
+        .step_by((wis.len() / EMBED_CHANGES).max(1))
+        .take(EMBED_CHANGES)
+        .copied()
+        .collect();
+    let mut items = Vec::new();
+    for &id in &changed {
+        let old = run
+            .g
+            .node_prop(id, "text")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        run.g
+            .set_node_prop(
+                id,
+                "text",
+                Value::Text(format!("{old} Revised after audit.")),
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(v) = bow.vector(&ev::node_text(&run.g, id)) {
+            items.push(vx::Item {
+                target: vx::Target::Id(id),
+                vector: v,
+                hash: None,
+            });
+        }
+    }
+    vx::put(&mut run.g, &text, &items).map_err(|e| e.to_string())?;
+    for i in 0..EMBED_CHANGES.min(wes.len()) {
+        let a = wes[(i * 7919) % wes.len()];
+        let b = tools[(i * 104_729) % tools.len()];
+        run.g
+            .add_edge(a, b, "USES_TOOL", vec![])
+            .map_err(|e| e.to_string())?;
+    }
+    embed_updates(run, &calls, &full_ms, "catalogue", n)?;
+
+    // Then a hundred local instructions and a hundred dependencies between
+    // work elements: changes away from the shared catalogue.
+    let local: Vec<u64> = wis
+        .iter()
+        .copied()
+        .filter(|&id| run.g.node_prop(id, "scope") == Some(Value::from("local")))
+        .collect();
+    let mut items = Vec::new();
+    for &id in local
+        .iter()
+        .step_by((local.len() / EMBED_CHANGES).max(1))
+        .take(EMBED_CHANGES)
+    {
+        let old = run
+            .g
+            .node_prop(id, "text")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        run.g
+            .set_node_prop(id, "text", Value::Text(format!("{old} Checked twice.")))
+            .map_err(|e| e.to_string())?;
+        if let Some(v) = bow.vector(&ev::node_text(&run.g, id)) {
+            items.push(vx::Item {
+                target: vx::Target::Id(id),
+                vector: v,
+                hash: None,
+            });
+        }
+    }
+    vx::put(&mut run.g, &text, &items).map_err(|e| e.to_string())?;
+    let step = (wes.len() / EMBED_CHANGES).max(2);
+    for i in 0..EMBED_CHANGES.min(wes.len() / 2) {
+        let a = wes[(i * step + 1).min(wes.len() - 1)];
+        let b = wes[i * step];
+        run.g
+            .add_edge(a, b, "DEPENDS_ON", vec![])
+            .map_err(|e| e.to_string())?;
+    }
+    embed_updates(run, &calls, &full_ms, "local", n)?;
+    for space in [
+        "shape",
+        "shape_l",
+        "near",
+        "station_pool",
+        "line_pool",
+        "uses",
+        "text",
+    ] {
+        run.run(&format!("CALL vector.drop(space: '{space}')"), &[])?;
+    }
+    run.run("CALL structure.drop(name: 'embedcmp')", &[])?;
+    if run.tier == "file" {
+        run.g.checkpoint().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
