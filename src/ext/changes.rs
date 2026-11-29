@@ -114,6 +114,15 @@ const BUCKETS: usize = 4_096;
 
 const CAP_KEY: &[u8] = b"!cap";
 const STATE_KEY: &[u8] = b"s";
+/// The position of the newest entry recorded since the journal (re)started
+/// (0 when none): what lets "has a node or an edge changed since P" be
+/// answered with one lookup, however long the journal is
+/// ([`changed_since`]). Written in the same record as the entries.
+const NEWEST_KEY: &[u8] = b"!new";
+
+fn newest_put(at: u64) -> (Vec<u8>, Vec<u8>) {
+    (NEWEST_KEY.to_vec(), at.to_be_bytes().to_vec())
+}
 
 const PROCEDURES: &[Spec] = &[
     Spec {
@@ -872,6 +881,26 @@ pub fn changed_any(g: &Graph, since: u64, kind: Kind) -> Option<bool> {
     (!past).then_some(found)
 }
 
+/// Whether a node or an edge changed after `since`, at a constant cost: one
+/// lookup of the newest entry's position, however many entries the journal
+/// holds, where [`changed_any`] reads entries until it finds one. The open
+/// view, like [`changed_any`] (an open transaction's own changes count,
+/// and go with its rollback). None when the journal cannot answer for
+/// `since`, or holds a position past the database's; a journal written
+/// before the newest position was kept is asked entry by entry.
+pub fn changed_since(g: &Graph, since: u64) -> Option<bool> {
+    if refusal(g, since, View::Open).is_some() {
+        return None;
+    }
+    match g.ext_get(NS, NEWEST_KEY) {
+        Some(v) if v.len() == 8 => {
+            let at = u64::from_be_bytes(v[..].try_into().unwrap());
+            (at <= g.log_end()).then_some(at > since)
+        }
+        _ => Some(changed_any(g, since, Kind::Node)? || changed_any(g, since, Kind::Edge)?),
+    }
+}
+
 /// Where a slice of `since` ended, and what the answer it continues is:
 /// the last (kind, id) listed, the watermark of the answer's first slice
 /// (which the answer as a whole is complete up to), a digest of the
@@ -1245,6 +1274,7 @@ fn note_seen(g: &mut Graph, entries: &[(Kind, u64, Change)], seen_past: bool) ->
                 s = fresh(g, Floor::Reset);
                 s.cap = cap;
                 s.next_look(g.log_end(), 0);
+                puts.push(newest_put(0));
             } else {
                 set_cursor(&mut s, keys.last().map(|(k, _)| k.as_slice()));
             }
@@ -1279,6 +1309,7 @@ fn note_seen(g: &mut Graph, entries: &[(Kind, u64, Change)], seen_past: bool) ->
     for &(kind, id, change) in entries {
         puts.push((entry_key(kind, id), entry_value(rev, change)));
     }
+    puts.push(newest_put(rev));
     if rewrite {
         puts.push(state_put(g, &mut s));
     }
@@ -1698,7 +1729,26 @@ fn release_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     } else {
         "the journal answers for the revisions this transaction commits at and later".to_string()
     };
-    let mut out = QueryResult::message(if left {
+    // What a caller acts on, as data: how many entries went, whether
+    // more are left to release (call again with the same arguments), and
+    // the floor when it is a revision (null when it is a position of the
+    // open transaction).
+    let mut out = QueryResult::table(
+        ["released", "more", "oldest"]
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+        vec![vec![
+            Value::Int(gone as i64),
+            Value::Bool(left),
+            if s.floor <= g.revision() {
+                Value::Int(s.floor as i64)
+            } else {
+                Value::Null
+            },
+        ]],
+    );
+    out.message = Some(if left {
         format!(
             "released {gone} entries; {answers}; more: CALL changes.release(below: {below}) again to forget the rest"
         )
@@ -1797,7 +1847,7 @@ impl Extension for Changes {
     fn install(&self, g: &mut Graph) -> Result<()> {
         let mut s = fresh(g, Floor::Installed);
         let put = state_put(g, &mut s);
-        g.ext_write(NS, vec![put], Vec::new())
+        g.ext_write(NS, vec![put, newest_put(0)], Vec::new())
     }
     fn wants_writes(&self, _g: &Graph) -> bool {
         true
@@ -1882,7 +1932,7 @@ impl Extension for Changes {
         }
         let mut s = fresh(g, Floor::Cleared);
         let put = state_put(g, &mut s);
-        g.ext_write(NS, vec![put], Vec::new())
+        g.ext_write(NS, vec![put, newest_put(0)], Vec::new())
     }
     fn check(&self, g: &Graph, probe: &mut super::check::Probe) -> Result<bool> {
         check_journal(g, probe)
@@ -1935,6 +1985,15 @@ fn check_journal(g: &Graph, probe: &mut super::check::Probe) -> Result<bool> {
                     None => probe.found("bad_record", "state", "the journal's state does not decode; DROP EXTENSION changes and CREATE EXTENSION changes start the journal again"),
                     Some(s) if s.floor > end || s.at > end => probe.found("future", "state", format!("the journal's floor {} or the position {} its state was written at is past the log's end at {end}", s.floor, s.at)),
                     Some(_) => {}
+                }
+            } else if k == NEWEST_KEY && v.len() == 8 {
+                let at = u64::from_be_bytes(v[..].try_into().unwrap());
+                if at > end {
+                    probe.found(
+                        "future",
+                        "newest",
+                        format!("the newest entry's position {at} is past the log's end at {end}"),
+                    );
                 }
             } else if !(k == CAP_KEY && v.len() == 8) {
                 probe.found("bad_record", hex(&k), "a record the journal does not write; DROP EXTENSION changes and CREATE EXTENSION changes start the journal again");

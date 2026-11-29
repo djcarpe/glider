@@ -3350,6 +3350,16 @@ impl Graph {
         self.db.log_end()
     }
 
+    /// A digest of the open transaction's logged records (a constant when
+    /// nothing is pending): with [`Graph::revision`] and
+    /// [`Graph::generation`] it tells one state of the open view from
+    /// another without a position a rollback hands out again. Equal for
+    /// equal pending writes over one committed state. Not a position, and
+    /// not durable.
+    pub fn pending_digest(&self) -> u64 {
+        self.db.pending_digest()
+    }
+
     /// The graph's lineage: the generation its replicas are filed under. A
     /// memory graph has one once it has a log; until then it is zeros.
     pub fn generation(&self) -> [u8; 16] {

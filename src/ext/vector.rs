@@ -1818,6 +1818,9 @@ fn spaces_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             cur.since().map_or(Value::Null, |v| Value::Int(v as i64)),
         ];
         row.extend(tallied);
+        row.push(g.ext_get(NS, &def_key(&s.name)).map_or(Value::Null, |raw| {
+            Value::Text(slices::keeping_hex(slices::keeping("space", &s.name, &raw)))
+        }));
         rows.push(row);
     }
     let cols = [
@@ -1843,6 +1846,7 @@ fn spaces_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         "stale",
         "missing",
         "unknown",
+        "kept",
     ];
     let mut r = QueryResult::table(cols.iter().map(|c| c.to_string()).collect(), rows);
     r.message = Some(match &next {
@@ -2171,13 +2175,42 @@ fn search_result(
     let judge = Judge::new(g, s);
     let cur = current(g, s)?;
     let require = matches!(fresh, Freshness::Require);
+    // What the end row says about the space searched (D4): which keeping
+    // of it (its definition record), the revision it is recorded complete
+    // at, and whether it is fresh: from the record at a constant cost,
+    // or, where the vectors were counted, from the count.
+    let kept = g
+        .ext_get(NS, &def_key(&s.name))
+        .map(|raw| slices::keeping_hex(slices::keeping("space", &s.name, &raw)));
+    let about = |fresh: slices::Freshness| End {
+        kept: kept.clone(),
+        revision: cur.since().map(|p| shown_at(g, p)),
+        fresh: Some(fresh),
+        ..End::complete()
+    };
+    let refuse = |end: End, why: String| {
+        Ok(slices::cannot(
+            &End {
+                reason: Some(slices::Reason::Stale),
+                ..end
+            },
+            Some(why),
+        ))
+    };
+    let mut standing = match cur {
+        Current::Yes { .. } => slices::Freshness::Fresh,
+        _ => slices::Freshness::Unknown,
+    };
     if require {
         if let Some((f, why)) = &from {
             if *f != Fresh::Fresh {
-                return Err(Error::Msg(format!(
-                    "the vector searched from is {}: {why}; with fresh: \"require\" put it again first",
-                    f.name()
-                )));
+                return refuse(
+                    about(standing),
+                    format!(
+                        "the vector searched from is {}: {why}; with fresh: \"require\" put it again first",
+                        f.name()
+                    ),
+                );
             }
         }
     }
@@ -2191,13 +2224,23 @@ fn search_result(
     }
     if counts || (require && !known) {
         let t = tally(g, s, &judge)?;
+        standing = if t.clean() {
+            slices::Freshness::Fresh
+        } else if t.stale > 0 || t.missing > 0 {
+            slices::Freshness::Stale
+        } else {
+            slices::Freshness::Unknown
+        };
         if require && !t.clean() {
-            return Err(Error::Msg(format!(
-                "space '{}' is not fresh ({}); with fresh: \"require\" that is an error. CALL vector.stale(space: '{}') lists them: put them again",
-                s.name,
-                t.say(),
-                s.name
-            )));
+            return refuse(
+                about(standing),
+                format!(
+                    "space '{}' is not fresh ({}); with fresh: \"require\" that is an error. CALL vector.stale(space: '{}') lists them: put them again",
+                    s.name,
+                    t.say(),
+                    s.name
+                ),
+            );
         }
         tally_note = format!("; counted: {}", t.say());
         if require && !known {
@@ -2239,7 +2282,7 @@ fn search_result(
         from_note,
         g.revision()
     ));
-    slices::finish(&mut r, &End::complete());
+    slices::finish(&mut r, &about(standing));
     Ok(r)
 }
 
@@ -2512,12 +2555,15 @@ impl Extension for Vector {
             "search" => search_proc(g, a),
             "similar" => similar_proc(g, a),
             "stale" | "spaces" => {
+                let name = format!("vector.{procedure}");
+                let now = slices::now(g);
+                let (args, start) = slices::unseal(&name, a)?;
                 let mut r = if procedure == "stale" {
-                    stale_proc(g, &slices::unseal("vector.stale", a)?)?
+                    stale_proc(g, &args)?
                 } else {
-                    spaces_proc(g, &slices::unseal("vector.spaces", a)?)?
+                    spaces_proc(g, &args)?
                 };
-                slices::seal_result(&mut r, &format!("vector.{procedure}"), a);
+                slices::close(&mut r, &name, a, start, now);
                 Ok(r)
             }
             "complete" => complete_proc(g, a),

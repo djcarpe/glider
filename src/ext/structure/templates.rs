@@ -2425,16 +2425,71 @@ pub const MAX_EXPAND: usize = 1_000;
 /// the call (the same arguments as `templates`) or a kept dictionary: each
 /// instance rebuilt from the definition and its slot values alone, after
 /// checking in full that the root really is an instance.
-pub fn expand_template(g: &Graph, h: &Hier, t: &Template, roots: &[u64]) -> Result<QueryResult> {
+/// Which slice of an `expand` answer a call gives: from row `row` of the
+/// instance of `roots[root]`, at most `limit` rows.
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    pub root: usize,
+    pub row: usize,
+    pub limit: usize,
+}
+
+impl Window {
+    /// The position the next slice starts from, as `after:` takes it.
+    pub fn position(root: usize, row: usize) -> Value {
+        Value::Text(format!("{root}:{row}"))
+    }
+
+    /// Read `after:` (absent: the first slice) and `limit:`.
+    pub fn from(a: &Args, limit: usize) -> Result<Window> {
+        let (root, row) = match a.get("after") {
+            None | Some(Value::Null) => (0, 0),
+            Some(Value::Int(n)) if *n >= 0 => (*n as usize, 0),
+            Some(Value::Text(t)) => t
+                .split_once(':')
+                .and_then(|(r, k)| Some((r.parse().ok()?, k.parse().ok()?)))
+                .ok_or_else(|| {
+                    Error::Msg(format!(
+                        "after: '{t}' is not where an expansion continues; pass back the end row's next as given"
+                    ))
+                })?,
+            Some(v) => {
+                return Err(Error::Msg(format!(
+                    "after: {v} is not where an expansion continues; pass back the end row's next as given"
+                )))
+            }
+        };
+        Ok(Window { root, row, limit })
+    }
+}
+
+/// `expand(of: <template>, root: <id or ids>)` in slices: the rows of
+/// each instance in the order of `root:`, a slice holding whole instances
+/// unless one instance alone has more rows than the slice takes (each row
+/// names its root, so a slice is right on its own). The first slice checks
+/// every root, as one call for all of them would, so an answer that would
+/// be refused is refused at its first slice.
+pub fn expand_template(
+    g: &Graph,
+    h: &Hier,
+    t: &Template,
+    roots: &[u64],
+    w: &Window,
+) -> Result<QueryResult> {
     if roots.len() > MAX_EXPAND {
         return Err(Error::Msg(format!(
             "root: {} roots is more than one call expands; give at most {MAX_EXPAND} at a time",
             roots.len()
         )));
     }
-    let mut rows = Vec::new();
-    let (mut nodes, mut edges, mut slots) = (0usize, 0usize, 0usize);
-    for &root in roots {
+    let check_all = w.root == 0 && w.row == 0;
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut next: Option<(usize, usize)> = None;
+    let (mut nodes, mut edges, mut slots, mut instances) = (0usize, 0usize, 0usize, 0usize);
+    for (i, &root) in roots.iter().enumerate().skip(w.root) {
+        if next.is_some() && !check_all {
+            break;
+        }
         let mut f = Forest::local(g, h, root, h.max_nodes.max(1) * 4 + 1024)?;
         let inst = walk(g, &mut f, h, root)?;
         if let Err(why) = matches(t, &inst, &structure(&inst)) {
@@ -2443,24 +2498,59 @@ pub fn expand_template(g: &Graph, h: &Hier, t: &Template, roots: &[u64]) -> Resu
                 t.id
             )));
         }
+        if next.is_some() {
+            continue;
+        }
         let vals = slot_values(t, &inst);
-        let parts = rebuild(t, &inst.ids, &vals);
-        nodes += inst.ids.len();
-        edges += parts.len() - inst.ids.len();
-        slots += vals.len();
-        for mut row in part_rows(parts) {
-            row.push(Value::Int(root as i64));
+        let mut own: Vec<Vec<Value>> = part_rows(rebuild(t, &inst.ids, &vals))
+            .into_iter()
+            .map(|mut row| {
+                row.push(Value::Int(root as i64));
+                row
+            })
+            .collect();
+        let skip = if i == w.root { w.row.min(own.len()) } else { 0 };
+        let rest = own.len() - skip;
+        let take = if rows.len() + rest <= w.limit {
+            rest
+        } else if rows.is_empty() {
+            next = Some((i, skip + w.limit));
+            w.limit
+        } else {
+            next = Some((i, 0));
+            0
+        };
+        if take == 0 && rest > 0 {
+            continue;
+        }
+        instances += 1;
+        if skip == 0 {
+            slots += vals.len();
+        }
+        for row in own.drain(skip..skip + take) {
+            if row[0] == Value::Text("node".into()) {
+                nodes += 1;
+            } else {
+                edges += 1;
+            }
             rows.push(row);
         }
     }
     let mut columns = part_columns();
     columns.push("root".into());
     let mut r = QueryResult::table(columns, rows);
-    r.message = Some(format!(
-        "{} instances of template {}: {nodes} nodes and {edges} edges, rebuilt from the definition and {slots} slot values",
-        roots.len(),
+    let mut msg = format!(
+        "{instances} instances of template {}: {nodes} nodes and {edges} edges, rebuilt from the definition and {slots} slot values",
         t.id,
-    ));
+    );
+    let next = next.map(|(i, k)| Window::position(i, k));
+    if let Some(Value::Text(p)) = &next {
+        msg.push_str(&format!(
+            "; more: CALL structure.expand again with after: '{p}' and the same arguments"
+        ));
+    }
+    r.message = Some(msg);
+    crate::ext::slices::finish(&mut r, &crate::ext::slices::End::more(next));
     Ok(r)
 }
 

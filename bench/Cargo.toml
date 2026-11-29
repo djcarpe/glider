@@ -65,3 +65,7 @@ path = "src/bin/memprobe.rs"
 [[bin]]
 name = "algobench"
 path = "src/bin/algobench.rs"
+
+[[bin]]
+name = "kept-cost"
+path = "src/bin/kept-cost.rs"
