@@ -72,9 +72,10 @@ struct Proc {
     name: &'static str,
     /// The call, with `{limit}` and `{after}` (`, after: ...`) to fill in.
     call: String,
-    /// Whether the documents say a continuation over a changed graph is
-    /// refused as `moved` (rows in an order worked out at each call).
-    refused: bool,
+    /// The refusal the documents say a continuation over a changed graph
+    /// gets instead: `moved` (rows in an order worked out at each call),
+    /// `replaced` (an `embed` run, whose answer is its own progress).
+    refused: Option<&'static str>,
     /// The row's sort key in the documented order, from its own columns.
     key: Box<dyn Fn(&[String], &[Value]) -> Key>,
     /// Rows that are not part of the order (summary rows).
@@ -126,7 +127,7 @@ fn lit(v: &Value) -> String {
 /// dictionary, vectors, and the change journal.
 fn graph() -> (Graph, u64) {
     let mut g = Graph::memory();
-    for e in ["changes", "structure", "check", "vector"] {
+    for e in ["changes", "structure", "check", "vector", "embed"] {
         q(&mut g, &format!("CREATE EXTENSION {e}"));
     }
     let since = g.revision();
@@ -205,6 +206,11 @@ fn graph() -> (Graph, u64) {
             some.join(", "),
             vs.join(", ")
         ),
+    );
+    // vectors for every node, as the source of the embedding runs
+    q(
+        &mut g,
+        "CALL embed.fastrp(space: 'P', dims: 4, iterations: 1, seed: 1)",
     );
     for name in ["b", "d", "f", "h", "j"] {
         q(
@@ -370,7 +376,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
     out.push(Proc {
         name: "structure.colors",
         call: format!("CALL structure.colors(depth: 1, {stations}, limit: {{limit}}{{after}})"),
-        refused: false,
+        refused: None,
         key: by_id("id"),
         skip: no_skip(),
         node: node_at("id"),
@@ -383,7 +389,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
     out.push(Proc {
         name: "structure.classes",
         call: format!("CALL structure.classes(by: 'neighbours', {stations}, keys: ['code'], min_size: 1, limit: {{limit}}{{after}})"),
-        refused: true,
+        refused: Some("moved"),
         key: Box::new(|c, r| vec![K::I(-int(&r[col(c, "size")])), K::I(int(&r[col(c, "first")]))]),
         skip: no_skip(),
         node: node_at("first"),
@@ -396,7 +402,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
     out.push(Proc {
         name: "structure.read",
         call: "CALL structure.read(name: 'k', limit: {limit}{after})".into(),
-        refused: false,
+        refused: None,
         key: by_id("id"),
         skip: no_skip(),
         node: node_at("id"),
@@ -409,7 +415,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
     out.push(Proc {
         name: "structure.templates",
         call: format!("CALL structure.templates({hier}, limit: {{limit}}{{after}})"),
-        refused: true,
+        refused: Some("moved"),
         key: Box::new(|c, r| {
             vec![
                 K::I(-int(&r[col(c, "saving_tokens")])),
@@ -432,7 +438,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
         out.push(Proc {
             name: Box::leak(name.to_string().into_boxed_str()),
             call,
-            refused: true,
+            refused: Some("moved"),
             key: by_id("root"),
             skip: no_skip(),
             node: node_at("root"),
@@ -448,7 +454,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
         call: format!(
             "CALL structure.templates({hier}, instances: '*', limit: {{limit}}{{after}})"
         ),
-        refused: true,
+        refused: Some("moved"),
         key: Box::new(move |c, r| {
             let mut k = order_star(&text(&r[col(c, "template")]));
             k.push(K::I(int(&r[col(c, "root")])));
@@ -469,7 +475,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
     out.push(Proc {
         name: "structure.paths",
         call: format!("CALL structure.paths({hier}, limit: {{limit}}{{after}})"),
-        refused: true,
+        refused: Some("moved"),
         key: Box::new(|c, r| {
             vec![
                 K::I(1 - int(&r[col(c, "maximal")])),
@@ -489,7 +495,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
     out.push(Proc {
         name: "structure.plan",
         call: format!("CALL structure.plan({hier}, limit: {{limit}}{{after}})"),
-        refused: true,
+        refused: Some("moved"),
         key: Box::new(|c, r| {
             vec![
                 K::I(-int(&r[col(c, "chosen")])),
@@ -511,7 +517,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
             "CALL structure.expand(of: '{t}', root: [{}], {hier}, limit: {{limit}}{{after}})",
             roots.join(", ")
         ),
-        refused: false,
+        refused: None,
         // the caller's order of roots, then each instance's own rows
         key: {
             let roots: Vec<i64> = roots.iter().map(|r| r.parse().unwrap()).collect();
@@ -530,7 +536,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
     out.push(Proc {
         name: "structure.paths(kind: 'chains')",
         call: "CALL structure.paths(kind: 'chains', types: ['R'], limit: {limit}{after})".into(),
-        refused: false,
+        refused: None,
         key: Box::new(|c, r| {
             vec![K::I(
                 text(&r[col(c, "chain")])
@@ -572,7 +578,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
         call: format!(
             "CALL structure.expand(of: 'chain:{head}', types: ['L'], limit: {{limit}}{{after}})"
         ),
-        refused: true,
+        refused: Some("moved"),
         key: Box::new(|_, _| vec![]),
         skip: no_skip(),
         node: node_at("id"),
@@ -628,7 +634,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
         name: "check.run",
         call: "CALL check.run(checks: ['orphans'], labels: ['Spare'], limit: {limit}{after})"
             .into(),
-        refused: false,
+        refused: None,
         key: by_id("id"),
         skip: Box::new(|c, r| text(&r[col(c, "severity")]) == "summary"),
         node: node_at("id"),
@@ -641,7 +647,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
     out.push(Proc {
         name: "vector.stale",
         call: "CALL vector.stale(space: 's', limit: {limit}{after})".into(),
-        refused: false,
+        refused: None,
         key: Box::new(|c, r| {
             vec![
                 K::I((text(&r[col(c, "state")]) == "missing") as i64),
@@ -661,7 +667,7 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
         call: format!(
             "CALL changes.since(revision: {since}, kinds: ['node'], limit: {{limit}}{{after}})"
         ),
-        refused: false,
+        refused: None,
         key: by_id("id"),
         skip: no_skip(),
         node: node_at("id"),
@@ -670,11 +676,34 @@ fn procs(g: &mut Graph, since: u64) -> Vec<Proc> {
         add_before: ab,
         add_after: aa,
     });
+    // `embed`'s runs answer with their own progress, not rows read from
+    // the graph: their continuation after a change of a node, an edge or a
+    // space is refused as `replaced`.
+    for run in [
+        "CALL embed.fastrp(space: 'E', dims: 4, iterations: 2, seed: 3, labels: ['Station'], limit: {limit}{after})",
+        "CALL embed.propagate(space: 'E2', from: 'P', labels: ['Station'], limit: {limit}{after})",
+        "CALL embed.pool(space: 'E3', from: 'P', by: 'property', key: 'code', labels: ['Station'], limit: {limit}{after})",
+        "CALL embed.edges(space: 'E4', from: 'P', types: ['HAS'], limit: {limit}{after})",
+    ] {
+        let (d, dq, ab, aa) = s();
+        out.push(Proc {
+            name: Box::leak(run.split('(').next().unwrap().trim_start_matches("CALL ").to_string().into_boxed_str()),
+            call: run.to_string(),
+            refused: Some("replaced"),
+            key: Box::new(|_, _| vec![]),
+            skip: no_skip(),
+            node: Box::new(|_, _| 0),
+            delete: d,
+            disqualify: dq,
+            add_before: ab,
+            add_after: aa,
+        });
+    }
     // spaces are named, not nodes: the node is the row's place
     out.push(Proc {
         name: "vector.spaces",
         call: "CALL vector.spaces(limit: {limit}{after})".into(),
-        refused: false,
+        refused: None,
         key: Box::new(|c, r| vec![K::S(text(&r[col(c, "space")]))]),
         skip: no_skip(),
         node: Box::new(|c, r| text(&r[col(c, "space")]).as_bytes()[0] as u64),
@@ -769,8 +798,14 @@ fn case(p: &Proc, limit: usize, change: usize) -> Result<&'static str, String> {
             Ok((c2, rows, end, msg)) => {
                 if !end.answered() {
                     let json = end.json();
-                    if p.refused && json.contains("\"reason\":\"moved\"") {
-                        return Ok("refused: moved");
+                    if let Some(why) = p.refused {
+                        if json.contains(&format!("\"reason\":\"{why}\"")) {
+                            return Ok(if why == "moved" {
+                                "refused: moved"
+                            } else {
+                                "refused: replaced"
+                            });
+                        }
                     }
                     return Err(format!("refused unexpectedly: {json} {msg}"));
                 }
@@ -783,9 +818,9 @@ fn case(p: &Proc, limit: usize, change: usize) -> Result<&'static str, String> {
             }
         }
     }
-    if p.refused {
+    if let Some(why) = p.refused {
         return Err(format!(
-            "continued ({} rows) where the documents say a continuation over a changed graph is refused as moved",
+            "continued ({} rows) where the documents say a continuation over a changed graph is refused as {why}",
             got.len()
         ));
     }
@@ -831,12 +866,16 @@ fn a_position_that_is_gone_is_not_the_end() {
     let mut failures = Vec::new();
     let mut seen = 0;
     let mut refused = 0;
+    let mut replaced = 0;
     for p in &list {
         for limit in [1, 2, 3] {
             for (c, what) in CHANGES.iter().enumerate() {
                 match case(p, limit, c) {
                     Ok(how) => {
                         seen += 1;
+                        if how == "refused: replaced" {
+                            replaced += 1;
+                        }
                         if how == "one slice" && limit == 1 {
                             failures.push(format!("{}: limit 1 gave one slice", p.name));
                         }
@@ -853,6 +892,6 @@ fn a_position_that_is_gone_is_not_the_end() {
         .iter()
         .map(|f| f.split([' ', ':']).next().unwrap())
         .collect();
-    println!("{seen} cases, {refused} refused as moved; procedures with a defect: {defective:?}");
+    println!("{seen} cases, {refused} refused as moved, {replaced} as replaced; procedures with a defect: {defective:?}");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

@@ -750,13 +750,26 @@ What is true now:
   order by identity values) can move every row, so a key of the old order
   would still mix two lists. Within one transaction that writes nothing
   between slices, or in one slice, these answers are whole.
+- **Every sliced procedure is of one kind** (after the merge with
+  `embed`): a key (`colors`, chains, `check.run`, `vector.stale`,
+  `vector.spaces`, `expand` of a template's roots, `changes.since`), a
+  place in a list made at each call (`templates`, `classes`, `paths` of
+  patterns, `plan`, `expand` of a chain: `moved`), or a run (`embed.fastrp`,
+  `propagate`, `pool`, `edges`: their answer is their own progress, and a
+  continuation after a change is refused as `replaced`, as `embed`
+  decided). `structure.read`, `classes` over a kept colouring and the
+  answers given a kept dictionary are sealed to their keeping as before,
+  and of the first or second kind by their order. `moved` and `replaced`
+  differ in what is gone: for `replaced`, the record or run the cursor
+  continues; for `moved`, nothing but the graph's order.
 - **A position that is gone.** `templates(instances: "<id>")` found its
   place by looking for the root id among the instances, and an id that was
   no longer one matched nothing: it now takes the root's place in member
   order, whether or not it is an instance (a position a caller writes that
   is not a node at all is refused as an error when instances are named by
   identity, since where it falls cannot be told).
-- **The harness.** For every sliced procedure (16 forms), three slice
+- **The harness.** For every sliced procedure (20 forms, the four `embed`
+  runs included, which it expects refused as `replaced`), three slice
   sizes and six changes after the first slice (delete the row it stopped
   at, make it stop qualifying, make the row before it stop qualifying,
   add one that sorts before it, add one that sorts after it, delete the
