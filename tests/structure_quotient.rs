@@ -764,3 +764,19 @@ fn a_quotient_written_in_the_notation_never_reads_as_nodes_and_says_what_to_ask(
 fn rows_of(g: &mut Graph, src: &str) -> Vec<Vec<Value>> {
     split(&raw(g, src)).0
 }
+
+#[test]
+fn a_quotient_in_text_keeps_to_its_limit_its_header_counted() {
+    let mut g = Graph::memory();
+    random(31, 40, 90).load_in_order(&mut g);
+    install(&mut g);
+    for limit in [1usize, 2, 3, 9_999] {
+        let (rows, _, _) = follow(&mut g, "structure.quotient", "text: true", limit);
+        let whole = quotient(&mut g, "text: true", 9_999);
+        assert_eq!(rows, whole, "limit {limit}");
+        assert!(text(&rows[0][0]).starts_with("# glider-compact/2 quotient\n# "));
+    }
+    // the most a call returns, the end row included, is 10,000 rows
+    let r = raw(&mut g, "CALL structure.quotient(text: true, limit: 100000)");
+    assert!(r.rows.len() <= 10_000);
+}

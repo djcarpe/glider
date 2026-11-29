@@ -359,6 +359,9 @@ struct Built {
     edges: u64,
     /// Property values and edges the rows do not state, only count.
     left_values: u64,
+    /// Edges to a node that does not exist (a fault `check.run` names):
+    /// in no row, and said so.
+    dangling: u64,
 }
 
 /// One group of a sorted stream of (owner, key name, value) entries: the
@@ -490,8 +493,11 @@ fn build(g: &Graph, by: &By, prefix: &str) -> Result<Built> {
     let mut sa = sorter(g, "quotient-classes")?;
     let mut key = Vec::new();
     let mut failed: Option<Error> = None;
+    let mut over = false;
     g.scan_nodes(None, 0, usize::MAX, &mut |id| {
         if len == n {
+            // more nodes than the count says: what follows would not add up
+            over = true;
             return false;
         }
         if let Err(e) = step(1) {
@@ -515,6 +521,11 @@ fn build(g: &Graph, by: &By, prefix: &str) -> Result<Built> {
     });
     if let Some(e) = failed {
         return Err(e);
+    }
+    if over {
+        return Err(Error::Msg(
+            "the node count is behind the nodes, so no quotient of them would add up; CALL check.run(checks: ['counters']) names it".into(),
+        ));
     }
     // Classes in key order: each position's class, each class's size,
     // first member and hash.
@@ -565,6 +576,7 @@ fn build(g: &Graph, by: &By, prefix: &str) -> Result<Built> {
     let mut sd = sorter(g, "quotient-edge-values")?;
     let mut out_edges = StateVec::new(classes.max(1), 0u64);
     let mut adj = Vec::new();
+    let mut dangling = 0u64;
     for v in 0..len {
         let id = ids.get(v);
         let ci = cls.get(v);
@@ -591,6 +603,7 @@ fn build(g: &Graph, by: &By, prefix: &str) -> Result<Built> {
         crate::meter::check()?;
         for a in &adj {
             let Some(w) = index_of(&mut ids, len, a.other) else {
+                dangling += 1;
                 continue;
             };
             let cj = cls.get(w);
@@ -732,6 +745,7 @@ fn build(g: &Graph, by: &By, prefix: &str) -> Result<Built> {
         nodes: len as u64,
         edges,
         left_values,
+        dangling,
     })
 }
 
@@ -874,12 +888,15 @@ fn page(
     next: &mut dyn FnMut() -> Result<Option<(Vec<u8>, Vec<u8>)>>,
 ) -> Result<Page> {
     let mut rows: Vec<Vec<Value>> = Vec::new();
-    if text && after.is_none() {
-        rows.push(vec![Value::Text(header(base).trim_end().to_string())]);
-        rows.push(vec![Value::Text(LEGEND.trim_end().to_string())]);
-    }
+    // The text's first row is its header and legend (two lines), counted
+    // in the slice like any row; after it the cursor names no row yet.
     let mut last: Option<Vec<u8>> = None;
-    let limit = limit.max(rows.len() + 1);
+    if text && after.is_none() {
+        let mut head = header(base);
+        head.push_str(LEGEND.trim_end());
+        rows.push(vec![Value::Text(head)]);
+        last = Some(vec![0u8; 25]);
+    }
     let mut edge = 0u64;
     while let Some((k, v)) = next()? {
         step(1)?;
@@ -949,6 +966,12 @@ pub fn quotient(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let p = page(&by, text, None, after.as_deref(), limit, &mut it)?;
     let mut r = QueryResult::table(columns(text), p.rows);
     let mut msg = summary(built.classes, built.nodes, built.edge_rows, built.edges);
+    if built.dangling > 0 {
+        msg.push_str(&format!(
+            "; {} edges to nodes that do not exist are in no row (CALL check.run(checks: ['endpoints']) names them)",
+            built.dangling
+        ));
+    }
     if let Some(n) = &p.next {
         msg.push_str(&format!(
             "; more: CALL structure.quotient again with after: '{n}' and the same arguments"
@@ -1247,8 +1270,16 @@ fn keep(g: &mut Graph, name: &str, by: &By) -> Result<QueryResult> {
         rows,
     );
     r.message = Some(format!(
-        "kept as '{name}': {}; read it with CALL structure.quotient(name: '{name}')",
-        summary(built.classes, built.nodes, built.edge_rows, built.edges)
+        "kept as '{name}': {}{}; read it with CALL structure.quotient(name: '{name}')",
+        summary(built.classes, built.nodes, built.edge_rows, built.edges),
+        if built.dangling > 0 {
+            format!(
+                "; {} edges to nodes that do not exist are in no row",
+                built.dangling
+            )
+        } else {
+            String::new()
+        }
     ));
     r.touched = 1;
     Ok(r)
