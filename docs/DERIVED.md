@@ -1876,7 +1876,12 @@ What is true now for the quotient (G9). The code is
   (`the_same_data_under_other_ids_has_the_same_quotient_row_for_row_on_both_tiers`),
   and pinned on a fixed graph under Rust 1.74 and current stable
   (`tests/g9_pinned.rs`).
-- **On the manufacturing graph**: below, "Measured".
+- **On the manufacturing graph** (`bench/KNOWLEDGE.md`): by station design
+  it recovers every design and its count exactly at 10k, 100k and 1M
+  nodes (6, 17 and 24 designs), members and edges add up, and its text is
+  3,495 / 11,921 / 26,540 tokens against 950,841 / 10,395,457 / 103,283,695
+  plain and 218,539 / 2,042,312 / 18,305,853 compact; computed in the call
+  0.08 / 0.83 / 9.7 s, a kept one read in 0 to 3 ms.
 
 ## Three algorithms by name: `louvain`, `ppr`, `steiner` (*built*)
 
@@ -1966,7 +1971,16 @@ is returned, not the work. None writes (`write:` is refused).
   with `Free` (counting nothing) when no budget is set; a stop is the
   budget's error and there is nothing to leave behind (they write
   nothing).
-- **Measured** (below).
+- **Measured** (`bench/KNOWLEDGE.md`, "Quotient, communities, PPR and
+  Steiner trees"): on the manufacturing graph louvain's first level lies
+  inside lines (purity 0.999) and its top level does not recover lines or
+  shops (NMI 0.30 and 0.24 at 1M nodes), because the shared catalogue ties
+  stations of one design across lines; moving 1% of the edges moves 27 to
+  38% of the top level's nodes; label propagation finds 1 or 2
+  communities there. `ppr` takes 0 to 2 ms at every size; `steiner` is a
+  whole-graph computation (4.5 to 6.4 s at 1M). Counting with no budget
+  set costs nothing measurable (louvain against a copy without counts,
+  pinned, interleaved, with a control).
 
 ## `vector`: vectors beside the graph (*built*)
 

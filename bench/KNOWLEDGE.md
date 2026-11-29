@@ -1013,3 +1013,22 @@ stations of different lines and 2 tools: 12 ms / 0.25 s / 6.4 s (29 to
 32 edges, none unreached). Mehlhorn's construction grows its regions over
 the whole component and reads every edge once for the joins, so it is a
 whole-graph computation: linear in the graph, not in the tree.
+
+**No cost without a budget** (`LOUVAIN=1 AA=1 taskset -c 5 algobench 50000
+300000 15`: `algo::louvain` with no budget set, so its counting compiles
+away, against `bare_louvain`, the same algorithm with no count at all,
+interleaved run by run, fastest of 15, five rounds in a row; control: the
+bare copy against itself):
+
+| round | engine against bare | control |
+|---|---|---|
+| 1 | -3.7% | -1.5% |
+| 2 | -4.1% | -22.7% |
+| 3 | +3.3% | -6.5% |
+| 4 | -10.2% | +1.4% |
+| 5 | -3.4% | +0.8% |
+
+The control was flat (within 1.5%) in rounds 1, 4 and 5, and there the
+engine was 3.4 to 10.2% faster than the copy: no cost of counting shows.
+(Before, without `identity:`, level 0 still read rank arrays the copy did
+not; it now takes positions as ranks.)
