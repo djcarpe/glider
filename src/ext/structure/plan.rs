@@ -558,7 +558,7 @@ impl<'a> Planner<'a> {
                 heads.sort_unstable();
             }
             None => {
-                g.scan_nodes(None, 0, usize::MAX, &mut |id| {
+                g.scan_nodes_polled(None, 0, usize::MAX, &mut |id| {
                     heads.push(id);
                     true
                 });
@@ -727,7 +727,7 @@ fn scope_names(g: &Graph, identity: Vec<String>, part: &Option<HashSet<u64>>) ->
                     continue;
                 }
                 scope.push(id);
-                g.for_each_adj(id, Dir::Out, None, |a| scope.push(a.other));
+                g.for_each_adj_polled(id, Dir::Out, None, |a| scope.push(a.other));
             }
             scope.sort_unstable();
             scope.dedup();
@@ -748,7 +748,7 @@ fn node_order(g: &Graph, names: &Names, part: &Option<HashSet<u64>>) -> Result<V
             .collect(),
         None => {
             let mut v = Vec::new();
-            g.scan_nodes(None, 0, usize::MAX, &mut |id| {
+            g.scan_nodes_polled(None, 0, usize::MAX, &mut |id| {
                 v.push(id);
                 true
             });

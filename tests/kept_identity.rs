@@ -556,48 +556,111 @@ fn a_cursor_changed_in_any_character_is_refused() {
     assert_eq!(e3.fresh, Some(Freshness::Stale));
 }
 
-/// A statement that fails while it runs, inside a transaction that has
-/// written, takes the transaction's writes with it; an answer with a slice
-/// read in that transaction stays stale, and one whose slices all read the
-/// committed state stays fresh.
+/// A statement that writes and is then stopped by its budget: a failure
+/// at run time after writing, which spends a block it runs in.
+const WRITE: &str = "CALL pagerank(write: 'rank')";
+
+/// The fewest steps [`WRITE`] needs on `g` outside a block.
+fn needed(g: &mut Graph) -> u64 {
+    let (mut lo, mut hi) = (0u64, 1u64 << 30);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if query::execute_capped(g, WRITE, &[], steps(mid)).is_ok() {
+            q(g, "MATCH (n) REMOVE n.rank");
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// Inside the open block, run [`WRITE`] with less and less budget until a
+/// run fails after writing: the block is then spent. (A run stopped before
+/// it wrote leaves the block open and as it was.)
+fn fail_after_writing(g: &mut Graph, needed: u64) {
+    for b in (1..needed).rev() {
+        let r = query::execute_capped(g, WRITE, &[], steps(b));
+        if g.spent().is_some() {
+            let e = r.err().expect("a spent block comes from a failure");
+            assert!(e.to_string().contains("matching steps"), "{e}");
+            return;
+        }
+        assert!(r.is_err(), "the write finished inside the block");
+    }
+    panic!("no budget stopped the write after it had written");
+}
+
+fn steps(n: u64) -> query::QueryLimits {
+    query::QueryLimits {
+        max_steps: Some(n),
+        max_rows: 100_000,
+        ..Default::default()
+    }
+}
+
+/// Under the block rule (a statement that fails after writing inside a
+/// block spends it: everything in it is gone and COMMIT says so), an
+/// answer with a slice read in that block stays stale, and one whose
+/// slices all read the committed state, with a spent block between them,
+/// stays fresh. A statement that fails without writing leaves the block
+/// open and its state as it was, so slices on either side of it inside the
+/// block are of one state.
 #[test]
-fn a_statement_failing_inside_a_transaction_leaves_the_answer_true() {
+fn a_statement_failing_inside_a_block_leaves_the_answer_true() {
     for call in CALLS {
         let mut g = Graph::memory();
-        plant(&mut g, 8);
-        // A slice read inside the transaction, then a failure in it.
+        plant(&mut g, 40);
+        let need = needed(&mut g);
+        let spend = |g: &mut Graph| {
+            fail_after_writing(g, need);
+            assert!(g.spent().is_some(), "the block is spent");
+            let c = query::execute(g, "COMMIT")
+                .err()
+                .expect("COMMIT of a spent block fails");
+            assert!(c.to_string().contains("nothing was committed"), "{c}");
+            assert_eq!(g.log_end(), g.revision(), "nothing of the block is left");
+        };
+        // A slice read inside the block, then a failure after writing.
         let (_, e1) = slice(&mut g, call, None);
         q(&mut g, "BEGIN");
         q(&mut g, "MATCH (s:S) WHERE s.i = 0 SET s.v = 7");
         let (_, e2) = slice(&mut g, call, e1.next.as_ref());
         assert_eq!(e2.fresh, Some(Freshness::Stale), "{call}");
-        // Fails while running (the colouring named is not kept), not when
-        // parsed.
-        assert!(query::execute(&mut g, "CALL structure.read(name: 'nothing_kept_here')").is_err());
-        let _ = query::execute(&mut g, "ROLLBACK");
+        spend(&mut g);
         let (_, last) = rest(&mut g, call, e2.next.clone(), e2);
         assert_eq!(
             last.fresh,
             Some(Freshness::Stale),
-            "{call}: after the failure"
+            "{call}: after the spent block"
         );
-        // Every slice on the committed state, a failure between them.
+        // Every slice on the committed state, a spent block between them.
         let (_, e1) = slice(&mut g, call, None);
         q(&mut g, "BEGIN");
         q(&mut g, "MATCH (s:S) WHERE s.i = 0 SET s.v = 8");
-        assert!(query::execute(&mut g, "CALL structure.read(name: 'nothing_kept_here')").is_err());
-        let _ = query::execute(&mut g, "ROLLBACK");
-        assert_eq!(
-            g.log_end(),
-            g.revision(),
-            "the failure took the writes with it"
-        );
+        spend(&mut g);
         let (_, last) = rest(&mut g, call, e1.next.clone(), e1);
         assert_eq!(
             last.fresh,
             Some(Freshness::Fresh),
             "{call}: committed state throughout"
         );
+        // Inside one block, a failure that wrote nothing between slices.
+        q(&mut g, "BEGIN");
+        q(&mut g, "MATCH (s:S) WHERE s.i = 0 SET s.v = 9");
+        let (_, e1) = slice(&mut g, call, None);
+        assert!(query::execute(&mut g, "CALL structure.read(name: 'nothing_kept_here')").is_err());
+        assert!(
+            g.spent().is_none(),
+            "a failure that wrote nothing leaves the block open"
+        );
+        let (_, last) = rest(&mut g, call, e1.next.clone(), e1);
+        assert_eq!(
+            last.fresh,
+            Some(Freshness::Fresh),
+            "{call}: one state inside the block"
+        );
+        q(&mut g, "ROLLBACK");
     }
 }
 

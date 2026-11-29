@@ -72,8 +72,8 @@
 //! a slice of a colouring computed in the call bounds what it returns, not
 //! what it reads; a kept colouring is read in true slices.
 //!
-//! Every loop over nodes or edges passes through [`step`], the one place
-//! the statement budget (slice G2) is to be counted.
+//! Every loop over nodes or edges passes through [`step`], which counts it
+//! against the statement budget.
 
 mod notation;
 mod paths;
@@ -232,7 +232,7 @@ impl Extension for Structure {
             }
         }
         let _known = match &keeping {
-            Some(Some(k)) => Some(Known::set(k.at, k.fresh)),
+            Some(Some(k)) => Some(Known::set(g, k.at, k.fresh)),
             _ => None,
         };
         let memory = (g.algorithm_memory() / 2).max(64 << 10);
@@ -323,11 +323,13 @@ impl Extension for Structure {
     }
 }
 
-/// G2 (statement budgets): one statement step per node or edge looked at
-/// goes here, the only place this extension's loops count.
+/// One statement step per node or edge looked at ([`crate::meter`]): the
+/// only place this extension's loops count, but for the scans of one
+/// node's edges, which count each edge as they go so that a hub's stops
+/// with the statement.
 #[inline]
-fn step(_n: u64) -> Result<()> {
-    Ok(())
+fn step(n: u64) -> Result<()> {
+    crate::meter::steps(n)
 }
 
 // ------------------------------------------------------------- the hash
@@ -957,22 +959,28 @@ fn compute(g: &Graph, ca: &ColorArgs) -> Result<Colouring> {
             let id = ids.get(v);
             let mut sum = 0u128;
             let mut edges = 0u64;
+            let mut tally = crate::meter::Tally::new();
             for &(tag, d) in sides(ca.dir) {
-                g.for_each_adj(id, d, None, |a| {
+                g.for_each_adj_while(id, d, None, |a| {
+                    if tally.spent(1) {
+                        return false;
+                    }
                     let Some(Some(th)) = types.get(a.etype as usize) else {
-                        return;
+                        return true;
                     };
                     let Some(p) = index_of(&mut ids, len, a.other) else {
-                        return;
+                        return true;
                     };
                     elem[0] = tag;
                     elem[1..17].copy_from_slice(&th.to_be_bytes());
                     elem[17..].copy_from_slice(&colour_bytes(cur.get(p)));
                     sum = sum.wrapping_add(sip128(&elem));
                     edges += 1;
+                    true
                 });
             }
-            step(1 + edges)?;
+            tally.flush();
+            step(1)?;
             node[0] = b'r';
             node[1..17].copy_from_slice(&colour_bytes(cur.get(v)));
             node[17..25].copy_from_slice(&edges.to_be_bytes());
@@ -1262,10 +1270,8 @@ fn at_chain_end(g: &Graph, end: u64) -> bool {
 fn is_fresh(g: &Graph, at: u64) -> bool {
     // Worked out once a call: the dispatcher's answer for the record the
     // call reads, which the procedure asks again.
-    if let Some((known, fresh)) = KNOWN.with(|k| k.get()) {
-        if known == at {
-            return fresh;
-        }
+    if let Some(fresh) = Known::get(g, at) {
+        return fresh;
     }
     // A position past the database's: positions went back (a copy of a
     // later state); what was kept then cannot describe this graph.
@@ -1284,25 +1290,49 @@ fn is_fresh(g: &Graph, at: u64) -> bool {
     }
 }
 
+/// What the dispatcher worked out: for the database at this address, in
+/// the state with this end of log and this pending digest, the record kept
+/// at this position is (or is not) fresh.
+type Answer = (usize, u64, u64, u64, bool);
+
 thread_local! {
     /// The freshness the dispatcher worked out for the kept record a call
-    /// reads: (its position, fresh), for the length of the call.
-    static KNOWN: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// reads, for the length of the call. Keyed by the database and its
+    /// state as well as the position, so that nothing else asks it: not a
+    /// statement on another database on this thread, and not one on this
+    /// database once anything has been written.
+    static KNOWN: std::cell::Cell<Option<Answer>> = const { std::cell::Cell::new(None) };
 }
 
-/// Holds [`KNOWN`] for one call, and clears it however the call ends.
-struct Known;
+/// Holds [`KNOWN`] for one call, and puts back what was there before
+/// however the call ends (a return, an error, a budget stop, a panic).
+struct Known {
+    prev: Option<Answer>,
+}
 
 impl Known {
-    fn set(at: u64, fresh: bool) -> Known {
-        KNOWN.with(|k| k.set(Some((at, fresh))));
-        Known
+    fn key(g: &Graph) -> (usize, u64, u64) {
+        (g as *const Graph as usize, g.log_end(), g.pending_digest())
+    }
+
+    fn set(g: &Graph, at: u64, fresh: bool) -> Known {
+        let (db, end, pending) = Known::key(g);
+        let prev = KNOWN.with(|k| k.replace(Some((db, end, pending, at, fresh))));
+        Known { prev }
+    }
+
+    fn get(g: &Graph, at: u64) -> Option<bool> {
+        let (db, end, pending) = Known::key(g);
+        KNOWN
+            .with(|k| k.get())
+            .filter(|&(d, e, p, a, _)| (d, e, p, a) == (db, end, pending, at))
+            .map(|(.., fresh)| fresh)
     }
 }
 
 impl Drop for Known {
     fn drop(&mut self) {
-        KNOWN.with(|k| k.set(None));
+        KNOWN.with(|k| k.set(self.prev));
     }
 }
 
@@ -1661,32 +1691,44 @@ impl Neighbours<'_> {
         let mut sum = 0u128;
         let mut n = 0u64;
         let mut e = [0u8; 13];
+        let mut tally = crate::meter::Tally::new();
         for &(tag, d) in sides(self.dir) {
-            g.for_each_adj(id, d, None, |a| {
+            g.for_each_adj_while(id, d, None, |a| {
+                if tally.spent(1) {
+                    return false;
+                }
                 if !matches!(self.types.get(a.etype as usize), Some(Some(_))) {
-                    return;
+                    return true;
                 }
                 e[0] = tag;
                 e[1..5].copy_from_slice(&a.etype.to_be_bytes());
                 e[5..].copy_from_slice(&a.other.to_be_bytes());
                 sum = sum.wrapping_add(sip128(&e));
                 n += 1;
+                true
             });
         }
+        tally.flush();
         (sum, n)
     }
 
     /// The same multiset, sorted, in full.
     fn list(&self, g: &Graph, id: u64) -> Vec<(u8, u32, u64)> {
         let mut v = Vec::new();
+        let mut tally = crate::meter::Tally::new();
         for &(tag, d) in sides(self.dir) {
-            g.for_each_adj(id, d, None, |a| {
+            g.for_each_adj_while(id, d, None, |a| {
+                if tally.spent(1) {
+                    return false;
+                }
                 if matches!(self.types.get(a.etype as usize), Some(Some(_))) {
                     v.push((tag, a.etype, a.other));
                 }
+                true
             });
         }
-        v.sort_unstable();
+        tally.flush();
+        crate::meter::sort(&mut v);
         v
     }
 }
@@ -1900,7 +1942,7 @@ fn by_neighbours(
             return Ok(());
         }
         let (sum, n) = nb.hash(g, id);
-        step(1 + n)?;
+        step(1)?;
         let mut k = sip128(&own).to_be_bytes().to_vec();
         k.extend_from_slice(&sum.to_be_bytes());
         k.extend_from_slice(&n.to_be_bytes());
@@ -2217,6 +2259,45 @@ mod tests {
         for v in 0..free.len {
             assert_eq!(free.colors.get(v), tight.colors.get(v));
         }
+    }
+
+    #[test]
+    fn the_known_freshness_is_for_one_database_one_state_and_one_call() {
+        let mut a = Graph::memory();
+        let b = Graph::memory();
+        {
+            let _outer = Known::set(&a, 7, true);
+            assert_eq!(Known::get(&a, 7), Some(true));
+            assert_eq!(Known::get(&a, 8), None, "another record");
+            assert_eq!(Known::get(&b, 7), None, "another database on this thread");
+            {
+                // a call inside the call, on the other database
+                let _inner = Known::set(&b, 7, false);
+                assert_eq!(Known::get(&b, 7), Some(false));
+                assert_eq!(Known::get(&a, 7), None);
+            }
+            assert_eq!(Known::get(&a, 7), Some(true), "the outer answer is back");
+            // once anything is written, the answer is not this state's
+            a.add_node(&["X".to_string()], vec![]).unwrap();
+            assert_eq!(Known::get(&a, 7), None);
+        }
+        assert!(KNOWN.with(|k| k.get()).is_none(), "nothing is left set");
+        // a call that ends with an error (a budget stop) leaves nothing set
+        fn stopped(b: &Graph) -> Result<()> {
+            let _k = Known::set(b, 3, true);
+            Err(Error::Msg("statement stopped".into()))
+        }
+        let r = stopped(&b);
+        assert!(r.is_err());
+        assert!(KNOWN.with(|k| k.get()).is_none());
+        // nor does a panic
+        let caught = std::panic::catch_unwind(|| {
+            let g = Graph::memory();
+            let _k = Known::set(&g, 3, true);
+            panic!("unwound");
+        });
+        assert!(caught.is_err());
+        assert!(KNOWN.with(|k| k.get()).is_none());
     }
 
     #[test]

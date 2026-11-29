@@ -107,14 +107,14 @@ fn patterns(g: &Graph, h: &Hier, a: &Args) -> Result<QueryResult> {
     let mut level = super::sorter(g, "structure-paths")?;
     let mut starts = 0u64;
     let mut failed: Option<Error> = None;
-    g.scan_nodes(None, 0, usize::MAX, &mut |id| {
+    g.scan_nodes_polled(None, 0, usize::MAX, &mut |id| {
         if let Err(e) = step(1) {
             failed = Some(e);
             return false;
         }
         let start = if h.labels.is_empty() {
             let mut reached = false;
-            g.for_each_adj(id, back(h.dir), None, |e| {
+            g.for_each_adj_polled(id, back(h.dir), None, |e| {
                 reached |= h.followed(e.etype) && e.other != id;
             });
             !reached
@@ -169,7 +169,7 @@ fn patterns(g: &Graph, h: &Hier, a: &Args) -> Result<QueryResult> {
                 e.ends += 1;
                 if depth < hops {
                     let mut out: Vec<(u32, u64)> = Vec::new();
-                    g.for_each_adj(id, h.dir, None, |e| {
+                    g.for_each_adj_polled(id, h.dir, None, |e| {
                         if h.followed(e.etype) {
                             out.push((e.etype, e.other));
                         }
@@ -419,7 +419,7 @@ fn chains(g: &Graph, h: &Hier, a: &Args) -> Result<QueryResult> {
     let mut rows = Vec::new();
     let mut more = false;
     let mut failed: Option<Error> = None;
-    g.scan_nodes(None, after.saturating_add(1), usize::MAX, &mut |id| {
+    g.scan_nodes_polled(None, after.saturating_add(1), usize::MAX, &mut |id| {
         if rows.len() == limit {
             more = true;
             return false;
