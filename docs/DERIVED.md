@@ -2473,6 +2473,14 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   | remembered stops and record sizes (the process memo) | graph object number (never reused in a process), space name, arguments' digest | decide only a budget (a refusal or an earlier end of a piece), never what a run writes; forgotten with the graph object, when the run finishes (steps), at any answer and at the refusal (time) |
   | space number and creation | `vector`'s committed count, and the log position the space was made at | both handed out again by a rollback of the transaction that made the space, but everything naming them is written in that transaction and goes with it, except the scratch, which is reached only through a token; a committed count is never handed out again in its lineage |
 
+  Where the build has no source of randomness (the wasm build has
+  none) the eight bytes are a fixed sequence for each instance, so a
+  token and a nonce are unique there only through the count kept in
+  the process: two instances given the same statements hand out the
+  same cursors. Nothing reaches such an instance from another one (it
+  cannot export or take an image), so no two runs can be confused by
+  it; a token or a nonce is an identity, never a result.
+
 - **Left out, as planned:** trained embeddings (`walks`, `graph2vec`),
   subtree counts (`wl`), networks trained by gradient descent, an
   approximate index, text models (the benchmark's stand-in text vector is
