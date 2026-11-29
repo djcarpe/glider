@@ -257,7 +257,7 @@ impl Names {
             }
             None => {
                 let mut failed = None;
-                g.scan_nodes(None, 0, usize::MAX, &mut |id| match push(id, &mut s) {
+                g.scan_nodes_polled(None, 0, usize::MAX, &mut |id| match push(id, &mut s) {
                     Ok(()) => true,
                     Err(e) => {
                         failed = Some(e);
@@ -427,7 +427,7 @@ pub fn edge_lines(from: &str, mut edges: Vec<EdgeText>, out: &mut String) {
 /// `omit`.
 pub fn out_edges(g: &Graph, names: &Names, id: u64, omit: &dyn Fn(u64) -> bool) -> Vec<EdgeText> {
     let mut adj = Vec::new();
-    g.for_each_adj(id, crate::graph::Dir::Out, None, |a| adj.push(a));
+    g.for_each_adj_polled(id, crate::graph::Dir::Out, None, |a| adj.push(a));
     let mut out = Vec::with_capacity(adj.len());
     for a in adj {
         if omit(a.edge) {
