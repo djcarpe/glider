@@ -2430,7 +2430,8 @@ fn quotient(run: &mut Run) -> Result<(), String> {
         .map(|r| (num(&r[0]) as u64, r[1].to_string()))
         .collect();
     // Station classes by colour: members.
-    let mut station_class: std::collections::HashMap<String, (i64, String)> = Default::default();
+    let mut station_class: std::collections::HashMap<String, (i64, String, String)> =
+        Default::default();
     let mut station_classes = 0u64;
     let (mut nodes, mut edges) = (0i64, 0i64);
     for r in &rows {
@@ -2438,7 +2439,10 @@ fn quotient(run: &mut Run) -> Result<(), String> {
             nodes += num(&r[6]);
             if r[4] == Value::Bool(true) {
                 station_classes += 1;
-                station_class.insert(r[5].to_string(), (num(&r[6]), r[13].to_string()));
+                station_class.insert(
+                    r[5].to_string(),
+                    (num(&r[6]), r[13].to_string(), r[2].to_string()),
+                );
             }
         } else {
             edges += num(&r[7]);
@@ -2543,15 +2547,15 @@ fn quotient(run: &mut Run) -> Result<(), String> {
             .s("left_out", &cell(&r, q, "left_out").to_string()),
     );
     // Expanding the largest station class and the largest edge row.
-    let big = station_class
+    let (big, big_id) = station_class
         .values()
         .max_by_key(|c| c.0)
-        .map(|c| c.1.clone())
+        .map(|c| (c.1.clone(), c.2.clone()))
         .ok_or("no station class")?;
     let (members, ms, calls) = all_slices(run, "structure.expand", &format!("of: '{big}'"))?;
     let erow = rows
         .iter()
-        .find(|r| r[0] == Value::Text("edge".into()))
+        .find(|r| r[0] == Value::Text("edge".into()) && r[8].to_string() == big_id)
         .map(|r| (r[13].to_string(), num(&r[7])))
         .ok_or("no edge row")?;
     let (got, ems, ecalls) = all_slices(run, "structure.expand", &format!("of: '{}'", erow.0))?;
