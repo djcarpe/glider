@@ -859,6 +859,57 @@ pub fn newest_open(g: &Graph, since: u64, kinds: &[Kind]) -> Option<u64> {
     ok.then_some(newest)
 }
 
+/// Whether the journal can answer, as the open transaction sees it, for a
+/// position recorded inside the database (which may be the open
+/// transaction's own): `since` at or above its floor in that view and not
+/// past the log's end. For judging, like [`changed_any`]; it hands out no
+/// position.
+pub fn answers_open(g: &Graph, since: u64) -> bool {
+    refusal(g, since, View::Open).is_none()
+}
+
+/// The entries of `kinds` changed after position `since`, as the open
+/// transaction sees it (its own pending changes listed), by kind then id,
+/// after `after`, at most `limit`, and whether more follow; None when the
+/// journal cannot answer for `since` in that view or an entry does not
+/// decode or lies past the log's end. For rebuilding what was derived at a
+/// position recorded inside the database (`embed`'s updates): it hands out
+/// no position, only ids.
+pub fn since_open(
+    g: &Graph,
+    since: u64,
+    kinds: &[Kind],
+    after: Option<(Kind, u64)>,
+    limit: usize,
+) -> Option<(Vec<Entry>, bool)> {
+    if refusal(g, since, View::Open).is_some() {
+        return None;
+    }
+    let now = g.log_end();
+    let start = after.map(|(k, id)| entry_key(k, id));
+    let mut out = Vec::new();
+    let (mut more, mut bad) = (false, false);
+    let mut looked = 0u64;
+    walk_in(g, View::Open, kinds, start.as_deref(), &mut |_, e| {
+        looked += 1;
+        let Some(e) = e.filter(|e| e.revision <= now) else {
+            bad = true;
+            return false;
+        };
+        if e.revision <= since {
+            return true;
+        }
+        if out.len() == limit {
+            more = true;
+            return false;
+        }
+        out.push(e);
+        true
+    });
+    step(looked).ok()?;
+    (!bad).then_some((out, more))
+}
+
 /// Whether anything of `kind` changed after position `since`, as the open
 /// transaction sees it; None when the journal is not installed or cannot
 /// answer for `since`. Scans the entries of the kind until it finds one.

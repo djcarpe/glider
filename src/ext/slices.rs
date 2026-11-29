@@ -65,18 +65,27 @@ pub enum Reason {
     /// `fresh: "require"` was asked and the kept record (or the vector
     /// space) is not known to be fresh; the end row's `fresh` says which.
     Stale,
-    /// A cursor into a kept record continues a keeping that is gone: the
-    /// record was kept again or dropped since the answer's first slice.
+    /// What the cursor continues is gone: a kept record kept again or
+    /// dropped since the answer's first slice, or an `embed` run that
+    /// cannot be carried on (another run replaced it or it ended, the graph
+    /// or its sources changed since its last call, its last call failed
+    /// after writing beside the database, or its working state is not this
+    /// database object's). Either way: ask again without `after:`.
     Replaced,
     /// The kept record was kept by an earlier version that does not record
     /// what it holds, so no slice of it can be told to come from the same
     /// keeping as the one before: its answer is given only whole, and this
     /// one does not fit in one slice. Keep it again.
     KeepAgain,
+    /// The answer's rows are in an order worked out from the graph at each
+    /// call, its cursor names a place in that order, and the graph has
+    /// changed since the answer's first slice: where the cursor stopped
+    /// cannot be found in the order now. Ask again from the start.
+    Moved,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 11] = [
+    pub const ALL: [Reason; 12] = [
         Reason::NotInstalled,
         Reason::Installed,
         Reason::Released,
@@ -88,6 +97,7 @@ impl Reason {
         Reason::Stale,
         Reason::Replaced,
         Reason::KeepAgain,
+        Reason::Moved,
     ];
 
     pub fn name(self) -> &'static str {
@@ -103,6 +113,7 @@ impl Reason {
             Reason::Stale => "stale",
             Reason::Replaced => "replaced",
             Reason::KeepAgain => "keep_again",
+            Reason::Moved => "moved",
         }
     }
 
@@ -439,6 +450,10 @@ pub struct Start {
     pub stale: bool,
     pub state: u64,
     pub revision: u64,
+    /// For an answer about a kept record whose rows are in an order worked
+    /// out from the graph, once the record was stale: the state the graph
+    /// was in ([`Now`]'s digest), which a continuation must find again.
+    pub graph: Option<u64>,
 }
 
 /// The cursor a call hands out for its next slice: the position `next`
@@ -447,7 +462,9 @@ pub struct Start {
 /// `<position>@<question>-<mode><state>-<revision>-<check>`, a whole
 /// number position written `#<n>`, digests as 16 hex digits, the mode `k`
 /// (a keeping) or `f` (a state), in capitals once the answer has been
-/// stale, and `check` a digest of everything before it.
+/// stale, and `check` a digest of everything before it. A capital `K` of
+/// an answer whose order is worked out from the graph is followed, after
+/// the revision, by `.` and the graph's state digest.
 pub fn seal(procedure: &str, a: &Args, next: &Value, to: &Start) -> Value {
     let pos = match next {
         Value::Int(n) => format!("#{n}"),
@@ -466,6 +483,10 @@ pub fn seal(procedure: &str, a: &Args, next: &Value, to: &Start) -> Value {
         to.state,
         to.revision
     );
+    let body = match to.graph {
+        Some(g) => format!("{body}.{g:016x}"),
+        None => body,
+    };
     let check = fnv(body.bytes());
     Value::Text(format!("{body}-{check:016x}"))
 }
@@ -509,7 +530,12 @@ fn parse_cursor(t: &str) -> Option<(&str, u64, Start)> {
         _ => return None,
     };
     let state = hex16(s.get(1..)?)?;
-    let revision = parts.next()?;
+    let last = parts.next()?;
+    let (revision, graph) = match last.split_once('.') {
+        Some((r, g)) if kept && stale => (r, Some(hex16(g)?)),
+        Some(_) => return None,
+        None => (last, None),
+    };
     if revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -521,6 +547,7 @@ fn parse_cursor(t: &str) -> Option<(&str, u64, Start)> {
             stale,
             state,
             revision: revision.parse().ok()?,
+            graph,
         },
     ))
 }
@@ -582,6 +609,22 @@ pub fn unseal(procedure: &str, a: &Args) -> crate::graph::Result<(Args, Option<S
 /// it has (its slices may then describe two states: ask again from the
 /// start for one).
 pub fn close(r: &mut QueryResult, procedure: &str, a: &Args, start: Option<Start>, now: Now) {
+    close_ordered(r, procedure, a, start, now, false)
+}
+
+/// [`close`] for an answer whose rows are in an order worked out from the
+/// graph at each call (`ordered`): a cursor about a kept record that has
+/// been stale then also carries the graph's state, so that a continuation
+/// can tell whether the order it stopped in is still the order (it is
+/// [`Reason::Moved`] otherwise; see [`moved`]).
+pub fn close_ordered(
+    r: &mut QueryResult,
+    procedure: &str,
+    a: &Args,
+    start: Option<Start>,
+    now: Now,
+    ordered: bool,
+) {
     let Some(mut end) = end_of(r) else { return };
     if !end.answered() {
         return;
@@ -595,11 +638,13 @@ pub fn close(r: &mut QueryResult, procedure: &str, a: &Args, start: Option<Start
             if was_stale && start.is_some_and(|s| s.kept) {
                 end.fresh = Some(Freshness::Stale);
             }
+            let stale = end.fresh != Some(Freshness::Fresh);
             Start {
                 kept: true,
-                stale: end.fresh != Some(Freshness::Fresh),
+                stale,
                 state: hex16(k).unwrap_or(0),
                 revision: end.revision.unwrap_or(0),
+                graph: (ordered && stale).then(|| start.and_then(|s| s.graph).unwrap_or(now.state)),
             }
         }
         None => {
@@ -610,6 +655,7 @@ pub fn close(r: &mut QueryResult, procedure: &str, a: &Args, start: Option<Start
                     stale: false,
                     state: now.state,
                     revision: now.revision,
+                    graph: None,
                 },
             };
             let stale = first.stale || first.state != now.state;
@@ -641,6 +687,26 @@ pub fn close(r: &mut QueryResult, procedure: &str, a: &Args, start: Option<Start
         end.next = Some(token);
     }
     set_end(r, &end);
+}
+
+/// Whether a continuation of an answer whose rows are in an order worked
+/// out from the graph at each call would read another order than the
+/// slices before it: the graph's state is not the one they read (for an
+/// answer not about a kept record, the state its first slice read; for
+/// one about a kept record, the state the cursor carries once the record
+/// was stale, or else a record that was fresh and is not now), or a slice
+/// before already read another one. Such a continuation is refused as
+/// [`Reason::Moved`]: a place in a list cannot be found again in another
+/// list.
+pub fn moved(start: &Start, now: Now, fresh_now: Option<bool>) -> bool {
+    if start.kept {
+        match start.graph {
+            Some(g) => g != now.state,
+            None => start.stale || fresh_now == Some(false),
+        }
+    } else {
+        start.stale || start.state != now.state
+    }
 }
 
 /// Replace a table's end row with `end`.
@@ -709,6 +775,7 @@ mod tests {
                     stale: false,
                     state: 7,
                     revision: 3,
+                    graph: None,
                 },
             ),
             (
@@ -718,6 +785,17 @@ mod tests {
                     stale: true,
                     state: u64::MAX,
                     revision: 0,
+                    graph: None,
+                },
+            ),
+            (
+                Value::Int(9),
+                Start {
+                    kept: true,
+                    stale: true,
+                    state: 5,
+                    revision: 2,
+                    graph: Some(0xabc),
                 },
             ),
         ] {

@@ -262,6 +262,9 @@ What is true now:
   | `vector`: whether a space is current (`search`, `similar`, `spaces`, `fresh: "require"`) | `yes`, `undetermined`, `unknown` and the revision recorded | the completeness record as the last commit left it (`ext_get_committed`); with writes pending never `yes`: `undetermined` from a committed record, `unknown` without one (changed: a record written in the open transaction said `yes`, a claim a rollback took back) |
   | `vector.complete` | records the space complete; reports it | records as before (the record goes with a rollback); reports a revision only when its count saw no pending write, otherwise says the claim is the open transaction's (changed) |
   | `vector.put` | "written ... at position P" in its message | unchanged: describes the write itself, which rolls back with it; not a revision to continue from |
+  | `changes::answers_open`, `since_open` (added for `embed`) | yes or no, and the ids changed after a position | the open view, like `changed_any`: they judge positions recorded inside the database (`embed`'s last finished run, a run's last call), list the open transaction's own pending changes, and hand out ids, never a position |
+  | `embed`: the base of an update (`d<space>`), a run's last call (in its scratch) | nothing handed out; compared with the journal | the open view: a run finished inside a block that rolls back leaves no base (its record goes with the block); an update inside an open transaction with pending writes recomputes what they reach (`positions_a_run_reads_follow_the_open_transaction_and_roll_back_with_it`) |
+  | `embed`: the end row's `next` | a cursor naming the run, sealed to its question | no position in it: the run's token and the question's digest |
 
 - **One shape for answers in slices, as data.** `changes.since`,
   `check.run` and every slice-taking procedure of `structure` (`colors`,
@@ -709,6 +712,90 @@ What is true now:
   order with nulls; `End::parse` requires all nine. Messages keep their
   wording, except that `expand`'s and a chain's may now end with the
   `; more:` clause every sliced message has.
+
+## Continuations over a changed graph (*built*, G20)
+
+*Built (G20). Shown by `tests/continuations.rs`; the contract is in
+`docs/EXTENSIONS.md`, "What a cursor is good for".*
+
+The review of the first language binding found `structure.templates`
+with `dictionary:` and `instances:` continuing, after the root its cursor
+stopped at stopped being an instance, with an empty slice and `complete:
+true` (24 of 29 instances lost; the end row said `fresh: "stale"`, and
+nothing said rows were missing). The cause was older than G19: a cursor
+that names a row by its place in a list worked out at each call, or by the
+node it was about, cannot be continued once that list is another.
+
+What is true now:
+
+- **A key carries on; a place in a computed list is refused.** Every
+  procedure that answers in slices from the graph as it is now was put in
+  one of two kinds. Those whose cursor names a key of the documented
+  order (`colors`, chains, `check.run`, `vector.stale`, `vector.spaces`,
+  `expand` of a template's roots, `changes.since`) continue with the rows
+  whose key comes after it, as they did. Those whose cursor is a place in
+  a list made at each call (`templates` in all its forms, `classes`,
+  `paths` of patterns, `plan`'s candidates, `expand` of a chain) are
+  refused, as data, with a new reason `moved`, once the graph is not the
+  one the slices before read: for an answer not about a kept record, the
+  state its first slice read (G19's digest of lineage, committed revision
+  and the open transaction's records) or a slice already stale; for one
+  about a kept dictionary or colouring, a record that was fresh and is not
+  now, or, once it was stale, a graph that is not the state the cursor
+  then carries (a `K` cursor of such an answer ends with `.` and that
+  digest). Decided: refusing rather than carrying the row's sort key in the
+  cursor, because a sort key changes the cursor's text, and so every
+  answer on an unchanged graph, which must stay byte for byte as it was;
+  and because an order worked out at each call (savings, sizes, member
+  order by identity values) can move every row, so a key of the old order
+  would still mix two lists. Within one transaction that writes nothing
+  between slices, or in one slice, these answers are whole.
+- **Every sliced procedure is of one kind** (after the merge with
+  `embed`): a key (`colors`, chains, `check.run`, `vector.stale`,
+  `vector.spaces`, `expand` of a template's roots, `changes.since`), a
+  place in a list made at each call (`templates`, `classes`, `paths` of
+  patterns, `plan`, `expand` of a chain: `moved`), or a run (`embed.fastrp`,
+  `propagate`, `pool`, `edges`: their answer is their own progress, and a
+  continuation after a change is refused as `replaced`, as `embed`
+  decided). `structure.read`, `classes` over a kept colouring and the
+  answers given a kept dictionary are sealed to their keeping as before,
+  and of the first or second kind by their order. `moved` and `replaced`
+  differ in what is gone: for `replaced`, the record or run the cursor
+  continues; for `moved`, nothing but the graph's order.
+- **A position that is gone.** `templates(instances: "<id>")` found its
+  place by looking for the root id among the instances, and an id that was
+  no longer one matched nothing: it now takes the root's place in member
+  order, whether or not it is an instance (a position a caller writes that
+  is not a node at all is refused as an error when instances are named by
+  identity, since where it falls cannot be told).
+- **The harness.** For every sliced procedure (20 forms, the four `embed`
+  runs included, which it expects refused as `replaced`), three slice
+  sizes and six changes after the first slice (delete the row it stopped
+  at, make it stop qualifying, make the row before it stop qualifying,
+  add one that sorts before it, add one that sorts after it, delete the
+  last), it continues to the end and compares with the whole answer asked
+  afresh on the changed graph: every row of it that sorts after the
+  anchor, by the documented order and the reference's own columns, is in
+  the slices that followed, none twice, and the last end row does not say
+  fresh; for the second kind it expects exactly the `moved` refusal, and
+  every change is checked to have written. Run against the code before
+  this slice, it found the defect in seven forms of five procedures:
+  `templates` (its list, `instances: "<id>"` with and without
+  `dictionary:`, and `instances: "*"`), `classes`, `paths` of patterns and
+  `plan`. Chain expansion is refused by design here; its rows have no key
+  the harness can place, so its earlier behaviour was not measured; and
+  `instances: "*", grouped: true` takes a second slice only past 100,000
+  roots, which this graph does not reach (it is of the refused kind by the
+  same check in the dispatcher).
+- **Messages and counts.** A count a message states ("30 instances of
+  template ...") is of the graph as that slice read it, and since a
+  continuation of these answers now reads the same graph or is refused,
+  it is the count of the answer's rows. Messages are otherwise unchanged.
+- **Nothing else changes.** On an unchanged graph every answer is byte
+  for byte what it was (`tests/slices_script.rs` and
+  `bench/wasm/slices-check.mjs` keep their pinned digest); the checks are
+  a few comparisons a call, no loop. G19's tests that wrote between slices
+  of `classes` and `templates` now expect `moved` there.
 
 ## Budgets for procedures (*built*, G2)
 
@@ -1994,21 +2081,21 @@ What is true now, and what this slice decided where the plan was open:
 - A vector never stands in for a node. A search returns ids and scores;
   what the node is comes from the graph.
 
-## `embed`: vectors from structure
+## `embed`: vectors from structure (fastrp, propagate, pool, edges *built*)
 
 Procedures that compute a space from the graph, with no model and no
 dependency, deterministic for a seed (D7):
 
 | procedure | what it computes | recomputes after a change |
 |---|---|---|
-| `embed.fastrp` | random projections averaged over neighbours, optionally starting from another space's vectors | the nodes within reach of the change, exactly |
-| `embed.propagate` | each node's vector blended with its neighbours' from an existing space, by edge type and distance: structure added to a text space, staying in that space | the nodes within reach, exactly |
+| `embed.fastrp` (*built*, G11) | random projections averaged over neighbours, optionally starting from another space's vectors | the nodes within reach of the change, exactly |
+| `embed.propagate` (*built*, G11) | each node's vector blended with its neighbours' from an existing space, by edge type and distance: structure added to a text space, staying in that space | the nodes within reach, exactly |
 | `embed.walks` | random walks and skip-gram training (DeepWalk; node2vec with `p` and `q`; edge types as tokens for typed graphs) | walks from the changed nodes with the rest held still; a full run when drift passes a threshold |
 | `embed.ppr` | a sketch of each node's personalised PageRank | the nodes within reach |
 | `embed.wl` | a hashed count of Weisfeiler-Lehman subtrees: for a node's surroundings, a set of nodes, a community, or the whole graph | the sets touched |
 | `embed.graph2vec` | a trained vector per set of nodes over those subtree counts | as `embed.walks` |
-| `embed.pool` | a vector for a set (surroundings, community, graph) from its members' vectors | the sets touched |
-| `embed.edges` | a vector per edge from its endpoints and its type | the edges touched |
+| `embed.pool` (*built*, G11) | a vector for a set (surroundings, community, graph) from its members' vectors | the sets touched |
+| `embed.edges` (*built*, G11) | a vector per edge from its endpoints and its type | the edges touched |
 
 Networks that are trained by gradient descent over the graph (GraphSAGE,
 graph attention) need automatic differentiation and are not built into an
@@ -2019,7 +2106,470 @@ untrained core of the mean-aggregating form.
 
 Which of these is worth using is a question for measurement, not for this
 note. The benchmark below decides, and its results are recorded in
-`docs/BENCHMARKS.md`.
+`bench/KNOWLEDGE.md` ("Embeddings").
+
+What is true now for `fastrp`, `propagate`, `pool` and `edges` (G11). The
+code is `src/ext/embed.rs` (the run, its state, the shared phases) and
+`src/ext/embed/` (`layered.rs` for `fastrp` and `propagate`, `pool.rs`,
+`edges.rs`); shown by `tests/embed.rs` and `bench/tests/mfg_embed.rs`;
+measured by `mfg-bench --only embed`; the user-facing description is in
+`docs/EXTENSIONS.md`.
+
+- **What each computes.** `fastrp` is FastRP (Chen et al. 2019): a very
+  sparse random start per node (+1 or -1 with probability 1/(2s) each),
+  drawn from the seed and the node's id, its `identity:` value or (an
+  addition, `start: "labels"`) its label names; mixed with another
+  space's vector with `from:` and `mix:`; scaled by degree^`normalization`;
+  `iterations` layers, each the sum over the followed edges of the layer
+  below at unit length; the vector the weighted sum of the layers (and
+  `self_weight` of the start) at unit length. `propagate` takes the
+  weighted mean (by `type_weights:`) over neighbours that have a vector,
+  hop by hop, and sums the hops with `weights:`, each hop at unit length
+  in a cosine or normalised source; it keeps the source's dimensions,
+  metric, model and model version. `pool` takes the mean of its members'
+  source vectors, for a node and its `radius:` neighbourhood
+  (`around:<id>`, or `around:<identity value>`), for a property value
+  (`<key>=<value>`) or for the graph (`graph`). `edges` combines the
+  endpoints' vectors (`mean`, `hadamard`, `difference`) and adds a random
+  unit vector per type. The space each writes records the algorithm, every
+  setting as canonical JSON (with the source space's name, definition and
+  creation), the code (`embed-fastrp/1`, ...), `follows: "edges"` for the
+  layered ones, and is never altered: other arguments under the same name
+  are refused, as `vector.create` refuses them.
+- **Decided here.** A node with no followed edges gets its start; a
+  propagated or pooled vector with nothing in reach, or an edge an
+  endpoint of which has none, has no vector (a cosine space cannot hold a
+  zero). Means forget multiplicity: a hub with two leaves and one with one
+  look alike two hops out under `start: "labels"`; that is the method,
+  and the test says so. The degree exponent is one of -1, -0.5, 0, 0.5, 1,
+  computed with a square root and a division, because a general power is
+  not correctly rounded on every target. With `from:`, `fastrp` keeps the
+  source's dimensions (no projection).
+- **The same bits (D7, point 2).** Every sum is a loop in a fixed order (a
+  node's adjacency: outgoing then incoming, by type then edge id), in
+  64-bit floats from +0.0; every iterate and partial sum is stored as
+  32-bit floats between layers in every kind of run, so a run in one
+  call, in pieces and an update compute the same function of the same
+  stored values. The vectors of every procedure on a fixed graph are
+  pinned by a checksum that passes on stable and on Rust 1.74
+  (`the_bytes_are_pinned_across_toolchains`), and both tiers give the
+  same bytes (`the_same_database_arguments_and_seed_give_the_same_bytes_on_both_tiers`).
+  With `identity:` (and with `start: "labels"`) the same data under other
+  ids, built in another order, gives vectors within 1e-6 an element and
+  the same five nearest neighbours of each node by code
+  (`with_identity_the_same_data_under_other_ids_gives_the_same_vectors_within_tolerance`):
+  the starts are the same and the sums differ only in order. On
+  WebAssembly: `bench/wasm/embed-check.mjs` runs the statements of
+  `tests/embed_fixture.cypher` (every procedure, a source space) in the
+  `wasm32-unknown-unknown` build under Node and prints a checksum of the
+  vectors read back as JSON; `the_fixture_statements_give_the_pinned_vectors_through_json`
+  pins the same checksum for native builds, and the two agreed. Nothing
+  here uses a function a target may round differently (only `+ - * /`,
+  `sqrt` and conversions).
+- **A run, in pieces (D6, point 4), and its cursor (G18's shape).** Every
+  procedure is a sequence of phases, each a walk in ascending order over
+  node ids, edge ids or records. A call's table is one row with the run's
+  totals (`space`, `procedure`, `mode`, `affected`, `recomputed`,
+  `written`, `removed`, `calls`, `why`), then the end row of
+  `src/ext/slices.rs`: `complete` says whether the run is done, `next` is
+  the cursor to carry it on. Where it stopped (phase, level, last id) and
+  how many records the call handled are in the message, which is not
+  contract. `limit:` caps the records one call handles; the same call with
+  `after:` set to `next` carries the run on. The cursor (`run:<token>`
+  sealed with `slices::seal`) names the run and the digest of every
+  argument but `after:` and `limit:`: continued with other arguments it is
+  refused as an error (misuse); passed to another database (a reopened
+  file, a replica, an image, a restore), after a node, edge or adjacency
+  changed or the source or target space was written by someone else, or
+  after another run replaced it, the call answers `answered: false` with
+  reason `replaced` and no other column: an
+  answer, which costs a block nothing, writes nothing, and says to call
+  again without `after:`. A call without `after:` starts the run again
+  (the previous run's scratch is removed); `restart:` is gone. One call
+  without a limit is the same walk without the stops, so the slices'
+  result is the whole run's, byte for byte
+  (`a_run_in_pieces_gives_exactly_what_one_call_gives`, every procedure in
+  slices of 1, 2, 7 and 50, following `next` from the data;
+  `between_pieces_other_statements_run_and_a_change_makes_the_run_start_again`).
+  Between two calls the run sees at once whether anything at all was
+  written since its last call ended (the log ends where it did, or one
+  commit marker later); if something was, the change journal (open view)
+  must say that no node, edge or adjacency changed. A run inside a block
+  rolls back with it. While a run is under way the target space's
+  completeness record is removed, so searches say `unknown`; a run never
+  records a space complete; `vector.complete` does, after.
+- **A run's working state is scratch, beside the database (review of
+  G11).** Everything a run needs between two records (the layered
+  procedures' iterates and weighted sums, one 32-bit row per node in four
+  slots, two by parity each so a redone call reads what the layer before
+  wrote; the sets an update works over, a byte per id; the keys a pool
+  wrote and touched; the run's own record with its phase, cursor and a
+  pool's partial sum) is kept in files of its own (`src/ext/embed/scratch.rs`):
+  `<db>-tmp/embed/run-<token>/` beside a database file, where the
+  engine's spill files go, or `glider-embed-<pid>/run-<token>/` in the
+  system temp directory for a graph in memory; where there is no
+  filesystem (WebAssembly) in memory, refused past `algorithm_memory()`.
+  Rows and sets are read and written through a page cache within half of
+  `algorithm_memory()`; a call's changes stay in the cache and are written
+  back when it ends (under a budget a call ends its piece before they
+  fill three quarters of it; one that must write back in the middle
+  marks its run busy first). None of it is logged, replicated,
+  checkpointed into the database file or moves the revision: a call that
+  writes no vector moves nothing (`a_runs_working_state_is_not_logged_and_lives_beside_the_database`),
+  and a full run grows the database and the log as putting the same
+  number of vectors with `vector::put` in one transaction does, within 5%
+  (`a_full_run_costs_the_database_what_putting_its_vectors_costs`; the log
+  carries the vectors once, about 1.02 times their bytes). A call marks
+  its run record busy before its scratch files change and clears it as
+  its last act, so a call that fails after they changed leaves its run
+  busy and the next call answers `replaced`; one that fails or is stopped
+  before (the usual case, below "Budgets") costs only itself (below, "After the independent
+  review"); a call rolled back after it ended leaves the log behind the
+  run's record, and the next call answers the same. The scratch is
+  removed when a run finishes, is refused, started again or cancelled,
+  and when its graph object is dropped; a new run removes leftovers
+  (under a database file every directory not live for this graph object
+  or not named by the database; in the system temp directory this
+  process's directories that are not live, and the runs of processes
+  Linux proves gone).
+- **Losing scratch loses only work.** The token of a run in progress is
+  live, in the process, for the graph object that started it
+  (`Graph::telemetry_id`). The database names the run (`r<space>`), so a
+  reopened file, a crash and recovery, a restore, an image or a replica
+  finds a run whose scratch is not its own, and the call says it must
+  start again (`after_a_crash_mid_run_the_run_says_it_must_start_again`:
+  a file database forgotten mid-run, the log replayed at open;
+  `a_replica_taken_mid_run_says_the_run_must_start_again`: a replica of
+  base and log and an image, both mid-run; the source carries on, and its
+  scratch is not touched by the copy's restart). A space is never left
+  part old and part new while saying it is done: its completeness record
+  is gone until `vector.complete` runs after a finished run.
+- **What stays in the keyspace, and why.** `r<space>`: the token of the
+  run in progress, written when a run starts and removed when it ends
+  (two small records a run, so that a copy of the database knows a run
+  was cut short); `p<space>`: what an unfinished run has written (whether
+  it is an update, from which base, a digest of its arguments, where the
+  target stood after its last write), rewritten by each call that wrote
+  and removed when a run finishes; `T<space><key>`: the groups and keys an
+  unfinished pool run touched, removed likewise; `d<space>`: the last finished run (the space's number
+  and creation and the position its result reflects), where updates
+  start from; `m`/`M`: for `pool` by property (and by radius with
+  `identity:`), which group each node was counted in and each group's
+  members, so that an update can take a moved node out of its old group
+  (about 40 bytes a member; nothing for the other procedures); and the
+  vectors themselves, in the `vector` keyspace. Nothing is written to the
+  graph (D1, point 6:
+  `nothing_is_written_but_vector_spaces_and_deleted_nodes_take_their_vectors`
+  compares the exported graph before and after every procedure, full and
+  update).
+- **After the independent review (G11-fix-2).**
+  - *A space derived from a space sees every change to it.* An update
+    reads the source's vectors put after its base (their metadata) and,
+    new, the vectors removed after it: `vector::delete` (by an
+    application, another extension or an embed run) leaves a tombstone
+    `x<space><target>` with the position, removed when the target gets a
+    vector again or its node or edge is deleted (whose removal the
+    journal records, so a hook's removal leaves none); `vector::removed_after`
+    lists them. An embed run's own removals go through `delete`
+    (`delete_seen` is gone), so a chain of spaces updated on a schedule is
+    exact at every link: `chains_of_spaces_updated_in_pieces_are_full_runs_after_every_round`
+    (twelve spaces, every procedure from a supplied space and from embed
+    spaces of every kind, three links deep, sixteen seeds, ten rounds of
+    edge, label, property, delete, source put and source removal changes,
+    updates in pieces of 1, 3, 11, 29 and whole, each compared with a full
+    run) and the reviewer's case,
+    `a_vector_an_upstream_update_removed_is_gone_downstream`. Without the
+    tombstones the harness fails.
+  - *No update from what a cut-short run left.* A full run removes
+    `d<space>` in its first call, so until a run finishes an update
+    refuses ("a full run that did not finish"), or runs whole under
+    `otherwise: 'full'`. An update's own writes are redone by the next
+    update from the same base, and what a pool update touched is kept as
+    `T<space><key>` until a run finishes, so an update cut short and
+    started again recomputes the groups and keys it had moved:
+    `an_update_never_works_from_what_a_cut_short_run_left` cuts every
+    procedure, full and update, after every piece, cancelled or
+    abandoned, and requires a full run's bytes or (after a full run only)
+    a refusal. Without the `T` records it fails.
+  - *A failed call is a cut-short run.* The suspicion was right: a call
+    that fails after crossing a layer has overwritten, in its page
+    cache's write-backs, the slot the layer it resumes from reads.
+    Now a call marks its run record busy in scratch before it writes
+    anything and clears it as its last act; a run found busy answers
+    `replaced`. `a_failed_write_anywhere_in_a_run_costs_only_work` fails
+    every single write of runs in pieces in turn (through
+    `embed::fail_write_after`, hidden, for tests; every write to scratch
+    and to the database passes through one `fail_point`), with one page
+    of cache a file so write-backs happen mid-call, and requires each
+    space to end as a full run's; with the busy check removed it fails.
+  - *Groups go by exact value* (decided at the second review: the
+    engine's integer-against-float equality past 2^53 rounds the integer
+    and is not transitive, so it cannot be the reference for a kept
+    artifact). A property value's group key is its JSON with a float that
+    holds a whole number an integer can hold written as that integer, any
+    other float as its shortest decimal, NaN as `NaN`: `1` and `1.0` share
+    a group, `1` and `'1'` do not, 9007199254740992 and
+    9007199254740992.0 share one and 9007199254740993 is apart from both
+    (`pool_groups_go_by_exact_value_at_the_edges`: both sides of 2^53, the
+    ends of the integer range, 2^60 against the integer its shortest
+    decimal prints, -0, NaN, infinity, nested lists; and
+    `pool_groups_are_the_engines_own_groups` against the engine's own
+    grouping wherever its equality is exact).
+  - *An interrupted update starts again as an update.* `p<space>` records
+    what an unfinished run wrote (update or not, its base, a digest of its
+    arguments, and the target's put and removal positions after its last
+    write); a new update accepts writes to the target past the base when
+    they are exactly that unfinished update's
+    (`an_interrupted_update_starts_again_as_an_update`, after a
+    `replaced` answer and after a cancel), and still refuses anything
+    else (`a_target_written_by_something_else_still_refuses_an_update`).
+  - *Scratch goes with its graph object* (`Graph`'s drop calls
+    `scratch::graph_dropped`), the process's directory with it when
+    empty. No process removes another's scratch (decided at the second
+    review: a sweep that took absence from `/proc` as proof removed a
+    live run's scratch from another pid namespace): what a killed process
+    left stays, and `docs/EXTENSIONS.md` says how large it gets and how an
+    application points scratch elsewhere and clears it
+    (`scratch_does_not_outlive_its_graph_or_its_process`: a child process
+    that aborts mid-run leaves its scratch, a later run does not touch
+    it, and a run in another pid namespace under `unshare -Urpf
+    --mount-proc` leaves this process's live run able to carry on; the
+    namespace part is skipped, saying so, where `unshare` is missing).
+  - *Tombstones only where they can be read, and counted.* Only spaces
+    of nodes keep tombstones, since only they can be a source; a node's
+    tombstone goes when it gets a vector again or is deleted, so a space
+    holds at most one a node of the graph. The space's `Stats` count them
+    (`tombstones` in `vector.spaces()`, their bytes in `bytes`), `check.run`
+    compares the count, and a put into a space without tombstones looks
+    nothing up for them
+    (`tombstones_exist_only_where_they_can_be_read_and_are_counted`, the
+    reviewer's churn over a radius and a property pool and a propagated
+    space; `tombstones_survive_an_image_a_replica_and_recovery`).
+    `vector.put` of 100,000 vectors of 64 dimensions, one call per 1,000,
+    pinned to one core, nine alternating runs, median ns a vector, against
+    the code before tombstones and a control of the head against itself:
+    a space of keys 2,786 before, 2,852 now, control 2,882; a space of
+    nodes 2,870 before, 2,870 now, control 2,733. The control moves up to
+    5%, so no difference shows above it.
+  - *A dropped space leaves nothing.* Every `embed` call first removes
+    what is kept for spaces that are gone (`d`, `p`, `r` by name, checked
+    against the space's number and creation; `m`, `M`, `T` by number,
+    found by skipping from one number to the next), and the extension's
+    `check` names them as `orphan` until then
+    (`a_dropped_space_leaves_nothing`, dropped, and dropped and made
+    again).
+  - *A call that fails before it writes costs nothing.* The busy mark is
+    written just before the call's first write to its scratch, so a bad
+    argument, a refusal or a failure at the call's first write leaves the
+    run as it was (`a_call_that_fails_before_writing_costs_nothing`). A
+    call can end its piece early, at the last record handled, the way
+    `limit:` does: `Cx::take` returns false, the phase saves its cursor,
+    the call flushes and returns `next`. A budget uses the same exit.
+  - *The reason.* `restart` is gone; a cursor that cannot be carried on is
+    `replaced`, the reason the slice beside this one adds for a cursor
+    whose keeping is gone: the caller does the same thing (ask again
+    without `after:`), so the two are one reason, whichever merges second
+    joins the descriptions.
+- **The first version** kept the working state in the keyspace. It was
+  transactional for no reason: a run logged about seven times its
+  vectors (2.09 GB for 311 MB of vectors at 1M), shipped them to
+  replicas, and the 1M database file grew from 0.66 GB to 8.3 GB over the
+  measurement. The review asked for the change above; its numbers are in
+  `bench/KNOWLEDGE.md`.
+- **Bringing a space up to date (point 3).** `update: true` starts from
+  the position the space's last finished run reflects (`d<space>`, kept
+  by the run's last call). For `fastrp` and `propagate` the reach set is
+  the nodes the journal names since then (kinds `node` and `adjacency`)
+  and the nodes whose source vector was put since (read from the source's
+  metadata, only when the source was put to since), widened `iterations`
+  (`hops`) times against the followed direction: a shortest path from a
+  node to a changed one runs over unchanged edges until it meets one, so
+  the old and the new graph agree on what is within reach. The layers are
+  then computed over that set widened `iterations - 1` times along the
+  followed direction, from the same per-node function, and the vectors
+  of the reach set written (those of changed nodes always, the others only
+  when their bits differ). `pool` recomputes the centres within `radius`
+  of a change, or the property groups a changed node left or joined (the
+  group each node was counted in is kept: `m<space><id>`, and each
+  group's members), or the whole graph's mean when any node changed.
+  `edges` recomputes the edges the journal names and the edges at nodes
+  whose source vector was put. Shown on random graphs with random changes
+  through every kind of write (statements, the API, `begin()` blocks,
+  batches, JSON Lines, `apply_op` with moved edges and deletes, source
+  vector puts, rolled-back blocks, index definitions, writes that change
+  nothing), for ten configurations of the four procedures, in slices of
+  1, 5, 37 and whole, against a full run into another space after every
+  round
+  (`an_update_gives_byte_for_byte_what_a_full_run_gives_after_random_changes`);
+  reaching one hop short, skipping source changes or forgetting a node's
+  old group each make it fail. On the manufacturing graph every update is
+  byte for byte the full run's at 10k and 100k nodes on both tiers.
+- **When the journal cannot answer**, the call says why and refuses, or
+  with `otherwise: "full"` makes a full run and says why in `why`
+  (`when_the_journal_cannot_answer_an_update_says_so_and_refuses_or_runs_whole`):
+  no finished run, the space made again, the journal not installed or its
+  floor past the last run (installed later, released, capped, `CLEAR`),
+  the target space written by something else, or a source vector removed
+  by `vector.delete`. For the last two the vector slice records, per
+  space, where it was last put to and where a vector was last removed
+  other than by a node's or edge's delete (`w<space>`,
+  `vector::touched`); a hook's removal is in the journal already
+  (`vector::delete_seen`). A run never leaves a space part old and part
+  new while saying it is done.
+- **Decided here: the base is the last finished run, not the completeness
+  record.** A key space (`pool`) is never fresh by `vector.complete`'s
+  count after anything changed, since the engine cannot tell what a key's
+  vector was made from; an update from the completeness record would then
+  never be possible for pools. The run's own record is exact for every
+  procedure.
+- **Every node change counts, and an edge counts at both ends.** The
+  journal does not say which property changed, so a node whose unrelated
+  property changed is recomputed (and, being named by the journal,
+  rewritten so that it is fresh again); nor does it keep a removed edge's
+  ends, so the adjacency entries of both ends are taken, whichever
+  direction is followed. Under `dir: "out"` an edge added into a catalogue
+  tool changes only its source's vector, but every user of the tool is
+  within reach and recomputed (measured below: 425,000 nodes for 100
+  such edges at 1M, of which 881 vectors changed). A downstream space
+  then sees the rewritten nodes as changed source vectors.
+- **Known limit: an update after a change at a hub costs a full run.**
+  After 100 edges to shared tools the nodes within reach are most of the
+  graph (425,029 of 1,023,660 at 1M) and an update costs a full run,
+  although only 881 vectors changed. Two remedies are follow-ups, not
+  built: the journal keeping a removed edge's ends (so that reach can
+  follow the direction a procedure follows), and recomputing a hop only
+  where the hop before actually changed (so that reach stops where the
+  bits stop changing).
+- **Known limit: `embed.propagate` is unproven.** Blending text vectors
+  with their neighbours' did not help the benchmark's questions with the
+  stand-in text vector and hurt from 100k nodes on, and the stand-in is
+  itself weaker than text search. Whether propagation helps is to be
+  settled with real text embeddings by the application's benchmark; until
+  then it is a procedure that works as specified and has not been shown
+  to be worth using.
+- **The vector slice's review (point 7).** `vector.confirm` refuses an id
+  given twice, before anything is written
+  (`confirm_refuses_an_id_given_twice`). Also added to `vector` for this
+  slice: `vector::create` (a definition made from Rust), `unmark`, `has`,
+  `metas_after` (a space's targets and revisions in slices), `touched`,
+  `delete_seen`, `hold`/`release`/`held` (a space a writer has not
+  finished, never fresh), `def_key_of`, and `Target::bytes`/`from_bytes`
+  made public.
+- **Budgets (G2).** Under a budget, a run in pieces completes, and a call
+  that runs out of budget costs at most its own work
+  (`tests/embed_budget.rs`).
+  - *Counting.* Every loop goes through `step(n)` (`meter::steps`): one
+    step a record (`Cx::take`), one a followed edge, counted as the
+    adjacency is walked (`Follow::each` over `for_each_adj_while` with a
+    `Tally`, so a hub stops where the budget does), one a vector put or
+    removed (`vector`). Keyspace scans and the scratch's set scans look at
+    the meter every 4,096 records or every page. With no budget `step`
+    is the meter's one thread-local decrement and `take` looks at nothing
+    more: the cost table's fastrp row is unchanged (bench/KNOWLEDGE.md).
+  - *Ending in time.* `meter::remaining()` (added to the budgets slice:
+    steps and milliseconds left, counting nothing) is read at each
+    record. A call ends its piece at the last record handled, as at
+    `limit:`, when the steps left are no more than the most one record of
+    this run has taken (its own steps, not the vectors it wrote) plus the
+    writes still pending; under a time budget, once half of the call's
+    time is gone or less than twice the longest record of this call is
+    left. Steps are exact and kept: the most a record takes is in the run
+    record, and, for a run whose stop came before its record could say so,
+    in the process (by graph object, space and arguments, forgotten when
+    the run finishes or the graph object goes: at most one entry for each
+    space of each live graph object). Time is never kept beyond the call
+    that measured it: it measures the machine as much as the record.
+  - *Too little for one record, by steps,* is refused before the record
+    starts: `the statement's step budget leaves N steps, and a record of
+    this run takes up to M ...: too little for one record; give max_steps
+    of more than ...` (and the same for a call that takes more before its
+    first record than the budget leaves). The first call of a run knows
+    nothing of a record's size: under too little it is stopped (the
+    budget's own error, as for any procedure), the stop teaches it, and
+    every later call under no more is refused. Under a step budget a run
+    is never stopped twice at the same place.
+  - *Too little, by time.* The first record of a call always starts; a
+    pause (a descheduled process, swapping) stops a call or ends its piece
+    early, and costs only that call. A call stopped by time before a
+    record finished, three times in a row at the same place (the same
+    cursor, or a run's first call), is followed by one refusal there under
+    no more time: `the statement's time budget was spent before a record
+    of this run finished, 3 times in a row at this place, with up to B ms
+    each: too little for one record; give max_millis of more than 2B`.
+    The count is forgotten at that refusal, at any answer for that space
+    and arguments, and with the graph object, so a fresh run, or the same
+    place later, is never refused for what an earlier run, call or space
+    measured. A run under a budget comfortably enough for its records
+    completes whatever pauses happen, unless three calls in a row at one
+    place are each paused past the budget
+    (`pauses_of_any_length_anywhere_never_stop_a_run_with_time_enough`,
+    `a_time_budget_too_small_is_said_within_a_few_calls_with_a_number`:
+    on `meter::test_clock`, a clock only tests move, with each record's
+    time set by `embed::on_record`, so neither depends on the machine).
+  - *A stop costs only its call.* A stop is an error, never an early end:
+    the statement rolls back what the call wrote to the database, and the
+    call's scratch changes were never written back (they stay in the page
+    cache, or a memory run's overlay, until the call's last act), so the
+    run carries on from the cursor the last call answered. The budget is
+    looked at once more after the last vector is written; nothing after
+    that look counts a step. A stop inside a larger statement after the
+    call has returned would roll back writes its scratch records; the
+    next call then answers `replaced` (as for any statement rolled back
+    after the call), costing the run, not the database.
+  - *Statements.* embed commits nothing on its own: its writes are
+    `ext_write` and `vector` writes inside the statement, its scratch is
+    not the database, and it runs no `BEGIN`, `COMMIT`, `COMPACT` or
+    importer, so nothing in it meets `refuse_in_block`.
+- **The end row (merged with the freshness slice).** An embed call is an
+  answer in slices about a kept record: the space it writes.
+  - `kept`: the keeping of the space's definition record, as
+    `vector.spaces` and `vector.search` name the space; the same in every
+    slice of a run, another once the space is dropped and made again.
+  - `revision`: the committed revision the call read.
+  - `fresh`: `stale` while the run is in progress (the space holds, where
+    the run has not reached, vectors from before it or none); `unknown`
+    when the run has finished, as `vector.search` says until
+    `vector.complete` records the space. Never `fresh`.
+  - `next`: `run:<token>.<call>`, sealed by `slices::seal` to the question
+    and the space's keeping, with the check digest: a cursor changed in
+    any character, cut short, spliced from two, or typed without its seal
+    is refused as malformed, never continued. One a later call of the
+    run has superseded answers `replaced`.
+  - A space a run is writing is *held* (`vector::hold`, a record `h` of
+    the space, written with the run's first call and removed with its
+    last): until the run finishes, no search, count or `vector.complete`
+    takes the space for fresh, however the run is cut short, cancelled or
+    left (`fresh: "require"` is refused as `stale`). Dropping the space
+    removes it.
+  - Tests: `tests/embed_end_row.rs`.
+- **Identities (D10).** What the extension makes or compares, and why no
+  rollback, crash and recovery, image, replica or second database at the
+  same address makes two different things look the same:
+
+  | identity | made of | why not |
+  |---|---|---|
+  | run token | process id, graph object number, a count in the process, 8 random bytes | live only in the process's map against the graph object that made it: a reopened, recovered, copied or replicated database, or another at the same address, is another object, and its call answers `replaced`; a rolled-back run's marker is gone with it, and a new run never gets the same token |
+  | the run's nonce | 8 random bytes and a count, written into the database's run marker by every call that writes, in its statement, and into the run record beside the database | a call rolled back after it returned leaves the marker with the previous nonce, so its record no longer matches and the next call answers `replaced`, whatever log positions the database reaches. **Fixed here:** before, "nothing written since" was the log position alone, which a rollback hands out again (`a_call_rolled_back_after_it_returned_is_never_carried_on`) |
+  | cursor | token, the call that gave it, the question's digest, the space's keeping, the revision, a check digest | the call number refuses a cursor a later call superseded (`an_older_cursor_of_a_run_is_refused_once_a_later_call_gave_another`); the keeping is the definition record's content (number, creation, arguments), and a definition made again identically after a rollback is still reached only through a token |
+  | last finished run (`d`) | space number, creation, the log position the run ended at | written in the statement of the run's last writes, so it exists only where they do; an update reads the change journal since its position, which answers only for its own lineage (otherwise a full run, or the refusal) |
+  | busy mark | the run record beside one graph object | never shared and never copied: a call of another object cannot open it |
+  | unfinished update (`p`), touched groups (`T`), pool membership (`m`, `M`) | space number, creation, arguments' digest, positions of `vector`'s last put and removal | written in the same statements as the vectors they describe, and compared with `vector`'s record of its last put and removal, written in the same statements: a rollback takes both |
+  | remembered stops and record sizes (the process memo) | graph object number (never reused in a process), space name, arguments' digest | decide only a budget (a refusal or an earlier end of a piece), never what a run writes; forgotten with the graph object, when the run finishes (steps), at any answer and at the refusal (time) |
+  | space number and creation | `vector`'s committed count, and the log position the space was made at | both handed out again by a rollback of the transaction that made the space, but everything naming them is written in that transaction and goes with it, except the scratch, which is reached only through a token; a committed count is never handed out again in its lineage |
+
+  Where the build has no source of randomness (the wasm build has
+  none) the eight bytes are a fixed sequence for each instance, so a
+  token and a nonce are unique there only through the count kept in
+  the process: two instances given the same statements hand out the
+  same cursors. Nothing reaches such an instance from another one (it
+  cannot export or take an image), so no two runs can be confused by
+  it; a token or a nonce is an identity, never a result.
+
+- **Left out, as planned:** trained embeddings (`walks`, `graph2vec`),
+  subtree counts (`wl`), networks trained by gradient descent, an
+  approximate index, text models (the benchmark's stand-in text vector is
+  in `bench/src/embed.rs`, not in the engine).
+- **On the manufacturing graph**: see `bench/KNOWLEDGE.md`, "Embeddings".
 
 ## `context`: what changes (scope, weighted and vector seeds, identity *built*, G15)
 
@@ -2290,7 +2840,7 @@ tests, and adds its section to `docs/EXTENSIONS.md` and its numbers to
 | G8 | `structure`: templates, path patterns, plan, expand (*built*) | G7 |
 | G9 | `structure`: quotient; `louvain`, `ppr`, `steiner` | G2 |
 | G10 | `vector`: spaces, storage, exact search, staleness (*built*) | G1, G5 |
-| G11 | `embed`: fastrp, propagate, pool, edges | G10 |
+| G11 | `embed`: fastrp, propagate, pool, edges (*built*) | G10 |
 | G12 | `embed`: wl, for nodes, sets and graphs | G7, G10 |
 | G13 | `embed`: walks, ppr, graph2vec | G10 |
 | G14 | the embedding comparison, written up | G11, G12, G13 |
@@ -2299,3 +2849,4 @@ tests, and adds its section to `docs/EXTENSIONS.md` and its numbers to
 | G17 | an approximate vector index, if G14 calls for one | G14 |
 | G18 | committed watermarks; one shape, as data, for answers in slices (*built*) | G5, G6, G8 |
 | G19 | what a caller acts on is data; cursors sealed to a keeping; `expand` in slices (*built*) | G18 |
+| G20 | a continuation never ends as complete when rows that should follow it exist (*built*) | G19 |
