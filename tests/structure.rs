@@ -57,6 +57,19 @@ fn own(mut r: QueryResult) -> QueryResult {
     r
 }
 
+/// The message of a question refused as data because the kept record is
+/// stale under `fresh: "require"` (docs/EXTENSIONS.md, "Answers in slices").
+fn refused(g: &mut Graph, src: &str) -> String {
+    let r = query::execute(g, src).unwrap_or_else(|e| panic!("{src}: {e}"));
+    let (_, end) = glider::ext::slices::split(&r).expect("an end row");
+    assert_eq!(
+        end.reason,
+        Some(glider::ext::slices::Reason::Stale),
+        "{src}"
+    );
+    r.message.unwrap()
+}
+
 fn err(g: &mut Graph, src: &str) -> String {
     match query::execute(g, src) {
         Ok(_) => panic!("{src}: expected an error"),
@@ -671,9 +684,9 @@ fn kept_colourings_behave(g: &mut Graph) {
     assert!(!fresh(g, "a"));
     let read = q(g, "CALL structure.read(name: 'a')");
     assert!(read.message.unwrap().contains("stale"));
-    let e = err(g, "CALL structure.read(name: 'a', fresh: 'require')");
+    let e = refused(g, "CALL structure.read(name: 'a', fresh: 'require')");
     assert!(e.contains("has changed since"), "{e}");
-    let e = err(
+    let e = refused(
         g,
         "CALL structure.classes(by: 'colors', colors: 'a', fresh: 'require')",
     );

@@ -581,10 +581,17 @@ struct Run {
     calls: u64,
     /// Why a full run was made when an update was asked for.
     why: String,
-    /// The most steps and milliseconds one record of this run has taken
-    /// under a budget, for later calls to end their pieces in time.
+    /// The most steps one record of this run has taken under a step
+    /// budget, for later calls to end their pieces in time (time is not
+    /// kept: it measures the machine as much as the record).
     max_steps: u64,
-    max_ms: u64,
+    /// The nonce the database's run marker held when this record was
+    /// written: a call that wrote anything writes a new one into the
+    /// marker, in its own statement, so a call rolled back after it
+    /// returned leaves the marker with another nonce than its record and
+    /// the next call answers `replaced` (D10: log positions alone are handed
+    /// out again by a rollback; a nonce is not).
+    nonce: u64,
     /// A call of this run is under way: set (in the run's scratch) before
     /// a call writes anything, cleared when it ends. Found set, the last
     /// call failed or was stopped, and what it left beside the database
@@ -596,7 +603,7 @@ struct Run {
     end: u64,
 }
 
-const RUN_VERSION: u8 = 4;
+const RUN_VERSION: u8 = 6;
 
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(&(b.len() as u32).to_be_bytes());
@@ -646,7 +653,7 @@ impl Run {
             self.calls,
             self.end,
             self.max_steps,
-            self.max_ms,
+            self.nonce,
         ] {
             out.extend_from_slice(&n.to_be_bytes());
         }
@@ -679,7 +686,7 @@ impl Run {
         run.calls = r.u64()?;
         run.end = r.u64()?;
         run.max_steps = r.u64()?;
-        run.max_ms = r.u64()?;
+        run.nonce = r.u64()?;
         run.config = String::from_utf8(r.bytes()?).ok()?;
         run.why = String::from_utf8(r.bytes()?).ok()?;
         run.cursor = r.bytes()?;
@@ -1063,9 +1070,10 @@ struct Cx {
 }
 
 /// What a call watches to end its piece before the statement's budget runs
-/// out: the most steps and time one record has taken (this run's, and
-/// what the process has seen of runs of the same space and arguments), and
-/// where the record under way started.
+/// out: the most steps one record of this run has taken (exact, so kept
+/// with the run), the longest one record of this call has taken (time is
+/// never kept beyond the call that measured it), and where the record
+/// under way started.
 #[derive(Clone, Debug, Default)]
 struct Budget {
     max_steps: u64,
@@ -1074,6 +1082,8 @@ struct Budget {
     /// started.
     at_steps: Option<u64>,
     at_flushed: u64,
+    /// Writes pending when the record under way started.
+    at_pending: u64,
     #[cfg(not(target_arch = "wasm32"))]
     at_time: Option<std::time::Instant>,
     /// Milliseconds and steps left when the call started.
@@ -1092,19 +1102,21 @@ impl Budget {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(t) = self.at_time {
-            self.max_ms = self.max_ms.max(t.elapsed().as_millis() as u64 + 1);
+            let ms = crate::meter::now().saturating_duration_since(t).as_millis() as u64;
+            self.max_ms = self.max_ms.max(ms + 1);
         }
     }
 }
 
-/// A call stopped by the budget, in the middle of a record or after its
-/// last: remember that a record may take all that was left when it
+/// A call stopped by its step budget, in the middle of a record or after
+/// its last: remember that a record may take all that was left when it
 /// started, so that the next call refuses a budget that cannot hold it
-/// rather than starting it again. Nothing beside the database has changed
-/// (scratch pages are written back only at the end of a call), and the
-/// statement rolls back what it wrote.
+/// rather than starting it again. Steps are exact; a stop by time teaches
+/// nothing here (see [`TimeStops`]). Nothing beside the database has
+/// changed (scratch pages are written back only at the end of a call), and
+/// the statement rolls back what it wrote.
 fn note_stop(cx: &Cx, cost_key: &(u64, String, u64)) {
-    if !crate::meter::stopped() {
+    if !crate::meter::stopped() || crate::meter::stopped_by_time() {
         return;
     }
     let Some(b) = &cx.budget else { return };
@@ -1114,28 +1126,103 @@ fn note_stop(cx: &Cx, cost_key: &(u64, String, u64)) {
         (0, _) | (_, None) => b
             .steps_at_start
             .map_or(b.max_steps, |a| a.saturating_add(1)),
-        (_, Some(a)) => a.saturating_add(1),
+        // It needed more than it had: the steps left, less the writes the
+        // next call adds to it again.
+        (_, Some(a)) => a.saturating_add(1).saturating_sub(b.at_pending),
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    let ms = b
-        .at_time
-        .map_or(b.max_ms, |t| t.elapsed().as_millis() as u64 + 1);
-    #[cfg(target_arch = "wasm32")]
-    let ms = b.max_ms;
     let mut c = costs().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = c.entry(cost_key.clone()).or_insert((0, 0, 0));
+    let entry = c.entry(cost_key.clone()).or_default();
     entry.0 = entry.0.max(steps).max(b.max_steps);
-    entry.1 = entry.1.max(ms).max(b.max_ms);
 }
 
-/// The most a record has taken, by graph object, space and arguments: kept
-/// in the process, so that a run started again after a budget stopped its
-/// first record knows to refuse a budget that cannot hold it.
-fn costs() -> &'static std::sync::Mutex<BTreeMap<(u64, String, u64), (u64, u64, u64)>> {
-    static COSTS: std::sync::OnceLock<
-        std::sync::Mutex<BTreeMap<(u64, String, u64), (u64, u64, u64)>>,
-    > = std::sync::OnceLock::new();
+/// The most steps a record has taken (and a call before its first
+/// record), by graph object, space and arguments, for runs that stopped
+/// under a step budget before their record beside the database could say
+/// so. Forgotten when the run finishes and when the graph object goes, so
+/// it holds at most one entry for each space of each live graph object.
+type CostKey = (u64, String, u64);
+
+fn costs() -> &'static std::sync::Mutex<BTreeMap<CostKey, (u64, u64)>> {
+    static COSTS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<CostKey, (u64, u64)>>> =
+        std::sync::OnceLock::new();
     COSTS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// Calls stopped by their time budget in a row at one place (the cursor
+/// they were given, or none for a run's first call), by graph object,
+/// space and arguments: after [`TIME_STOPS`] the next call at that place
+/// under no more time is refused once, with a number to act on, and the
+/// count starts again. Any call that ends in an answer forgets it, and so
+/// does the graph object going: a measurement of time is never kept as a
+/// verdict.
+#[derive(Clone, Debug, Default)]
+struct TimeStops {
+    place: String,
+    count: u32,
+    /// The most time any of them had when it started.
+    budget: u64,
+}
+
+/// Stops by time in a row at one place before a call there is refused.
+const TIME_STOPS: u32 = 3;
+
+fn time_stops() -> &'static std::sync::Mutex<BTreeMap<CostKey, TimeStops>> {
+    static STOPS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<CostKey, TimeStops>>> =
+        std::sync::OnceLock::new();
+    STOPS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// Forget what the process remembers of a graph object's runs.
+pub(crate) fn forget_graph(id: u64) {
+    costs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| k.0 != id);
+    time_stops()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| k.0 != id);
+}
+
+/// How many entries the process remembers for graph object `id`, for
+/// tests.
+#[doc(hidden)]
+pub fn remembered(id: u64) -> usize {
+    let c = costs().lock().unwrap_or_else(|e| e.into_inner());
+    let t = time_stops().lock().unwrap_or_else(|e| e.into_inner());
+    c.keys().filter(|k| k.0 == id).count() + t.keys().filter(|k| k.0 == id).count()
+}
+
+thread_local! {
+    static ON_RECORD: std::cell::RefCell<Option<Box<dyn FnMut(u64) -> u64>>> =
+        const { std::cell::RefCell::new(None) };
+    static RECORDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// For tests only: called with a count of the records this thread has
+/// started, as each starts; what it returns is how many milliseconds the
+/// record takes on the meter's test clock ([`crate::meter::test_clock`]).
+/// A pause is a record that takes long. None removes it.
+#[doc(hidden)]
+pub fn on_record(f: Option<Box<dyn FnMut(u64) -> u64>>) {
+    RECORDS.with(|c| c.set(0));
+    ON_RECORD.with(|h| *h.borrow_mut() = f);
+}
+
+fn record_started() {
+    ON_RECORD.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            let n = RECORDS.with(|c| {
+                let n = c.get();
+                c.set(n + 1);
+                n
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::meter::advance_test_clock(f(n));
+            #[cfg(target_arch = "wasm32")]
+            let _ = f(n);
+        }
+    });
 }
 
 impl Cx {
@@ -1174,25 +1261,24 @@ impl Cx {
                     }
                 }
             }
+            // Time: end the piece once half the call's time is gone, or
+            // when less is left than twice the longest record of this
+            // call. The first record of a call always starts: a stop costs
+            // only the call, and time measured is never a verdict.
             if let (Some(left), Some(start)) = (ms, b.ms_at_start) {
                 if self.handled > 0 && (left * 2 < start || left < b.max_ms * 2) {
                     return Ok(false);
                 }
-                if self.handled == 0 && b.max_ms > 0 && left < b.max_ms {
-                    return Err(Error::Msg(format!(
-                        "the statement's time budget leaves {left} ms, and a record of this run takes up to {} ms: too little for one record; give max_millis of more than {}",
-                        b.max_ms,
-                        b.max_ms * 2
-                    )));
-                }
             }
             b.at_steps = steps;
             b.at_flushed = self.out.flushed;
+            b.at_pending = pending;
             #[cfg(not(target_arch = "wasm32"))]
             {
-                b.at_time = Some(std::time::Instant::now());
+                b.at_time = Some(crate::meter::now());
             }
         }
+        record_started();
         step(1)?;
         self.left -= 1;
         self.handled += 1;
@@ -1299,20 +1385,48 @@ fn phase_name(phase: u8) -> &'static str {
 /// before it started a record is remembered, so that the next call under
 /// no more is refused at once rather than stopped there again.
 fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
-    let Some((steps, _)) = crate::meter::remaining() else {
-        return drive_run(g, a, job, &mut false);
-    };
     let def = job.definition();
-    let key = (
-        g.telemetry_id(),
-        def.name.clone(),
-        digest_of(def.config.as_deref().unwrap_or_default()),
-    );
+    let key = || {
+        (
+            g.telemetry_id(),
+            def.name.clone(),
+            digest_of(def.config.as_deref().unwrap_or_default()),
+        )
+    };
+    let Some((steps, ms)) = crate::meter::remaining() else {
+        // No budget: only forget, so that what earlier budgeted calls
+        // taught goes with the answer as it does under one.
+        let remembered = !costs().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !time_stops()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+        let key = remembered.then(key);
+        let r = drive_run(g, a, job, &mut false);
+        if let (Some(key), Ok(res)) = (key, &r) {
+            time_stops()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            if slices::split(res).is_some_and(|(_, e)| e.complete_()) {
+                costs()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+            }
+        }
+        return r;
+    };
+    let key = key();
+    let place = match a.get("after") {
+        Some(Value::Text(t)) => t.clone(),
+        _ => String::new(),
+    };
     let before = costs()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
-        .map_or(0, |c| c.2);
+        .map_or(0, |c| c.1);
     if let Some(left) = steps {
         if before > 0 && left < before {
             return Err(Error::Msg(format!(
@@ -1320,14 +1434,60 @@ fn drive(g: &mut Graph, a: &Args, job: &dyn Job) -> Result<QueryResult> {
             )));
         }
     }
+    if let Some(left) = ms {
+        let mut t = time_stops().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = t
+            .get(&key)
+            .filter(|e| e.place == place && e.count >= TIME_STOPS)
+        {
+            if left <= e.budget {
+                let (n, b) = (e.count, e.budget);
+                // Said once; the next call at this place tries again.
+                t.remove(&key);
+                return Err(Error::Msg(format!(
+                    "the statement's time budget was spent before a record of this run finished, {n} times in a row at this place, with up to {b} ms each: too little for one record; give max_millis of more than {}",
+                    (b * 2).max(b + 1)
+                )));
+            }
+        }
+    }
     let mut reached = false;
     let r = drive_run(g, a, job, &mut reached);
-    if r.is_err() && !reached && crate::meter::stopped() {
-        if let Some(left) = steps {
-            let mut c = costs().lock().unwrap_or_else(|e| e.into_inner());
-            let e = c.entry(key).or_insert((0, 0, 0));
-            e.2 = e.2.max(left.saturating_add(1));
+    match &r {
+        Ok(res) => {
+            // An answer: what stops taught this place is spent; and a run
+            // that finished needs no memory of its records' size.
+            time_stops()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            if slices::split(res).is_some_and(|(_, e)| e.complete_()) {
+                costs()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+            }
         }
+        Err(_) if crate::meter::stopped_by_time() => {
+            let mut t = time_stops().lock().unwrap_or_else(|e| e.into_inner());
+            let e = t.entry(key).or_default();
+            if e.place != place {
+                *e = TimeStops {
+                    place,
+                    ..TimeStops::default()
+                };
+            }
+            e.count += 1;
+            e.budget = e.budget.max(ms.unwrap_or(0));
+        }
+        Err(_) if !reached && crate::meter::stopped() => {
+            if let Some(left) = steps {
+                let mut c = costs().lock().unwrap_or_else(|e| e.into_inner());
+                let e = c.entry(key).or_default();
+                e.1 = e.1.max(left.saturating_add(1));
+            }
+        }
+        Err(_) => {}
     }
     r
 }
@@ -1374,10 +1534,24 @@ fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Resu
     let procedure = format!("embed.{}", job.name());
     // A run is carried on only through the cursor its last call gave,
     // sealed to the question it continues: other arguments are misuse.
-    let given = slices::unseal(&procedure, a)?;
+    let revision_at_start = g.revision();
+    let (given, sealed) = slices::unseal(&procedure, a)?;
     let cursor = match given.get("after") {
         None | Some(Value::Null) => None,
-        Some(Value::Text(t)) if t.starts_with("run:") => Some(t["run:".len()..].to_string()),
+        Some(Value::Text(t)) if t.starts_with("run:") && sealed.is_some_and(|s| s.kept) => {
+            // `run:<token>.<call>`: the run, and which of its calls gave
+            // the cursor.
+            match t["run:".len()..].rsplit_once('.') {
+                Some((tok, n)) if n.parse::<u64>().is_ok() => {
+                    Some((tok.to_string(), n.parse::<u64>().unwrap()))
+                }
+                _ => {
+                    return Err(Error::Msg(format!(
+                        "after: '{t}' is not a cursor an embed call gave; pass back the end row's next as it was given, or call without after: to start the run"
+                    )))
+                }
+            }
+        }
         Some(v) => {
             return Err(Error::Msg(format!(
                 "after: '{v}' is not a cursor an embed call gave; pass back the end row's next as it was given, or call without after: to start the run"
@@ -1386,7 +1560,8 @@ fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Resu
     };
     // The database holds only which run is in progress (its token); the
     // run itself, its cursor and its working state are beside it.
-    let marker = g.ext_get(NS, &run_key(&name)).map(|b| marker_token(&b));
+    let marker_raw = g.ext_get(NS, &run_key(&name));
+    let marker = marker_raw.as_ref().map(|b| marker_token(b));
     // Why the run a cursor names cannot carry on: an answer, not misuse.
     let start_again = |why: String| {
         Ok(slices::cannot(
@@ -1396,7 +1571,21 @@ fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Resu
             )),
         ))
     };
+    // The cursor is sealed to the keeping of the space it writes: one
+    // dropped and made again since is another keeping.
+    if let (Some(_), Some(st)) = (&cursor, sealed) {
+        let now = g
+            .ext_get(vector::NS, &vector::def_key_of(&name))
+            .map(|raw| slices::keeping("space", &name, &raw));
+        if now != Some(st.state) {
+            return start_again(format!(
+                "space '{name}' was dropped or made again since the call that gave this cursor"
+            ));
+        }
+    }
     let mut carried: Option<(Run, Scratch)> = None;
+    let cursor_call = cursor.as_ref().map(|c| c.1);
+    let cursor = cursor.map(|c| c.0);
     match (cursor, marker) {
         (None, Some(old)) => Scratch::remove(g, &old),
         (None, None) => {}
@@ -1429,6 +1618,18 @@ fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Resu
                     "after: continues a run of embed.{} with other arguments; pass it back with the arguments of the call that gave it",
                     procedure_name(run.procedure)
                 )));
+            }
+            if cursor_call != Some(run.calls) {
+                return start_again(format!(
+                    "this cursor was given by call {} of the run on space '{name}', and a later call gave another; carry the run on from the latest cursor",
+                    cursor_call.unwrap_or(0)
+                ));
+            }
+            if marker_raw.as_deref().map(marker_nonce) != Some(run.nonce) {
+                Scratch::remove(g, &token);
+                return start_again(format!(
+                    "the last call of the run on space '{name}' was rolled back after it returned (its record and the database's no longer agree)"
+                ));
             }
             if run.busy {
                 Scratch::remove(g, &token);
@@ -1500,7 +1701,10 @@ fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Resu
                 vec![
                     (
                         run_key(&name),
-                        format!("{}@{}:{}", scr.token, made.sid, made.created).into_bytes(),
+                        marker_value(&scr.token, made.sid, made.created, {
+                            fresh.nonce = nonce();
+                            fresh.nonce
+                        }),
                     ),
                     (unfinished_key(&name), unfinished_value(&u)),
                 ],
@@ -1510,6 +1714,9 @@ fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Resu
                     vec![done_key(&name)]
                 },
             )?;
+            // Until the run finishes, the space is part written: no search
+            // or count takes it for fresh (D4), however it is cut short.
+            vector::hold(g, &made, &format!("a run of {procedure}"))?;
             fresh.phase = job.first(fresh.update);
             (fresh, scr, made)
         }
@@ -1528,10 +1735,9 @@ fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Resu
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&cost_key)
-            .map_or((0, 0), |c| (c.0, c.1));
+            .map_or(0, |c| c.0);
         Budget {
-            max_steps: run.max_steps.max(seen.0),
-            max_ms: run.max_ms.max(seen.1),
+            max_steps: run.max_steps.max(seen),
             ms_at_start: ms,
             steps_at_start: steps,
             ..Budget::default()
@@ -1563,11 +1769,6 @@ fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Resu
         let steps = crate::meter::remaining().and_then(|r| r.0);
         b.close(steps, cx.out.flushed);
         run.max_steps = b.max_steps;
-        run.max_ms = b.max_ms;
-        let mut c = costs().lock().unwrap_or_else(|e| e.into_inner());
-        let entry = c.entry(cost_key.clone()).or_insert((0, 0, 0));
-        entry.0 = entry.0.max(b.max_steps);
-        entry.1 = entry.1.max(b.max_ms);
     }
     let target = cx.target.clone();
     // The last writes, and a last look at the budget: nothing below may
@@ -1613,6 +1814,7 @@ fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Resu
             )],
             dels,
         )?;
+        vector::release(g, &target)?;
         Scratch::remove(g, &token);
     } else {
         if g.log_end() != before {
@@ -1627,10 +1829,17 @@ fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Resu
                 put: t.put,
                 removed: t.removed,
             };
+            run.nonce = nonce();
             fail_point()?;
             g.ext_write(
                 NS,
-                vec![(unfinished_key(&name), unfinished_value(&u))],
+                vec![
+                    (unfinished_key(&name), unfinished_value(&u)),
+                    (
+                        run_key(&name),
+                        marker_value(&token, target.sid, target.created, run.nonce),
+                    ),
+                ],
                 Vec::new(),
             )?;
         }
@@ -1658,14 +1867,39 @@ fn drive_run(g: &mut Graph, a: &Args, job: &dyn Job, reached: &mut bool) -> Resu
     ];
     let mut r = QueryResult::table(COLUMNS.iter().map(|c| c.to_string()).collect(), vec![row]);
     r.touched = cx.handled as usize;
+    // What the end row says (docs/DERIVED.md, "embed", the end row): the
+    // space written is a kept record, named by the keeping of its
+    // definition; the revision is the committed one this call read; a run
+    // in progress is `stale` (the space holds vectors of before the run,
+    // or none, where the run has not reached), a finished one `unknown`
+    // until `vector.complete` records it.
+    let kept = g
+        .ext_get(vector::NS, &vector::def_key_of(&name))
+        .map(|raw| slices::keeping("space", &name, &raw));
+    let about = |end: End| End {
+        kept: kept.map(slices::keeping_hex),
+        revision: Some(revision_at_start),
+        fresh: Some(if done {
+            slices::Freshness::Unknown
+        } else {
+            slices::Freshness::Stale
+        }),
+        ..end
+    };
     let end = if done {
-        End::complete()
+        about(End::complete())
     } else {
-        End::more(Some(slices::seal(
+        about(End::more(Some(slices::seal(
             &procedure,
             a,
-            &Value::Text(format!("run:{token}")),
-        )))
+            &Value::Text(format!("run:{token}.{}", run.calls)),
+            &slices::Start {
+                kept: true,
+                stale: true,
+                state: kept.unwrap_or(0),
+                revision: revision_at_start,
+            },
+        ))))
     };
     r.message = Some(if done {
         format!(
@@ -1718,7 +1952,24 @@ fn markers(g: &Graph) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The token of a run marker (`<token>@<space number>:<creation>`).
+/// A run marker: `<token>@<space number>:<creation>!<nonce>`.
+fn marker_value(token: &str, sid: u32, created: u64, nonce: u64) -> Vec<u8> {
+    format!("{token}@{sid}:{created}!{nonce:016x}").into_bytes()
+}
+
+/// A nonce no rollback, recovery or copy hands out again: random bytes and
+/// a count kept in the process.
+fn nonce() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut r = [0u8; 8];
+    crate::telemetry::random_bytes(&mut r);
+    u64::from_le_bytes(r)
+        ^ SEQ
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// The token of a run marker.
 fn marker_token(v: &[u8]) -> String {
     let t = String::from_utf8_lossy(v);
     t.split('@').next().unwrap_or("").to_string()
@@ -1727,8 +1978,17 @@ fn marker_token(v: &[u8]) -> String {
 /// The space a run marker belongs to: its number and creation.
 fn marker_space(v: &[u8]) -> Option<(u32, u64)> {
     let t = String::from_utf8_lossy(v);
-    let (sid, created) = t.split('@').nth(1)?.split_once(':')?;
+    let rest = t.split('@').nth(1)?;
+    let (sid, created) = rest.split('!').next()?.split_once(':')?;
     Some((sid.parse().ok()?, created.parse().ok()?))
+}
+
+/// The nonce of a run marker (0 for none).
+fn marker_nonce(v: &[u8]) -> u64 {
+    let t = String::from_utf8_lossy(v);
+    t.rsplit_once('!')
+        .and_then(|(_, n)| u64::from_str_radix(n, 16).ok())
+        .unwrap_or(0)
 }
 
 /// What this extension keeps for spaces that are gone (dropped, or made
@@ -1853,6 +2113,8 @@ fn runs_proc(g: &Graph) -> Result<QueryResult> {
 
 fn cancel_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let name = target_name(a)?;
+    // Like every embed call, sweep what dropped spaces left.
+    sweep_orphans(g)?;
     let Some(t) = g.ext_get(NS, &run_key(&name)) else {
         return Ok(QueryResult::message(format!(
             "no run in progress on space '{name}'"

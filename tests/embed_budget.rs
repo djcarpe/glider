@@ -59,12 +59,19 @@ struct Went {
 }
 
 /// Drive `call` to its end under a budget, following the cursor. A call
-/// the budget stops is made again from the same cursor; a second stop at
-/// the same cursor is a loop and fails the test.
+/// the budget stops is made again from the same cursor; under a step budget
+/// a second stop at the same cursor is a loop and fails the test (under a
+/// time budget, a busy machine can stop the same record again: five times
+/// is a loop).
 fn drive(g: &mut Graph, call: &str, steps: Option<u64>, millis: Option<u64>) -> Went {
+    // What dropped spaces left is swept by the next embed call, which then
+    // takes steps for it: sweep it first, so that a budget measured for
+    // one run means the same for the next.
+    q(g, "CALL embed.cancel(space: '-')");
     let mut went = Went::default();
     let mut after: Option<String> = None;
     let mut stopped_at: Option<Option<String>> = None;
+    let mut same = 0;
     for _ in 0..100_000 {
         let src = match &after {
             Some(a) => with(call, &format!("after: '{a}'")),
@@ -87,8 +94,13 @@ fn drive(g: &mut Graph, call: &str, steps: Option<u64>, millis: Option<u64>) -> 
             }
             Err(m) if m.contains(STOPPED) => {
                 went.stops += 1;
+                if stopped_at.as_ref() == Some(&after) {
+                    same += 1;
+                } else {
+                    same = 0;
+                }
                 assert!(
-                    stopped_at.as_ref() != Some(&after),
+                    same < if steps.is_some() { 1 } else { 5 },
                     "{src}: stopped twice at the same cursor under {steps:?} steps / {millis:?} ms: {m}"
                 );
                 stopped_at = Some(after.clone());
@@ -353,28 +365,47 @@ fn every_procedure_completes_under_a_step_budget_as_a_full_run() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// Runs `f` with this thread's time budgets on the test clock and each
+/// record taking what `cost` says (in ms, by the count of records started),
+/// so that what a time budget sees is the test's, never the machine's.
+fn on_test_clock<T>(cost: impl FnMut(u64) -> u64 + 'static, f: impl FnOnce() -> T) -> T {
+    glider::meter::test_clock(true);
+    glider::ext::embed::on_record(Some(Box::new(cost)));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    glider::ext::embed::on_record(None);
+    glider::meter::test_clock(false);
+    r.unwrap_or_else(|p| std::panic::resume_unwind(p))
+}
+
 #[test]
 fn every_procedure_completes_under_a_time_budget_as_a_full_run() {
+    // Records of 1 to 3 ms on the test clock, under budgets from 25 ms up:
+    // every run goes in pieces, and every full run and update ends as a
+    // full run's bytes.
     let mut failures = Vec::new();
-    let (mut pieces, mut many) = (Vec::new(), 0);
-    let (mut g, mut r, ids) = world_of(9, 12000);
+    let (mut g, mut r, ids) = world(9);
     for (n, c) in procedures() {
         let full = c.replace("{}", n);
         q(&mut g, &full);
-        for ms in [40u64, 100, 400, 2000] {
+        for ms in [25u64, 60, 250] {
             let name = format!("{n}_t{ms}");
-            let w = drive(&mut g, &c.replace("{}", &name), None, Some(ms));
+            let w = on_test_clock(
+                |i| 1 + i % 3,
+                || drive(&mut g, &c.replace("{}", &name), None, Some(ms)),
+            );
             assert!(w.refused.is_none(), "{n} under {ms} ms: {w:?}");
-            if ms == 40 {
-                pieces.push(format!("{n}: {} calls, {} stopped", w.calls, w.stops));
-                many += (w.calls > 2) as usize;
+            if ms == 25 {
+                assert!(w.calls > 2, "{n} under {ms} ms went in {} calls", w.calls);
             }
             if vectors(&g, &name) != vectors(&g, n) {
                 failures.push(format!("{n}: full run under {ms} ms differs"));
             }
             q(&mut g, &format!("CALL vector.drop(space: '{name}')"));
             change(&mut g, &mut r, &ids);
-            let w = drive(&mut g, &with(&full, "update: true"), None, Some(ms));
+            let w = on_test_clock(
+                |i| 1 + i % 3,
+                || drive(&mut g, &with(&full, "update: true"), None, Some(ms)),
+            );
             assert!(w.refused.is_none(), "{n} update under {ms} ms: {w:?}");
             let reference = format!("ref_{n}");
             q(&mut g, &c.replace("{}", &reference));
@@ -384,9 +415,122 @@ fn every_procedure_completes_under_a_time_budget_as_a_full_run() {
             q(&mut g, &format!("CALL vector.drop(space: '{reference}')"));
         }
     }
-    // Under the smallest budget, the longer runs went in many pieces.
-    assert!(many >= 3, "{pieces:?}");
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn pauses_of_any_length_anywhere_never_stop_a_run_with_time_enough() {
+    // Records of 1 ms under 100 ms, and pauses of 150 ms to 10 s (longer
+    // than the budget) at chosen records: the call a pause falls in is
+    // stopped, or ends early; the run completes, every time, and equals a
+    // full run. Then a fresh run, and the same run again, are never refused
+    // for what the pauses measured.
+    let (mut g, _, _) = world(10);
+    for (n, c) in procedures() {
+        q(&mut g, &c.replace("{}", n));
+        for (k, pauses) in [
+            vec![(3u64, 150u64)],
+            vec![(0, 10_000)],
+            vec![(1, 1_000), (2, 1_000)],
+            vec![(5, 400), (6, 400), (7, 400), (40, 2_000)],
+            vec![(10, 5_000), (60, 5_000), (61, 5_000), (62, 5_000)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("{n}_p{k}");
+            let call = c.replace("{}", &name);
+            let ps = pauses.clone();
+            let w = on_test_clock(
+                move |i| ps.iter().find(|p| p.0 == i).map_or(1, |p| p.1),
+                || drive(&mut g, &call, None, Some(100)),
+            );
+            assert!(w.refused.is_none(), "{n} {pauses:?}: {w:?}");
+            assert_eq!(vectors(&g, &name), vectors(&g, n), "{n} {pauses:?}");
+            // Nothing the pauses measured outlives them.
+            q(&mut g, &format!("CALL vector.drop(space: '{name}')"));
+            let w = on_test_clock(|_| 1, || drive(&mut g, &call, None, Some(100)));
+            assert!(w.refused.is_none() && w.stops == 0, "{n} again: {w:?}");
+            q(&mut g, &format!("CALL vector.drop(space: '{name}')"));
+        }
+    }
+}
+
+#[test]
+fn a_time_budget_too_small_is_said_within_a_few_calls_with_a_number() {
+    // Records of 50 ms under 30 ms: no record can finish. The caller does
+    // what the documents say (repeat a stopped call; on "too little", give
+    // more): within six calls it is told, with a number that works.
+    let (mut g, _, _) = world(11);
+    for (n, c) in procedures() {
+        let call = c.replace("{}", &format!("small_{n}"));
+        let w = on_test_clock(|_| 50, || drive(&mut g, &call, None, Some(30)));
+        assert!(w.calls <= 6, "{n}: {w:?}");
+        let m = w.refused.unwrap_or_else(|| panic!("{n}: not refused"));
+        let more: u64 = m
+            .rsplit("max_millis of more than ")
+            .next()
+            .and_then(|t| {
+                t.trim_end_matches(|c: char| !c.is_ascii_digit())
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or_else(|| panic!("{n}: no number in {m}"));
+        // Said once: the same call tries again after it, and is refused
+        // again only after as many stops.
+        let w2 = on_test_clock(|_| 50, || drive(&mut g, &call, None, Some(30)));
+        assert!(w2.refused.is_some() && w2.calls <= 6, "{n}: {w2:?}");
+        // Records of 50 ms fit a budget of more than the number given
+        // (twice what the stopped calls had, so 61 ms or more).
+        let w3 = on_test_clock(
+            |_| 50,
+            || drive(&mut g, &call, None, Some(more.max(110) + 1)),
+        );
+        assert!(w3.refused.is_none(), "{n} under {}: {w3:?}", more + 1);
+        q(&mut g, &format!("CALL vector.drop(space: 'small_{n}')"));
+    }
+}
+
+#[test]
+fn what_the_process_remembers_goes_with_the_run_and_the_graph() {
+    for i in 0..200u64 {
+        let (mut g, _, _) = world(20 + i % 3);
+        let id = g.telemetry_id();
+        // A run stopped by its step budget is remembered, and one stopped
+        // by time; finishing forgets the first, an answer the second, and
+        // dropping the graph object forgets both.
+        for (n, c) in procedures().into_iter().take(3) {
+            let call = c.replace("{}", n);
+            let _ = capped(&mut g, &call, Some(2), None);
+            on_test_clock(
+                |_| 500,
+                || {
+                    let _ = capped(&mut g, &c.replace("{}", &format!("t{n}")), None, Some(10));
+                },
+            );
+        }
+        let held = glider::ext::embed::remembered(id);
+        assert!(held > 0 && held <= 6, "remembered {held}");
+        if i % 2 == 0 {
+            // Finished, a run is forgotten; an answer forgets the stops.
+            for (n, c) in procedures().into_iter().take(3) {
+                q(&mut g, &c.replace("{}", n));
+                on_test_clock(
+                    |_| 1,
+                    || {
+                        q(&mut g, &c.replace("{}", &format!("t{n}")));
+                    },
+                );
+            }
+            assert_eq!(
+                glider::ext::embed::remembered(id),
+                0,
+                "round {i}: after the runs finished"
+            );
+        }
+        drop(g);
+        assert_eq!(glider::ext::embed::remembered(id), 0, "round {i}");
+    }
 }
 
 #[test]

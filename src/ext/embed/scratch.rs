@@ -113,6 +113,7 @@ pub(crate) fn fail_point() -> Result<()> {
 /// The graph object `id` is going: remove the scratch of its runs, which
 /// nothing can carry on after it.
 pub(crate) fn graph_dropped(id: u64) {
+    super::forget_graph(id);
     let tokens: Vec<String> = {
         let mut lv = live().lock().unwrap_or_else(|e| e.into_inner());
         let mine: Vec<String> = lv

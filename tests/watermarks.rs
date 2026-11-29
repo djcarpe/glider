@@ -436,7 +436,9 @@ fn the_reasons_are_the_documented_set() {
             "reset",
             "ahead",
             "restarting",
-            "replaced"
+            "stale",
+            "replaced",
+            "keep_again"
         ]
     );
     let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/EXTENSIONS.md"))

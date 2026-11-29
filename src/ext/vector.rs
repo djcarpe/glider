@@ -660,6 +660,12 @@ fn step(n: u64) -> Result<()> {
     crate::meter::steps(n)
 }
 
+/// The key of a space's definition record, whose keeping names the space
+/// in an end row's `kept`.
+pub fn def_key_of(name: &str) -> Vec<u8> {
+    def_key(name)
+}
+
 fn def_key(name: &str) -> Vec<u8> {
     let mut k = b"!d".to_vec();
     k.extend_from_slice(name.as_bytes());
@@ -1256,17 +1262,24 @@ pub struct Tally {
     pub unknown: u64,
     /// Nodes of the space's labels with no vector.
     pub missing: u64,
+    /// Held by a writer that has not finished ([`hold`]): whatever its
+    /// vectors say one by one, the space as a whole is part written.
+    pub held: bool,
 }
 
 impl Tally {
     pub fn clean(&self) -> bool {
-        self.stale == 0 && self.unknown == 0 && self.missing == 0
+        self.stale == 0 && self.unknown == 0 && self.missing == 0 && !self.held
     }
     fn say(&self) -> String {
-        format!(
+        let mut out = format!(
             "stale {}, missing {}, unknown {}",
             self.stale, self.missing, self.unknown
-        )
+        );
+        if self.held {
+            out.push_str(", and a writer that has not finished holds it");
+        }
+        out
     }
 }
 
@@ -1347,7 +1360,10 @@ fn has_vector(g: &Graph, s: &Space, id: u64) -> bool {
 /// none. Reads every vector's metadata and journal entry, and every member
 /// of its labels.
 pub fn tally(g: &Graph, s: &Space, judge: &Judge) -> Result<Tally> {
-    let mut t = Tally::default();
+    let mut t = Tally {
+        held: held(g, s).is_some(),
+        ..Tally::default()
+    };
     each_record(g, b'm', s, None, &mut |tb, v| {
         let rev = Meta::decode(v).map_or(u64::MAX, |m| m.revision);
         match judge.judge(g, tb, rev).0 {
@@ -1370,6 +1386,38 @@ pub fn tally(g: &Graph, s: &Space, judge: &Judge) -> Result<Tally> {
 
 fn mark_key(sid: u32) -> Vec<u8> {
     rec_key(b'k', sid, &[])
+}
+
+fn hold_key(sid: u32) -> Vec<u8> {
+    rec_key(b'h', sid, &[])
+}
+
+/// Say that `who` (as a caller reads it, say "an embed run") is writing
+/// space `s` and has not finished: until [`release`], no search, count or
+/// `vector.complete` takes the space for fresh, whatever its vectors say
+/// one by one. Written in the caller's statement, so a rollback takes it
+/// back with the writes it covers. Also forgets that the space was
+/// recorded complete.
+pub fn hold(g: &mut Graph, s: &Space, who: &str) -> Result<()> {
+    let mut dels = Vec::new();
+    if g.ext_get(NS, &mark_key(s.sid)).is_some() {
+        dels.push(mark_key(s.sid));
+    }
+    g.ext_write(NS, vec![(hold_key(s.sid), who.as_bytes().to_vec())], dels)
+}
+
+/// The writer finished, or gave up: see [`hold`].
+pub fn release(g: &mut Graph, s: &Space) -> Result<()> {
+    if g.ext_get(NS, &hold_key(s.sid)).is_some() {
+        g.ext_write(NS, Vec::new(), vec![hold_key(s.sid)])?;
+    }
+    Ok(())
+}
+
+/// Who holds space `s`, if anyone does: see [`hold`].
+pub fn held(g: &Graph, s: &Space) -> Option<String> {
+    g.ext_get(NS, &hold_key(s.sid))
+        .map(|v| String::from_utf8_lossy(&v).into_owned())
 }
 
 /// Whether a space is known to be entirely fresh, answered at a constant
@@ -1951,6 +1999,7 @@ fn drop_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             stats_key(s.sid),
             mark_key(s.sid),
             touched_key(s.sid),
+            hold_key(s.sid),
         ],
     )?;
     let mut r = QueryResult::message(format!("dropped vector space '{name}' and its {n} vectors"));
@@ -2012,6 +2061,9 @@ fn spaces_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         ];
         row.extend(tallied);
         row.push(Value::Int(st.tombs as i64));
+        row.push(g.ext_get(NS, &def_key(&s.name)).map_or(Value::Null, |raw| {
+            Value::Text(slices::keeping_hex(slices::keeping("space", &s.name, &raw)))
+        }));
         rows.push(row);
     }
     let cols = [
@@ -2038,6 +2090,7 @@ fn spaces_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         "missing",
         "unknown",
         "tombstones",
+        "kept",
     ];
     let mut r = QueryResult::table(cols.iter().map(|c| c.to_string()).collect(), rows);
     r.message = Some(match &next {
@@ -2366,13 +2419,56 @@ fn search_result(
     let judge = Judge::new(g, s);
     let cur = current(g, s)?;
     let require = matches!(fresh, Freshness::Require);
+    // What the end row says about the space searched (D4): which keeping
+    // of it (its definition record), the revision it is recorded complete
+    // at, and whether it is fresh: from the record at a constant cost,
+    // or, where the vectors were counted, from the count.
+    let kept = g
+        .ext_get(NS, &def_key(&s.name))
+        .map(|raw| slices::keeping_hex(slices::keeping("space", &s.name, &raw)));
+    let about = |fresh: slices::Freshness| End {
+        kept: kept.clone(),
+        revision: cur.since().map(|p| shown_at(g, p)),
+        fresh: Some(fresh),
+        ..End::complete()
+    };
+    let refuse = |end: End, why: String| {
+        Ok(slices::cannot(
+            &End {
+                reason: Some(slices::Reason::Stale),
+                ..end
+            },
+            Some(why),
+        ))
+    };
+    // A space a writer holds is part written: stale, from the record.
+    let holder = held(g, s);
+    let mut standing = match (&holder, &cur) {
+        (Some(_), _) => slices::Freshness::Stale,
+        (None, Current::Yes { .. }) => slices::Freshness::Fresh,
+        _ => slices::Freshness::Unknown,
+    };
+    if require {
+        if let Some(h) = &holder {
+            return refuse(
+                about(standing),
+                format!(
+                    "space '{}' is being written by {h}, which has not finished; with fresh: \"require\" that is an error. Carry the run on to its end first",
+                    s.name
+                ),
+            );
+        }
+    }
     if require {
         if let Some((f, why)) = &from {
             if *f != Fresh::Fresh {
-                return Err(Error::Msg(format!(
-                    "the vector searched from is {}: {why}; with fresh: \"require\" put it again first",
-                    f.name()
-                )));
+                return refuse(
+                    about(standing),
+                    format!(
+                        "the vector searched from is {}: {why}; with fresh: \"require\" put it again first",
+                        f.name()
+                    ),
+                );
             }
         }
     }
@@ -2386,13 +2482,23 @@ fn search_result(
     }
     if counts || (require && !known) {
         let t = tally(g, s, &judge)?;
+        standing = if t.clean() {
+            slices::Freshness::Fresh
+        } else if t.stale > 0 || t.missing > 0 || t.held {
+            slices::Freshness::Stale
+        } else {
+            slices::Freshness::Unknown
+        };
         if require && !t.clean() {
-            return Err(Error::Msg(format!(
-                "space '{}' is not fresh ({}); with fresh: \"require\" that is an error. CALL vector.stale(space: '{}') lists them: put them again",
-                s.name,
-                t.say(),
-                s.name
-            )));
+            return refuse(
+                about(standing),
+                format!(
+                    "space '{}' is not fresh ({}); with fresh: \"require\" that is an error. CALL vector.stale(space: '{}') lists them: put them again",
+                    s.name,
+                    t.say(),
+                    s.name
+                ),
+            );
         }
         tally_note = format!("; counted: {}", t.say());
         if require && !known {
@@ -2434,7 +2540,7 @@ fn search_result(
         from_note,
         g.revision()
     ));
-    slices::finish(&mut r, &End::complete());
+    slices::finish(&mut r, &about(standing));
     Ok(r)
 }
 
@@ -2717,12 +2823,15 @@ impl Extension for Vector {
             "search" => search_proc(g, a),
             "similar" => similar_proc(g, a),
             "stale" | "spaces" => {
+                let name = format!("vector.{procedure}");
+                let now = slices::now(g);
+                let (args, start) = slices::unseal(&name, a)?;
                 let mut r = if procedure == "stale" {
-                    stale_proc(g, &slices::unseal("vector.stale", a)?)?
+                    stale_proc(g, &args)?
                 } else {
-                    spaces_proc(g, &slices::unseal("vector.spaces", a)?)?
+                    spaces_proc(g, &args)?
                 };
-                slices::seal_result(&mut r, &format!("vector.{procedure}"), a);
+                slices::close(&mut r, &name, a, start, now);
                 Ok(r)
             }
             "complete" => complete_proc(g, a),
@@ -2938,6 +3047,7 @@ fn check_record(
                 );
             }
         }
+        b'h' if tb.is_empty() => {}
         b'w' if tb.is_empty() => match Touched::decode(v) {
             None => bad(
                 probe,

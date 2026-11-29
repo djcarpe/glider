@@ -500,6 +500,25 @@ journal 37-98 ms at 300,000-400,000 entries, for the last commit 9-19 ms,
 held would answer it at once, but keeping that exact means a write per
 change, which is what this slice took out).
 
+Since G19 the journal keeps that newest position after all, not as a
+write of its own but as one more key in the record each change already
+writes (`!new`, the position of the newest entry), so `changed_since`,
+and with it whether a kept colouring or dictionary is fresh, is one
+lookup however long the journal is (a slice of `structure.read` at 1M
+nodes: 0.2 ms with 300,000 entries as with none, where it was 8 ms;
+`docs/DERIVED.md`, "What a caller acts on is data"). Its price: each
+record the journal logs is 22 bytes larger (a journaled property set
+logs 78 bytes instead of 56); the stored journal is one 21-byte record
+larger in all and unchanged per entry. The review measured journaled
+property sets about 3.5 % slower (20,000 autocommit sets in memory,
+pinned, 955-973 ms against 927-933, the control flat), with a
+byte-by-byte digest of every logged record then included; that digest is
+gone (the open transaction's state is now named from the checksums the
+log computes anyway), and what is left is the 22 bytes. Measured again
+after that, interleaved with base and a control on a loaded machine
+(`tests/review_g19_bench.rs`, `journal`), head was within the noise of
+base (median of four rounds 1,215 ms against 1,325, the control 1,382).
+
 ## Vectors: `vector`
 
 `mfg-bench --only vector`, release build, one run each on a shared, busy

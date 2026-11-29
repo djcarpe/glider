@@ -86,6 +86,21 @@ tests cite them.
 - **D9. A database that uses none of this pays for none of it** and behaves
   as before, with two exceptions that are improvements: `STATS` reports the
   revision, and `CALL` honours the statement budget.
+- **D10. An identity is never built only from something a rollback, a
+  recovery or a copy can hand out again.** Log positions are handed out
+  again: a rolled-back transaction's to the next one, a crashed one's to
+  the writes after recovery, a copy's to whatever it is written with. So
+  whatever says "the same state" or "the same keeping" (a cursor's seal, a
+  `kept`) is built from content (records written, what was kept) together
+  with a committed revision and the lineage, never from positions alone.
+  Two states or keepings that can differ never share an identity; where
+  the engine cannot tell, it says so (`stale`, `replaced`, `keep_again`),
+  never "fresh" or "the same". The limit is D2's: a committed revision of
+  one lineage is taken to name one state, which a restored copy written
+  to breaks, and so does a power loss under the default `sync: normal`,
+  which can lose acknowledged commits while keeping the lineage, so a
+  cursor taken before it may continue as fresh over another committed
+  state at the same revision.
 
 ## Revision (*built*)
 
@@ -271,9 +286,9 @@ What is true now:
   floor where there is one; it does not fail the statement, so a block
   survives it (`cannot_answer_is_data_with_a_reason_and_never_an_empty_answer`).
   A journal that does not decode is still an error (a fault, which
-  `check.run` names), as is a bad argument. No other procedure here has a
-  question it may be unable to answer: `fresh: "require"` on a stale kept
-  record stays an error, because D4 makes it one at the caller's request.
+  `check.run` names), as is a bad argument. `fresh: "require"` on a stale
+  kept record stayed an error here; G19 made it data (reason `stale`,
+  "What a caller acts on is data", below).
 - **Staleness inside an open transaction sees its pending changes.**
   Decided (with the coordinator): a vector whose node the transaction just
   rewrote is stale to that transaction, so `vector`'s judgement reads the
@@ -440,6 +455,263 @@ What is true now:
   51-53 ms in 31 calls after. That is about 5%: one more call (a slice
   is 9,999 rows, not 10,000) and the end row. The committed read costs
   nothing.
+
+## What a caller acts on is data (*built*)
+
+*Built (G19). Shown by `tests/kept_records.rs` and, after the review,
+`tests/kept_identity.rs`; the contract is in `docs/EXTENSIONS.md`,
+"Answers in slices".*
+
+The first binding rebuilt on G18's end row showed three places where the
+engine still left a caller to guess. A kept record's freshness was only
+in a message, so the binding asked a second statement for it inside a
+transaction of its own, and under thirty concurrent readers of one handle
+that transaction cost two minutes and twenty failures where the reads
+alone took milliseconds. A cursor into a kept colouring was sealed to the
+question but not to the keeping, so a colouring kept again between two
+slices gave a reader rows of both and an end row saying complete. And
+`structure.expand` answered in one piece.
+
+What is true now:
+
+- **The end row says what an answer is true of (D4).** Three fields
+  follow `watermark`, for every procedure, null where they do not apply:
+  `kept` (which keeping of a kept record was read: a 64-bit digest of the
+  record's kind, name and metadata record exactly as stored, as 16 hex
+  digits; the record holds a digest of the content, so two keepings that
+  can differ have two identities, see the review below), `revision` and `fresh`
+  (`fresh`, `stale`, `unknown`). Every read of a kept record fills them
+  from the same statement as its rows: `structure.read`, `classes` over a
+  kept colouring, `templates`, `plan` and `expand` given a dictionary, and
+  `vector.search` and `similar` for the space searched. The listings
+  (`structure.stored`, `structure.dictionaries`, `vector.spaces`) gained a
+  `kept` column, so a caller can match a read against a listing; their
+  per-record `fresh` was already data (decided: no end row added to
+  `stored` and `dictionaries`, whose rows are the records and whose shape
+  callers read today). For a colouring or dictionary, `fresh` is
+  `is_fresh` as before (two-valued: without the journal any write but the
+  extension's own makes it stale, the documented rule, so it is never
+  `unknown`). For a space it is `fresh` when the record says current
+  (`yes`) or a count in the call found every vector fresh, `stale` when a
+  count found a stale or missing vector, `unknown` otherwise; its
+  `revision` is the revision the space was recorded complete at.
+- **`fresh: "require"` refuses as data (changed from G18).** The refusal
+  is the cannot-answer shape with a new reason, `stale`, and `kept`,
+  `revision` and `fresh` filled; its message is the error's text, word for
+  word. It no longer aborts a binding's transaction. The check is made by
+  the extension's dispatcher before the procedure runs (`structure`) or
+  in `search_result` (`vector`); the old error paths stay as a guard.
+- **A cursor into a kept record is sealed to its keeping.** A cursor is
+  now `<position>@<question>-<k|f><state>-<revision>`. For a kept record
+  `k` and the keeping's digest: a continuation finding the record kept
+  again or dropped is refused as data with the reason `replaced`, before
+  any row is read. A write to the graph is not another keeping: the
+  answer goes on and says `fresh: "stale"`. Once an end row of an answer
+  has said `stale`, every later one does (the cursor's mode turns to a
+  capital), also for a kept record whose rows a slice computed from the
+  graph while it was stale.
+- **Answers in slices that are not about a kept record go on, and say
+  that the database moved (decided).** `check.run`, the `structure`
+  procedures computing in the call (`colors`, `classes`, `templates`,
+  `paths`, `plan`, `expand`) and `vector.stale` and `vector.spaces` seal
+  their cursor (`f`) to a digest of the state their first slice read: the
+  lineage and committed revision, which name one committed state of one
+  database (D2), and `Graph::pending_digest`, a digest of the open
+  transaction's records (see the review below). Every slice's end row
+  gives the committed revision at the first slice as `revision`, and
+  `fresh` is `stale` from the first slice that sees another state to the
+  last, whatever the state is later: an answer ends `fresh` only if every
+  slice of it read one and the same state. Refusing instead would make
+  a long answer on a database that is always written never end; a caller
+  that needs one state asks again from the start. A cursor continued on
+  another database now says `stale` as well (the lineage is in the
+  digest), though its rows are still a mix (limit F above): two databases
+  without a lineage in the same state still cannot be told apart.
+  `changes.since` keeps its own rule (its watermark), and its new fields
+  are null.
+- **The review (two high findings, one cause, and a cost).** Both seals
+  were built from log positions, which a rollback hands out again (D10).
+  An answer whose second slice was read inside a transaction that then
+  rolled back said `stale` there and `fresh` and `complete` at its end,
+  over rows of a graph never committed; and a colouring kept inside a
+  rolled-back transaction, then kept again at the same position with the
+  same metadata over other data, had the same `kept`, so a cursor carried
+  rows of both keepings into one complete answer. Now:
+  - *The state an answer read* is the lineage, the committed revision
+    and `Graph::pending_digest`. Since the second review that digest is
+    built from what the database has anyway, a few operations a record
+    (it first hashed every byte of every record, which made a transaction
+    writing 200 values of 256 KiB 1.7 to 2.3 times slower for every
+    writer, used or not): the number of transactions the handle has
+    ended (committed or rolled back), so no two transactions of one
+    handle share it, whatever they wrote or reached; the number of
+    records this one logged; and each record's length and the CRC-32
+    its log frame already carries, folded in as it is logged (`Db::log`,
+    the one place records are appended). Across handles (a reopen, a
+    recovery) that leaves the records' lengths and checksums: two
+    different transactions reaching the same positions share a digest
+    only if every record that differs has the same length and CRC-32
+    (2^-32 a differing record). A memory graph without a log has no
+    checksums and needs none: it lives only as long as its handle, and
+    another memory graph is another database (limit B). A committed revision of one lineage names one state
+    across a reopen and a recovery (D2), so slices on the committed state
+    stay fresh across them. Deterministic: no clock, no randomness, the
+    same bytes on both tiers, every toolchain and wasm (shown by
+    `tests/slices_script.rs` and `bench/wasm/slices-check.mjs`: both run
+    `bench/wasm/slices-script.json`, slices across a rolled-back
+    transaction included, natively and in the wasm32 build, and check one
+    pinned digest of every result). And stale is sticky. Shown by `a_slice_read_inside_a_rolled_back_transaction_leaves_the_answer_stale`
+    (the review's finding, for `colors`, `check.run` and `classes`),
+    `another_transaction_reaching_the_same_positions_is_another_state`,
+    `a_transaction_after_a_reopen_or_a_crash_at_the_same_positions_is_another_state`,
+    `slices_of_one_state_stay_fresh` and `the_tiers_agree_on_the_end_rows`.
+    Limit, unchanged and documented: two databases without a lineage in
+    the same committed state cannot be told apart, and a restored copy
+    written to shares (lineage, revision) pairs with its source (D2).
+  - *A keeping's identity* covers its content. A colouring's record
+    (version 2) holds a 128-bit digest of every (id, colour) it keeps, in
+    id order (SipHash chained, folded in as it is written); a
+    dictionary's already held the 128-bit hash of its text, which is the
+    whole of it. Decided: two keepings byte for byte the same (same
+    content, same position, same metadata) share `kept`, since a reader
+    cannot be harmed by continuing across them; any difference in content
+    gives another, on one database or on two copies that diverged. A
+    colouring record of version 1 (kept before this; no released build
+    wrote one) has no content digest, so it is answered only whole: an
+    answer that fits in one slice is given as before, one that does not is
+    refused at its first slice with a reason of its own, `keep_again`, and
+    no cursor (second review: refusing only continuations as `replaced`
+    sent a caller following the documents round for ever). No answer hands
+    out a `next` it is certain to refuse.
+  - *A cursor is sealed whole* (second review). The mode letter (and so
+    "already stale"), the state digest and the revision were outside the
+    cursor's check: turning `F` into `f` by hand made the next slice say
+    fresh. A cursor now ends with a digest of everything before it, and
+    one changed in any character, cut short or spliced from two is
+    refused as an error (`a_cursor_changed_in_any_character_is_refused`
+    tries every character, every cut and a splice). Recomputing the
+    digest on purpose is outside this. Decided (third review): a cursor cut
+    back to exactly its position stays accepted, as a position a caller
+    builds, because those are documented and taken as they are; it starts
+    a new answer there, tied to no earlier slice, and the documents say so.
+    The digests are lowercase hex only, so a cursor retyped in capitals is
+    refused. A
+    vector space's `kept` identifies its definition record (name,
+    definition, the position it was made at), not its vectors: putting or
+    deleting vectors leaves it unchanged, and a space dropped and made
+    again with the same definition at the same position shares it.
+    `search` and `similar` answer whole, so no cursor rests on it. Shown
+    by `a_keeping_rolled_back_and_kept_again_at_the_same_position_is_another_keeping`
+    (the review's finding), its dictionary twin and
+    `two_copies_that_diverged_give_their_keepings_two_identities`.
+  - *Freshness at a constant cost, once a call.* `is_fresh` walked the
+    journal's node and edge entries until it found one after the keeping:
+    all of them on an unchanged graph, twice a call (`structure.read`
+    in slices cost 1.9 times what it did). The journal now keeps the
+    position of its newest entry (`!new`, written in the same record as
+    the entries, set to 0 where the journal starts or starts again), and
+    `changes::changed_since(g, P)` answers "has a node or an edge changed
+    after P" with that one lookup and the refusal check, in the open view
+    (a rollback takes the record back with the entries). A journal
+    written before this has no such record and is walked as before. The
+    dispatcher's answer for the record a call reads is kept for the
+    length of the call (a thread-local, cleared however the call ends), so
+    the procedure's own check costs nothing. Shown by
+    `a_kept_colouring_said_fresh_equals_a_recomputation` (the review's
+    model, extended with rolled-back writes and keepings and `CLEAR`) and
+    measured below. The newest position adds 22 bytes to each record the
+    journal logs (a journaled property set logs 78 bytes instead of 56);
+    no record or frame is added, and the stored journal holds one record
+    of it in all, so its size per entry is unchanged. The cost on writes
+    is in `bench/KNOWLEDGE.md`. One consequence: a
+    journal reaches its first sweep after fewer entries than before
+    (`look_at` is a bound in log bytes), so the fixture of
+    `review_g5_cap.rs` that filled to the edge of a sweep now waits for
+    the journal to be idle.
+  - *Measured* (`bench` `kept-cost`, the 1,023,660-node manufacturing
+    graph in memory; a long journal is 300,000 nodes changed and changed
+    back, so the graph and what is kept are the same in both phases; best
+    of fifteen calls in ms; base the merge base, runs alternated, on a
+    loaded machine; the second pair below is the quieter):
+
+    | build | journal | station, kept dictionary | `structure.read`, one slice of 1,000 | `vector.search`, 20k x 32 |
+    |---|---|---|---|---|
+    | base | 0 | 4.07 / 4.04 | 0.48 / 0.47 | 1.95 / 1.93 |
+    | base | 300,000 | 12.44 / 10.18 | 8.76 / 8.29 | 1.34 / 1.17 |
+    | head | 0 | 3.28 / 2.47 | 0.32 / 0.20 | 1.90 / 1.31 |
+    | head | 300,000 | 3.88 / 2.11 | 0.33 / 0.20 | 1.91 / 1.24 |
+
+    Before, a long journal cost a slice of `read` 8 ms (two walks of
+    300,000 entries) and the station 6-8 ms; now a long journal costs what
+    an empty one does, and head is at or below base with an empty one.
+- **Under the budgets slice (G2, merged after the second review).** The
+  loops this slice added count through the extension's `step`: the
+  content digest is folded in the loop that already counts each node it
+  keeps, `expand` counts every node and edge of every root it walks
+  (its first slice walks all of them), the whole read of a version-1
+  colouring counts its rows, and the journal's newest position is one
+  more key in a record that is written anyway. Stopped by a step or a
+  time budget, each is the budget's error, never an end row, and leaves
+  the graph and every keyspace as they were; inside a block a stopped
+  read leaves it open and a stop after writing spends it
+  (`tests/kept_budget.rs`). The freshness the dispatcher works out for a
+  call is now keyed by the database's address, its end of log and its
+  pending digest as well as the record's position, and the guard puts
+  back what was there before (not nothing), so a nested call, a statement
+  on a second database on the same thread, or a call after a write cannot
+  read it, and a budget stop, an error or a panic cannot leave it set
+  (`the_known_freshness_is_for_one_database_one_state_and_one_call`).
+  Under the block rule a statement that fails after writing spends the
+  block and takes all of it: an answer with a slice read in that block
+  stays stale, one whose slices all read the committed state stays fresh,
+  and a failure that wrote nothing leaves the block's state, and so its
+  slices, as they were (`a_statement_failing_inside_a_block_leaves_the_answer_true`,
+  which before the merge failed a statement that wrote nothing and rolled
+  back by hand).
+- **`structure.expand` answers in slices (D6).** Positions are
+  `<root index>:<row>` (a chain: a row offset). A slice holds whole
+  instances unless one alone has more rows than the slice takes; every
+  row names its root, so a slice split inside an instance is still right
+  on its own. The first slice checks every root, as one call for all of
+  them does, so an answer that would be refused is refused at its first
+  slice; later slices walk only the roots they give. Its message counts
+  the instances, nodes, edges and slot values of the slice (the same
+  words; for one slice, the same numbers as before).
+- **`changes.release` answers a row**: `released`, `more` (entries left
+  at or below the floor, because `limit:` stopped it) and `oldest` (null
+  when the floor is a position of the open transaction). Its message is
+  unchanged.
+- **Facts stated only in a message, procedure by procedure** (each now
+  data, or why no caller needs it):
+  - `changes.since`: everything was data since G18. `changes.status`: data.
+    `changes.release`: how much, whether more, the floor: now data.
+    `changes.cap`: entries forgotten (no caller acts on it) and the floor
+    (`changes.status` gives it as data).
+  - `check.run`: counts and partial positions were data (summary rows,
+    end row); whether the database moved during it: now data.
+  - `structure.colors`: whether `depth: "stable"` stopped at the cap is in
+    the message; `summary: true` gives the counts per depth, from which it
+    follows (stable when the last two counts are equal), and a kept
+    colouring lists `stable`. Whether the database moved: now data.
+    `classes`: counts of nodes and classes in the message are summaries
+    of the rows. `read`, `classes` over a kept colouring: revision and
+    freshness now data. `stored`, `dictionaries`: data; `kept` added.
+    `drop`: how many records went (no caller acts on it).
+  - `templates`, `paths`, `plan`: counts and savings are in the rows; a
+    kept dictionary's revision and freshness, said in `plan`'s message:
+    now data in every call that reads one. `expand`: slices now data.
+  - `vector.search`, `similar`: whether the space is current, and the
+    counts with `counts: true`, were only in the message: the standing is
+    now `fresh` and `revision` in the end row; the counts are data in
+    `vector.spaces(counts: true)` and `vector.complete`. `vector.complete`
+    already answered a row (`complete` and the counts); the revision it
+    recorded at is `current_since` in `vector.spaces`. `put`, `delete`,
+    `drop`: how many (the caller gave them). `get`, `hashes`, `confirm`,
+    `stale`, `spaces`: data.
+- **One shape.** The fields are added for every procedure in the same
+  order with nulls; `End::parse` requires all nine. Messages keep their
+  wording, except that `expand`'s and a chain's may now end with the
+  `; more:` clause every sliced message has.
 
 ## Budgets for procedures (*built*, G2)
 
@@ -2096,7 +2368,9 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   (`confirm_refuses_an_id_given_twice`). Also added to `vector` for this
   slice: `vector::create` (a definition made from Rust), `unmark`, `has`,
   `metas_after` (a space's targets and revisions in slices), `touched`,
-  `delete_seen`, and `Target::bytes`/`from_bytes` made public.
+  `delete_seen`, `hold`/`release`/`held` (a space a writer has not
+  finished, never fresh), `def_key_of`, and `Target::bytes`/`from_bytes`
+  made public.
 - **Budgets (G2).** Under a budget, a run in pieces completes, and a call
   that runs out of budget costs at most its own work
   (`tests/embed_budget.rs`).
@@ -2111,23 +2385,43 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   - *Ending in time.* `meter::remaining()` (added to the budgets slice:
     steps and milliseconds left, counting nothing) is read at each
     record. A call ends its piece at the last record handled, as at
-    `limit:`, when what is left is no more than the most one record of
-    this run has taken (its own steps, not the vectors it wrote) plus
-    the writes still pending; under a time budget, once half of the time
-    is gone or less than twice the longest record is left. The most a
-    record takes is kept in the run record and, per graph object, space
-    and arguments, in the process.
-  - *Too little for one record* is refused before the record starts:
-    `the statement's step budget leaves N steps, and a record of this run
-    takes up to M ...: too little for one record; give max_steps of more
-    than ...` (and the same for time, when less is left than the
-    longest record seen, and for a call that takes more before its first
-    record than the budget leaves). Time is noisy: a run whose record once
-    took longer than a budget is refused that budget from then on. The first call of a
-    run knows nothing of a record's size: under too little it is stopped
-    (the budget's own error, as for any procedure), the stop teaches it,
-    and every later call under no more is refused. A run is never stopped
-    twice at the same place.
+    `limit:`, when the steps left are no more than the most one record of
+    this run has taken (its own steps, not the vectors it wrote) plus the
+    writes still pending; under a time budget, once half of the call's
+    time is gone or less than twice the longest record of this call is
+    left. Steps are exact and kept: the most a record takes is in the run
+    record, and, for a run whose stop came before its record could say so,
+    in the process (by graph object, space and arguments, forgotten when
+    the run finishes or the graph object goes: at most one entry for each
+    space of each live graph object). Time is never kept beyond the call
+    that measured it: it measures the machine as much as the record.
+  - *Too little for one record, by steps,* is refused before the record
+    starts: `the statement's step budget leaves N steps, and a record of
+    this run takes up to M ...: too little for one record; give max_steps
+    of more than ...` (and the same for a call that takes more before its
+    first record than the budget leaves). The first call of a run knows
+    nothing of a record's size: under too little it is stopped (the
+    budget's own error, as for any procedure), the stop teaches it, and
+    every later call under no more is refused. Under a step budget a run
+    is never stopped twice at the same place.
+  - *Too little, by time.* The first record of a call always starts; a
+    pause (a descheduled process, swapping) stops a call or ends its piece
+    early, and costs only that call. A call stopped by time before a
+    record finished, three times in a row at the same place (the same
+    cursor, or a run's first call), is followed by one refusal there under
+    no more time: `the statement's time budget was spent before a record
+    of this run finished, 3 times in a row at this place, with up to B ms
+    each: too little for one record; give max_millis of more than 2B`.
+    The count is forgotten at that refusal, at any answer for that space
+    and arguments, and with the graph object, so a fresh run, or the same
+    place later, is never refused for what an earlier run, call or space
+    measured. A run under a budget comfortably enough for its records
+    completes whatever pauses happen, unless three calls in a row at one
+    place are each paused past the budget
+    (`pauses_of_any_length_anywhere_never_stop_a_run_with_time_enough`,
+    `a_time_budget_too_small_is_said_within_a_few_calls_with_a_number`:
+    on `meter::test_clock`, a clock only tests move, with each record's
+    time set by `embed::on_record`, so neither depends on the machine).
   - *A stop costs only its call.* A stop is an error, never an early end:
     the statement rolls back what the call wrote to the database, and the
     call's scratch changes were never written back (they stay in the page
@@ -2142,6 +2436,43 @@ measured by `mfg-bench --only embed`; the user-facing description is in
     `ext_write` and `vector` writes inside the statement, its scratch is
     not the database, and it runs no `BEGIN`, `COMMIT`, `COMPACT` or
     importer, so nothing in it meets `refuse_in_block`.
+- **The end row (merged with the freshness slice).** An embed call is an
+  answer in slices about a kept record: the space it writes.
+  - `kept`: the keeping of the space's definition record, as
+    `vector.spaces` and `vector.search` name the space; the same in every
+    slice of a run, another once the space is dropped and made again.
+  - `revision`: the committed revision the call read.
+  - `fresh`: `stale` while the run is in progress (the space holds, where
+    the run has not reached, vectors from before it or none); `unknown`
+    when the run has finished, as `vector.search` says until
+    `vector.complete` records the space. Never `fresh`.
+  - `next`: `run:<token>.<call>`, sealed by `slices::seal` to the question
+    and the space's keeping, with the check digest: a cursor changed in
+    any character, cut short, spliced from two, or typed without its seal
+    is refused as malformed, never continued. One a later call of the
+    run has superseded answers `replaced`.
+  - A space a run is writing is *held* (`vector::hold`, a record `h` of
+    the space, written with the run's first call and removed with its
+    last): until the run finishes, no search, count or `vector.complete`
+    takes the space for fresh, however the run is cut short, cancelled or
+    left (`fresh: "require"` is refused as `stale`). Dropping the space
+    removes it.
+  - Tests: `tests/embed_end_row.rs`.
+- **Identities (D10).** What the extension makes or compares, and why no
+  rollback, crash and recovery, image, replica or second database at the
+  same address makes two different things look the same:
+
+  | identity | made of | why not |
+  |---|---|---|
+  | run token | process id, graph object number, a count in the process, 8 random bytes | live only in the process's map against the graph object that made it: a reopened, recovered, copied or replicated database, or another at the same address, is another object, and its call answers `replaced`; a rolled-back run's marker is gone with it, and a new run never gets the same token |
+  | the run's nonce | 8 random bytes and a count, written into the database's run marker by every call that writes, in its statement, and into the run record beside the database | a call rolled back after it returned leaves the marker with the previous nonce, so its record no longer matches and the next call answers `replaced`, whatever log positions the database reaches. **Fixed here:** before, "nothing written since" was the log position alone, which a rollback hands out again (`a_call_rolled_back_after_it_returned_is_never_carried_on`) |
+  | cursor | token, the call that gave it, the question's digest, the space's keeping, the revision, a check digest | the call number refuses a cursor a later call superseded (`an_older_cursor_of_a_run_is_refused_once_a_later_call_gave_another`); the keeping is the definition record's content (number, creation, arguments), and a definition made again identically after a rollback is still reached only through a token |
+  | last finished run (`d`) | space number, creation, the log position the run ended at | written in the statement of the run's last writes, so it exists only where they do; an update reads the change journal since its position, which answers only for its own lineage (otherwise a full run, or the refusal) |
+  | busy mark | the run record beside one graph object | never shared and never copied: a call of another object cannot open it |
+  | unfinished update (`p`), touched groups (`T`), pool membership (`m`, `M`) | space number, creation, arguments' digest, positions of `vector`'s last put and removal | written in the same statements as the vectors they describe, and compared with `vector`'s record of its last put and removal, written in the same statements: a rollback takes both |
+  | remembered stops and record sizes (the process memo) | graph object number (never reused in a process), space name, arguments' digest | decide only a budget (a refusal or an earlier end of a piece), never what a run writes; forgotten with the graph object, when the run finishes (steps), at any answer and at the refusal (time) |
+  | space number and creation | `vector`'s committed count, and the log position the space was made at | both handed out again by a rollback of the transaction that made the space, but everything naming them is written in that transaction and goes with it, except the scratch, which is reached only through a token; a committed count is never handed out again in its lineage |
+
 - **Left out, as planned:** trained embeddings (`walks`, `graph2vec`),
   subtree counts (`wl`), networks trained by gradient descent, an
   approximate index, text models (the benchmark's stand-in text vector is
@@ -2247,3 +2578,4 @@ tests, and adds its section to `docs/EXTENSIONS.md` and its numbers to
 | G16 | `context`: compact form, dictionaries, expansion, version | G8, G15 |
 | G17 | an approximate vector index, if G14 calls for one | G14 |
 | G18 | committed watermarks; one shape, as data, for answers in slices (*built*) | G5, G6, G8 |
+| G19 | what a caller acts on is data; cursors sealed to a keeping; `expand` in slices (*built*) | G18 |

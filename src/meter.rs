@@ -105,7 +105,7 @@ impl Drop for MeterGuard {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if p.stopped.is_none() && p.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            if p.stopped.is_none() && p.deadline.is_some_and(|d| now() >= d) {
                 p.stopped = Some(Stop::Time);
             }
             p
@@ -127,7 +127,7 @@ pub(crate) fn meter(limits: &QueryLimits) -> MeterGuard {
             #[cfg(not(target_arch = "wasm32"))]
             deadline: limits
                 .max_millis
-                .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms)),
+                .map(|ms| now() + std::time::Duration::from_millis(ms)),
             #[cfg(not(target_arch = "wasm32"))]
             millis: limits.max_millis.unwrap_or(0),
             steps_left: limits.max_steps.unwrap_or(u64::MAX),
@@ -412,10 +412,9 @@ pub fn remaining() -> Option<(Option<u64>, Option<u64>)> {
     let credit = CREDIT.with(|c| c.get()).min(CHUNK);
     let steps = (m.steps_left < u64::MAX / 2).then(|| m.steps_left.saturating_add(credit));
     #[cfg(not(target_arch = "wasm32"))]
-    let millis = m.deadline.map(|d| {
-        d.saturating_duration_since(std::time::Instant::now())
-            .as_millis() as u64
-    });
+    let millis = m
+        .deadline
+        .map(|d| d.saturating_duration_since(now()).as_millis() as u64);
     #[cfg(target_arch = "wasm32")]
     let millis = None;
     Some((steps, millis))
@@ -424,6 +423,52 @@ pub fn remaining() -> Option<(Option<u64>, Option<u64>)> {
 /// Whether the running statement has been stopped by its budget.
 pub fn stopped() -> bool {
     METER.with(|cell| cell.get().is_some_and(|m| m.stopped.is_some()))
+}
+
+/// Whether the running statement was stopped by its time budget (not its
+/// step budget).
+pub fn stopped_by_time() -> bool {
+    METER.with(|cell| {
+        cell.get()
+            .is_some_and(|m| matches!(m.stopped, Some(Stop::Time)))
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// A clock tests drive by hand: the instant it was set, and the
+    /// milliseconds moved since. None: the real clock.
+    static TEST_CLOCK: Cell<Option<(std::time::Instant, u64)>> = const { Cell::new(None) };
+}
+
+/// The time budgets' clock: the real one, or this thread's test clock.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn now() -> std::time::Instant {
+    match TEST_CLOCK.with(|c| c.get()) {
+        Some((at, ms)) => at + std::time::Duration::from_millis(ms),
+        None => std::time::Instant::now(),
+    }
+}
+
+/// For tests only: put the time budgets on this thread on a clock that
+/// stands still until [`advance_test_clock`] moves it (true), or back on
+/// the real clock (false). With it, how long work takes is what the test
+/// says, never how busy the machine is.
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn test_clock(on: bool) {
+    TEST_CLOCK.with(|c| c.set(on.then(|| (std::time::Instant::now(), 0))));
+}
+
+/// For tests only: move this thread's test clock on by `ms`.
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn advance_test_clock(ms: u64) {
+    TEST_CLOCK.with(|c| {
+        if let Some((at, t)) = c.get() {
+            c.set(Some((at, t + ms)));
+        }
+    });
 }
 
 #[cold]
@@ -449,7 +494,7 @@ fn refill(n: u64) -> Result<()> {
         m.steps_left -= n;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(d) = m.deadline {
-            if std::time::Instant::now() >= d {
+            if now() >= d {
                 m.stopped = Some(Stop::Time);
                 cell.set(Some(m));
                 return Err(m.error(Stop::Time));
