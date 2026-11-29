@@ -31,6 +31,8 @@
 //! | `!n` | the next space number (4 bytes) |
 //! | `!d<name>` | a space's definition ([`Space`]) |
 //! | `c<space>` | its count, bytes and the revision it last changed at ([`Stats`]) |
+//! | `w<space>` | the positions of its last put and its last removal the journal does not see ([`Touched`]) |
+//! | `x<space><target>` | a tombstone: the position a target's vector was removed at by [`delete`] (not by its node's or edge's delete), until it is given one again or is deleted |
 //! | `v<space><target>` | the vector: `dims` little-endian 32-bit floats, nothing else |
 //! | `m<space><target>` | the revision it was written at (8 bytes), then the source hash, if any |
 //!
@@ -533,23 +535,32 @@ pub struct Stats {
     pub bytes: u64,
     /// The log position of the last change to the space.
     pub changed: u64,
+    /// Tombstones held (their bytes are in `bytes`).
+    pub tombs: u64,
 }
 
 impl Stats {
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(24);
+        let mut out = Vec::with_capacity(32);
         out.extend_from_slice(&self.count.to_be_bytes());
         out.extend_from_slice(&self.bytes.to_be_bytes());
         out.extend_from_slice(&self.changed.to_be_bytes());
+        if self.tombs > 0 {
+            out.extend_from_slice(&self.tombs.to_be_bytes());
+        }
         out
     }
     fn decode(b: &[u8]) -> Option<Stats> {
         let mut r = Rd { b, at: 0 };
-        let s = Stats {
+        let mut s = Stats {
             count: r.u64()?,
             bytes: r.u64()?,
             changed: r.u64()?,
+            tombs: 0,
         };
+        if r.at < b.len() {
+            s.tombs = r.u64()?;
+        }
         (r.at == b.len()).then_some(s)
     }
 }
@@ -562,13 +573,14 @@ pub enum Target {
 }
 
 impl Target {
-    fn bytes(&self) -> Vec<u8> {
+    /// The bytes a target is filed under: an id big-endian, a key as is.
+    pub fn bytes(&self) -> Vec<u8> {
         match self {
             Target::Id(id) => id.to_be_bytes().to_vec(),
             Target::Key(k) => k.as_bytes().to_vec(),
         }
     }
-    fn from_bytes(of: Of, b: &[u8]) -> Option<Target> {
+    pub fn from_bytes(of: Of, b: &[u8]) -> Option<Target> {
         match of {
             Of::Key => Some(Target::Key(String::from_utf8(b.to_vec()).ok()?)),
             _ => Some(Target::Id(u64::from_be_bytes(b.try_into().ok()?))),
@@ -648,6 +660,12 @@ fn step(n: u64) -> Result<()> {
     crate::meter::steps(n)
 }
 
+/// The key of a space's definition record, whose keeping names the space
+/// in an end row's `kept`.
+pub fn def_key_of(name: &str) -> Vec<u8> {
+    def_key(name)
+}
+
 fn def_key(name: &str) -> Vec<u8> {
     let mut k = b"!d".to_vec();
     k.extend_from_slice(name.as_bytes());
@@ -712,6 +730,31 @@ pub fn get(g: &Graph, s: &Space, t: &Target) -> Option<(Vec<f32>, Meta)> {
     let meta = Meta::decode(&g.ext_get(NS, &rec_key(b'm', s.sid, &tb))?)?;
     let v = g.ext_get(NS, &rec_key(b'v', s.sid, &tb))?;
     Some((unpack(&v), meta))
+}
+
+/// Whether a target has a vector in the space (one lookup, no vector read).
+pub fn has(g: &Graph, s: &Space, t: &Target) -> bool {
+    g.ext_get(NS, &rec_key(b'm', s.sid, &t.bytes())).is_some()
+}
+
+/// Up to `limit` of a space's vectors after the target `after` (its
+/// bytes), in target order: each target's bytes and the revision it was
+/// written at. Reads metadata only.
+pub fn metas_after(
+    g: &Graph,
+    s: &Space,
+    after: Option<&[u8]>,
+    limit: usize,
+) -> Vec<(Vec<u8>, u64)> {
+    let prefix = rec_key(b'm', s.sid, &[]);
+    let from = after.map(|a| rec_key(b'm', s.sid, a));
+    let mut out = Vec::new();
+    g.ext_scan_after(NS, &prefix, from.as_deref(), &mut |k, v| {
+        let rev = Meta::decode(v).map_or(u64::MAX, |m| m.revision);
+        out.push((k[5..].to_vec(), rev));
+        out.len() < limit
+    });
+    out
 }
 
 fn unpack(b: &[u8]) -> Vec<f32> {
@@ -848,6 +891,8 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
     let rev = g.log_end();
     let mut st = stats(g, s);
     let mut puts = Vec::new();
+    // A target given a vector again has no tombstone.
+    let mut tombs = Vec::new();
     let mut done = Put::default();
     for (tb, packed, hash) in plan {
         let mk = rec_key(b'm', s.sid, &tb);
@@ -870,6 +915,7 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
                     (rec_bytes(vk.len(), packed.len()) + rec_bytes(mk.len(), meta.len())) as u64;
             }
         }
+        tombs.push(rec_key(b'x', s.sid, &tb));
         puts.push((vk, packed));
         puts.push((mk, meta));
         done.written += 1;
@@ -878,15 +924,46 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
         return Ok(done);
     }
     st.changed = rev;
+    // Looked up only when the space holds tombstones at all, so a put into
+    // a space without (every space nothing is derived from) costs nothing.
+    let tombs: Vec<Vec<u8>> = if st.tombs > 0 {
+        tombs
+            .into_iter()
+            .filter(|k| g.ext_get(NS, k).is_some())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for k in &tombs {
+        st.tombs = st.tombs.saturating_sub(1);
+        st.bytes = st.bytes.saturating_sub(rec_bytes(k.len(), 8) as u64);
+    }
     puts.push((stats_key(s.sid), st.encode()));
-    g.ext_write(NS, puts, Vec::new())?;
+    let t = Touched {
+        put: rev,
+        ..touched(g, s)
+    };
+    puts.push((touched_key(s.sid), t.encode()));
+    g.ext_write(NS, puts, tombs)?;
     Ok(done)
 }
 
-/// Remove the vectors of `targets` that exist; returns how many.
+/// Remove the vectors of `targets` that exist; returns how many. Moves
+/// [`touched`]'s `removed`. In a space of nodes (the only kind another
+/// space can be derived from) each removal leaves a tombstone
+/// (`x<space><id>`: the position it was removed at), so that whatever is
+/// derived from the space can find what it lost ([`removed_after`]); it
+/// goes when the node is given a vector again or is deleted, so a space
+/// holds at most one tombstone a node of the graph. Tombstones are counted
+/// in the space's `bytes` and `tombstones`.
 pub fn delete(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
+    delete_inner(g, s, targets, true)
+}
+
+fn delete_inner(g: &mut Graph, s: &Space, targets: &[Target], note: bool) -> Result<u64> {
     let mut st = stats(g, s);
     let mut dels = Vec::new();
+    let mut tbs = Vec::new();
     let mut n = 0;
     for t in targets {
         step(1)?;
@@ -902,6 +979,7 @@ pub fn delete(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
         );
         dels.push(mk);
         dels.push(vk);
+        tbs.push(tb);
         n += 1;
     }
     if n > 0 {
@@ -909,9 +987,92 @@ pub fn delete(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
         // A removed vector may leave a node of the labels without one: the
         // space is no longer known to be complete.
         dels.push(mark_key(s.sid));
-        g.ext_write(NS, vec![(stats_key(s.sid), st.encode())], dels)?;
+        let mut puts = vec![(stats_key(s.sid), st.encode())];
+        if note {
+            let t = Touched {
+                removed: st.changed,
+                ..touched(g, s)
+            };
+            puts.push((touched_key(s.sid), t.encode()));
+            if s.of == Of::Node {
+                for tb in &tbs {
+                    let k = rec_key(b'x', s.sid, tb);
+                    st.tombs += 1;
+                    st.bytes += rec_bytes(k.len(), 8) as u64;
+                    puts.push((k, st.changed.to_be_bytes().to_vec()));
+                }
+                puts[0] = (stats_key(s.sid), st.encode());
+            }
+        }
+        g.ext_write(NS, puts, dels)?;
     }
     Ok(n)
+}
+
+/// Up to `limit` tombstones of a space after the target `after` (its
+/// bytes), in target order: each target that lost its vector, and the
+/// position it lost it at ([`delete`]).
+pub fn removed_after(
+    g: &Graph,
+    s: &Space,
+    after: Option<&[u8]>,
+    limit: usize,
+) -> Vec<(Vec<u8>, u64)> {
+    let prefix = rec_key(b'x', s.sid, &[]);
+    let from = after.map(|a| rec_key(b'x', s.sid, a));
+    let mut out = Vec::new();
+    g.ext_scan_after(NS, &prefix, from.as_deref(), &mut |k, v| {
+        let rev = <[u8; 8]>::try_from(v).map_or(u64::MAX, u64::from_be_bytes);
+        out.push((k[5..].to_vec(), rev));
+        out.len() < limit
+    });
+    out
+}
+
+/// Where a space was last changed in ways the change journal does not
+/// record: the position of its last `put` (`put`) and of its last removal
+/// that was not a deleted node's or edge's (`removed`); 0 for never.
+/// Kept as `w<space>` beside the count. Procedures that derive one space
+/// from another (`embed`) read it to tell which source vectors changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Touched {
+    pub put: u64,
+    pub removed: u64,
+}
+
+impl Touched {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = self.put.to_be_bytes().to_vec();
+        out.extend_from_slice(&self.removed.to_be_bytes());
+        out
+    }
+    fn decode(b: &[u8]) -> Option<Touched> {
+        (b.len() == 16).then(|| Touched {
+            put: u64::from_be_bytes(b[..8].try_into().unwrap()),
+            removed: u64::from_be_bytes(b[8..].try_into().unwrap()),
+        })
+    }
+}
+
+fn touched_key(sid: u32) -> Vec<u8> {
+    rec_key(b'w', sid, &[])
+}
+
+/// See [`Touched`].
+pub fn touched(g: &Graph, s: &Space) -> Touched {
+    g.ext_get(NS, &touched_key(s.sid))
+        .and_then(|b| Touched::decode(&b))
+        .unwrap_or_default()
+}
+
+/// Remove the record that a space is complete, if there is one: what
+/// rewrites a space in several statements says, until it is recorded
+/// again, that it is not known to be current.
+pub fn unmark(g: &mut Graph, s: &Space) -> Result<()> {
+    if g.ext_get(NS, &mark_key(s.sid)).is_some() {
+        g.ext_write(NS, Vec::new(), vec![mark_key(s.sid)])?;
+    }
+    Ok(())
 }
 
 /// Mark as current the stored vectors whose source hash equals the one
@@ -929,6 +1090,15 @@ pub fn confirm(
             "{} ids in one confirm; give at most {MAX_BATCH} a call",
             items.len()
         )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (t, _) in items {
+        if !seen.insert(t) {
+            return Err(Error::Msg(format!(
+                "{} appears twice in one confirm; give each once",
+                t.show(s.of)
+            )));
+        }
     }
     let rev = g.log_end();
     let mut puts = Vec::new();
@@ -1092,17 +1262,24 @@ pub struct Tally {
     pub unknown: u64,
     /// Nodes of the space's labels with no vector.
     pub missing: u64,
+    /// Held by a writer that has not finished ([`hold`]): whatever its
+    /// vectors say one by one, the space as a whole is part written.
+    pub held: bool,
 }
 
 impl Tally {
     pub fn clean(&self) -> bool {
-        self.stale == 0 && self.unknown == 0 && self.missing == 0
+        self.stale == 0 && self.unknown == 0 && self.missing == 0 && !self.held
     }
     fn say(&self) -> String {
-        format!(
+        let mut out = format!(
             "stale {}, missing {}, unknown {}",
             self.stale, self.missing, self.unknown
-        )
+        );
+        if self.held {
+            out.push_str(", and a writer that has not finished holds it");
+        }
+        out
     }
 }
 
@@ -1183,7 +1360,10 @@ fn has_vector(g: &Graph, s: &Space, id: u64) -> bool {
 /// none. Reads every vector's metadata and journal entry, and every member
 /// of its labels.
 pub fn tally(g: &Graph, s: &Space, judge: &Judge) -> Result<Tally> {
-    let mut t = Tally::default();
+    let mut t = Tally {
+        held: held(g, s).is_some(),
+        ..Tally::default()
+    };
     each_record(g, b'm', s, None, &mut |tb, v| {
         let rev = Meta::decode(v).map_or(u64::MAX, |m| m.revision);
         match judge.judge(g, tb, rev).0 {
@@ -1206,6 +1386,38 @@ pub fn tally(g: &Graph, s: &Space, judge: &Judge) -> Result<Tally> {
 
 fn mark_key(sid: u32) -> Vec<u8> {
     rec_key(b'k', sid, &[])
+}
+
+fn hold_key(sid: u32) -> Vec<u8> {
+    rec_key(b'h', sid, &[])
+}
+
+/// Say that `who` (as a caller reads it, say "an embed run") is writing
+/// space `s` and has not finished: until [`release`], no search, count or
+/// `vector.complete` takes the space for fresh, whatever its vectors say
+/// one by one. Written in the caller's statement, so a rollback takes it
+/// back with the writes it covers. Also forgets that the space was
+/// recorded complete.
+pub fn hold(g: &mut Graph, s: &Space, who: &str) -> Result<()> {
+    let mut dels = Vec::new();
+    if g.ext_get(NS, &mark_key(s.sid)).is_some() {
+        dels.push(mark_key(s.sid));
+    }
+    g.ext_write(NS, vec![(hold_key(s.sid), who.as_bytes().to_vec())], dels)
+}
+
+/// The writer finished, or gave up: see [`hold`].
+pub fn release(g: &mut Graph, s: &Space) -> Result<()> {
+    if g.ext_get(NS, &hold_key(s.sid)).is_some() {
+        g.ext_write(NS, Vec::new(), vec![hold_key(s.sid)])?;
+    }
+    Ok(())
+}
+
+/// Who holds space `s`, if anyone does: see [`hold`].
+pub fn held(g: &Graph, s: &Space) -> Option<String> {
+    g.ext_get(NS, &hold_key(s.sid))
+        .map(|v| String::from_utf8_lossy(&v).into_owned())
 }
 
 /// Whether a space is known to be entirely fresh, answered at a constant
@@ -1673,7 +1885,7 @@ fn create_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             "follows: 'edges' says a node's vector changes with the node's edges, so it applies to spaces of nodes only".into(),
         ));
     }
-    let mut def = Space {
+    let def = Space {
         name: name.clone(),
         sid: 0,
         dims,
@@ -1690,11 +1902,41 @@ fn create_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         at: opt_text(a, "at"),
         created: g.log_end(),
     };
+    let (def, made) = create(g, def)?;
+    if !made {
+        return Ok(QueryResult::message(format!(
+            "vector space '{name}' already exists with this definition"
+        )));
+    }
+    let mut r = QueryResult::message(format!(
+        "created vector space '{name}': {dims} dims, {}{}, of {}s",
+        metric.name(),
+        if def.normalized { ", normalized" } else { "" },
+        of.name()
+    ));
+    r.touched = 1;
+    Ok(r)
+}
+
+/// Make a space from a definition (its `sid` and `created` are set here),
+/// or find the one of that name with the same definition; returns it and
+/// whether it was made. Another definition under the name is refused.
+pub fn create(g: &mut Graph, mut def: Space) -> Result<(Space, bool)> {
+    let name = def.name.clone();
+    if name.is_empty() || name.len() > MAX_NAME {
+        return Err(Error::Msg(format!(
+            "space: a name is 1 to {MAX_NAME} bytes"
+        )));
+    }
+    if def.dims == 0 || def.dims > MAX_DIMS {
+        return Err(Error::Msg(format!(
+            "dims: give the number of elements a vector has, 1 to {MAX_DIMS}"
+        )));
+    }
+    def.created = g.log_end();
     if let Some(old) = space(g, &name) {
         if old.same_as(&def) {
-            return Ok(QueryResult::message(format!(
-                "vector space '{name}' already exists with this definition"
-            )));
+            return Ok((old, false));
         }
         return Err(Error::Msg(format!(
             "vector space '{name}' exists with another definition, and changing it would make its vectors incomparable; CALL vector.drop(space: '{name}') and create it again"
@@ -1714,6 +1956,7 @@ fn create_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         count: 0,
         bytes: 0,
         changed: def.created,
+        tombs: 0,
     };
     g.ext_write(
         NS,
@@ -1724,21 +1967,14 @@ fn create_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         ],
         Vec::new(),
     )?;
-    let mut r = QueryResult::message(format!(
-        "created vector space '{name}': {dims} dims, {}{}, of {}s",
-        metric.name(),
-        if def.normalized { ", normalized" } else { "" },
-        of.name()
-    ));
-    r.touched = 1;
-    Ok(r)
+    Ok((def, true))
 }
 
 fn drop_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let name = name_arg(a)?;
     let s = space_or_err(g, &name)?;
     let mut n = 0u64;
-    for tag in *b"mv" {
+    for tag in *b"mvx" {
         loop {
             let mut dels = Vec::new();
             g.ext_scan(NS, &rec_key(tag, s.sid, &[]), &mut |k, _| {
@@ -1758,7 +1994,13 @@ fn drop_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     g.ext_write(
         NS,
         Vec::new(),
-        vec![def_key(&name), stats_key(s.sid), mark_key(s.sid)],
+        vec![
+            def_key(&name),
+            stats_key(s.sid),
+            mark_key(s.sid),
+            touched_key(s.sid),
+            hold_key(s.sid),
+        ],
     )?;
     let mut r = QueryResult::message(format!("dropped vector space '{name}' and its {n} vectors"));
     r.touched = 1;
@@ -1818,6 +2060,7 @@ fn spaces_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             cur.since().map_or(Value::Null, |v| Value::Int(v as i64)),
         ];
         row.extend(tallied);
+        row.push(Value::Int(st.tombs as i64));
         row.push(g.ext_get(NS, &def_key(&s.name)).map_or(Value::Null, |raw| {
             Value::Text(slices::keeping_hex(slices::keeping("space", &s.name, &raw)))
         }));
@@ -1846,6 +2089,7 @@ fn spaces_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         "stale",
         "missing",
         "unknown",
+        "tombstones",
         "kept",
     ];
     let mut r = QueryResult::table(cols.iter().map(|c| c.to_string()).collect(), rows);
@@ -2197,10 +2441,24 @@ fn search_result(
             Some(why),
         ))
     };
-    let mut standing = match cur {
-        Current::Yes { .. } => slices::Freshness::Fresh,
+    // A space a writer holds is part written: stale, from the record.
+    let holder = held(g, s);
+    let mut standing = match (&holder, &cur) {
+        (Some(_), _) => slices::Freshness::Stale,
+        (None, Current::Yes { .. }) => slices::Freshness::Fresh,
         _ => slices::Freshness::Unknown,
     };
+    if require {
+        if let Some(h) = &holder {
+            return refuse(
+                about(standing),
+                format!(
+                    "space '{}' is being written by {h}, which has not finished; with fresh: \"require\" that is an error. Carry the run on to its end first",
+                    s.name
+                ),
+            );
+        }
+    }
     if require {
         if let Some((f, why)) = &from {
             if *f != Fresh::Fresh {
@@ -2226,7 +2484,7 @@ fn search_result(
         let t = tally(g, s, &judge)?;
         standing = if t.clean() {
             slices::Freshness::Fresh
-        } else if t.stale > 0 || t.missing > 0 {
+        } else if t.stale > 0 || t.missing > 0 || t.held {
             slices::Freshness::Stale
         } else {
             slices::Freshness::Unknown
@@ -2526,7 +2784,17 @@ fn stale_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
 /// Remove the vectors a deleted node or edge had, in every space about it.
 fn forget(g: &mut Graph, of: Of, id: u64) -> Result<()> {
     for s in spaces(g).into_iter().filter(|s| s.of == of) {
-        delete(g, &s, &[Target::Id(id)])?;
+        // The journal records the delete: no tombstone, and none is kept.
+        delete_inner(g, &s, &[Target::Id(id)], false)?;
+        let mut st = stats(g, &s);
+        if st.tombs > 0 {
+            let tk = rec_key(b'x', s.sid, &id.to_be_bytes());
+            if g.ext_get(NS, &tk).is_some() {
+                st.tombs -= 1;
+                st.bytes = st.bytes.saturating_sub(rec_bytes(tk.len(), 8) as u64);
+                g.ext_write(NS, vec![(stats_key(s.sid), st.encode())], vec![tk])?;
+            }
+        }
     }
     Ok(())
 }
@@ -2614,6 +2882,7 @@ impl Extension for Vector {
                         count: 0,
                         bytes: 0,
                         changed: now,
+                        tombs: 0,
                     };
                     (stats_key(s.sid), st.encode())
                 })
@@ -2639,7 +2908,7 @@ fn check_vectors(g: &Graph, probe: &mut super::check::Probe) -> Result<bool> {
     let end = g.log_end();
     let by_sid: BTreeMap<u32, Space> = spaces(g).into_iter().map(|s| (s.sid, s)).collect();
     // Per space: vectors, metadata records, bytes, as found.
-    let mut found: BTreeMap<u32, (u64, u64, u64)> = BTreeMap::new();
+    let mut found: BTreeMap<u32, (u64, u64, u64, u64)> = BTreeMap::new();
     let mut after: Option<Vec<u8>> = probe.after().map(|a| a.to_vec());
     loop {
         let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -2661,7 +2930,7 @@ fn check_vectors(g: &Graph, probe: &mut super::check::Probe) -> Result<bool> {
     }
     if whole {
         for (sid, s) in &by_sid {
-            let (vs, ms, bytes) = found.get(sid).copied().unwrap_or_default();
+            let (vs, ms, bytes, tombs) = found.get(sid).copied().unwrap_or_default();
             let st = match g
                 .ext_get(NS, &stats_key(*sid))
                 .and_then(|b| Stats::decode(&b))
@@ -2676,7 +2945,7 @@ fn check_vectors(g: &Graph, probe: &mut super::check::Probe) -> Result<bool> {
                     continue;
                 }
             };
-            if st.count != vs || st.count != ms || st.bytes != bytes {
+            if st.count != vs || st.count != ms || st.bytes != bytes || st.tombs != tombs {
                 probe.found(
                     "count",
                     format!("space {}", s.name),
@@ -2695,7 +2964,7 @@ fn check_record(
     g: &Graph,
     probe: &mut super::check::Probe,
     by_sid: &BTreeMap<u32, Space>,
-    found: &mut BTreeMap<u32, (u64, u64, u64)>,
+    found: &mut BTreeMap<u32, (u64, u64, u64, u64)>,
     end: u64,
     k: &[u8],
     v: &[u8],
@@ -2764,6 +3033,33 @@ fn check_record(
                 );
             }
         }
+        b'x' if s.of == Of::Node && tb.len() == 8 => {
+            let e = found.entry(sid).or_default();
+            e.2 += rec_bytes(k.len(), v.len()) as u64;
+            e.3 += 1;
+            if v.len() != 8 {
+                bad(probe, "a tombstone that does not decode");
+            } else if u64::from_be_bytes(v.try_into().unwrap()) > end {
+                probe.found(
+                    "future",
+                    handle(),
+                    format!("removed at a position past the log's end at {end}"),
+                );
+            }
+        }
+        b'h' if tb.is_empty() => {}
+        b'w' if tb.is_empty() => match Touched::decode(v) {
+            None => bad(
+                probe,
+                "a space's record of its last put and removal that does not decode",
+            ),
+            Some(t) if t.put > end || t.removed > end => probe.found(
+                "future",
+                format!("space {}", s.name),
+                format!("put or removed at a position past the log's end at {end}"),
+            ),
+            Some(_) => {}
+        },
         b'c' if tb.is_empty() => match Stats::decode(v) {
             None => bad(probe, "a space's count record that does not decode"),
             Some(st) if st.changed > end => probe.found(

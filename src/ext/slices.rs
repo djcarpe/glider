@@ -65,8 +65,12 @@ pub enum Reason {
     /// `fresh: "require"` was asked and the kept record (or the vector
     /// space) is not known to be fresh; the end row's `fresh` says which.
     Stale,
-    /// A cursor into a kept record continues a keeping that is gone: the
-    /// record was kept again or dropped since the answer's first slice.
+    /// What the cursor continues is gone: a kept record kept again or
+    /// dropped since the answer's first slice, or an `embed` run that
+    /// cannot be carried on (another run replaced it or it ended, the graph
+    /// or its sources changed since its last call, its last call failed
+    /// after writing beside the database, or its working state is not this
+    /// database object's). Either way: ask again without `after:`.
     Replaced,
     /// The kept record was kept by an earlier version that does not record
     /// what it holds, so no slice of it can be told to come from the same

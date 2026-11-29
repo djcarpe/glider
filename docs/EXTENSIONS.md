@@ -117,8 +117,8 @@ functions work in any expression as `<extension>.<function>(...)`.
 
 A procedure that answers a piece at a time (`changes.since`, `check.run`,
 `structure.colors`, `classes`, `read`, `templates`, `paths`, `plan` and
-`expand`, and `vector.stale` and `vector.spaces`) gives the facts a caller
-needs to go on as data, in one shape for all of them. Procedures that answer one
+`expand`, `vector.stale` and `vector.spaces`, and `embed.fastrp`,
+`propagate`, `pool` and `edges`) gives the facts a caller needs to go on as data, in one shape for all of them. Procedures that answer one
 row an id or a bounded `top` (`vector.get`, `hashes`, `confirm`,
 `search`, `similar`) end with the same end row, always complete. This is part of the contract; the message beside the table says the
 same in words, but its wording is not, and may change.
@@ -173,12 +173,12 @@ same in words, but its wording is not, and may change.
   | `ahead` | the revision is past the committed revision (inside an open transaction too, whatever the end of its log) |
   | `restarting` | positions went back (a copy of a later state, another line of history): the journal is forgetting what it holds and answers nothing until it starts again |
 
-  and two are a kept record's:
+  and three are a kept record's (`replaced` an `embed` run's too):
 
   | reason | the question is not answered because |
   |---|---|
   | `stale` | `fresh: "require"` was asked and the kept record (or the space searched) is not known to be fresh; `kept`, `revision` and `fresh` say which keeping and how it stands, and the message is the one the error used to carry. Recompute it, or ask with `fresh: "report"` |
-  | `replaced` | the cursor continues a keeping of the record that is gone: it was kept again or dropped since the answer's first slice. Ask again from the start, without `after:` |
+  | `replaced` | what the cursor continues is gone: a keeping of the record kept again or dropped since the answer's first slice, or an `embed` run that can no longer be carried on (another call started it again or it finished, a later call of it gave another cursor, a node, an edge or a source or target space changed since its last call, its last call failed after writing beside the database or was rolled back after it returned, or its working state is not this database object's: reopened, recovered, restored or replicated). Either way ask again from the start, without `after:`; an `embed` update asked again starts from the last finished run |
   | `keep_again` | the record was kept by an earlier version that does not record what it holds, so it is answered only whole, and this answer does not fit in one slice; no cursor is handed out. Keep it again (`structure.colors(store:)` or `structure.plan(store:)`), then read it in slices |
 
   For every journal reason but `ahead`, rebuild what was derived from a scan of the
@@ -340,6 +340,12 @@ nothing to set up for either.
   `glider::meter::Count` and pick the counter once:
   `if meter::active() { run(g, Tally::new()) } else { run(g, Free) }`; with
   `Free` every count compiles away, as the built-in algorithms do.
+- **Ending a piece in time.** A procedure that answers in slices can end
+  its piece before the budget runs out, as it does at `limit:`, rather
+  than be stopped: `glider::meter::remaining()` gives the steps and
+  milliseconds the statement has left (`None` for one that has no such
+  budget, and `None` outside a metered statement), counting nothing.
+  `embed` reads it at each record (docs/DERIVED.md, "embed", Budgets).
 - **Functions** cannot return an error. Each evaluation counts one step by
   itself; one that does more counts it with `ext::spent(n)`, and the
   statement stops at its next step.
@@ -1098,7 +1104,11 @@ edge at the node is added, removed or changed), `labels`
 supply; the engine records none). It cannot be changed: a different
 definition under the same name is refused, so drop the space and make it
 again. `vector.spaces()` lists every space with its definition, how many
-vectors it holds, their bytes and the revision it last changed at.
+vectors it holds, their bytes (tombstones included) and the revision it
+last changed at, and the number of tombstones it keeps (`tombstones`: in a
+space of nodes, one for each node whose vector was removed with
+`vector.delete` and that has none since, for what is derived from it to
+find).
 
 **Putting vectors.** `ids:` (node or edge ids, or `n12` / `e12` handles)
 or, in a key space, `keys:`, with one vector each and optionally one source
@@ -1193,3 +1203,206 @@ deletes, with an edge space) look up and remove their vectors.
 - A space cannot be altered, only dropped and made again.
 - Staleness needs `changes`, and is as good as what it can answer for
   (its cap and `release` push old changes out: such vectors turn unknown).
+
+## `embed`: vectors from the graph itself
+
+`embed` computes vectors from the graph, with no model and nothing
+outside the engine, and writes them into `vector` spaces. Use them to find
+things that are built alike (a station like this station) or to let a
+text vector reach what surrounds a node (a question worded like a work
+instruction finding the station that carries it). Two nodes whose vectors
+lie close together are candidates to look at, never the same thing: the
+procedures write vector spaces and nothing else.
+
+```
+CREATE EXTENSION changes        so that spaces can be brought up to date from what changed
+CREATE EXTENSION vector
+CREATE EXTENSION embed
+CALL embed.fastrp(space: "shape", dims: 64, iterations: 4, types: ["HAS_SIDE", ...], dir: "out", seed: 1)
+CALL embed.fastrp(space: "shape", ..., start: "labels")        structure alone, not which node
+CALL embed.fastrp(space: "mixed", from: "text", mix: 0.5)      start from another space's vectors
+CALL embed.propagate(space: "near", from: "text", hops: 2, weights: [1, 0.5, 0.25],
+                     type_weights: [["HAS_INSTRUCTION", 2]])
+CALL embed.pool(space: "stations", from: "text", by: "radius", radius: 4, labels: ["Station"], dir: "out")
+CALL embed.pool(space: "groups", from: "text", by: "property", key: "community")
+CALL embed.pool(space: "whole", from: "text", by: "graph")
+CALL embed.edges(space: "links", from: "shape", op: "mean", types: ["USES_TOOL"])
+CALL embed.fastrp(space: "shape", ..., update: true)           only what can have changed
+CALL embed.fastrp(space: "shape", ..., limit: 100000)          in pieces: then again with after: set to the end row's next
+CALL embed.runs()                CALL embed.cancel(space: "shape")
+CALL vector.complete(space: "shape")                           then record the space complete
+```
+
+**The procedures.**
+
+- `embed.fastrp`: FastRP (Chen et al., 2019). Every node starts from a
+  very sparse random vector (elements +1, -1 or 0, `sparsity:` 3 meaning
+  one in three is not zero), drawn from `seed:` and the node's id, or
+  its `identity:` property's value, or with `start: "labels"` its label
+  names, so nodes are told apart only by what surrounds them. With
+  `from:` the start is mixed with the node's vector in that space
+  (`mix:`, 0.5; the space keeps that space's dimensions). Each of
+  `iterations:` (3) layers averages the layer before over the followed
+  edges (`types:`, all by default; `dir:` `both` by default) and brings it
+  to unit length; the vector is the sum of the layers weighted by
+  `weights:` (one a layer, 1 each) plus `self_weight:` (0) of the start,
+  at unit length. `normalization:` (-1, -0.5, 0, 0.5 or 1) scales each
+  start by its degree to that power, as in the paper. A node with no
+  followed edges gets its start. `labels:` chooses the nodes that get a
+  vector; all nodes are computed. The space is cosine, normalised,
+  `follows: "edges"`.
+- `embed.propagate`: each node's vector in `from:` blended with its
+  neighbours': hop k is the mean of hop k-1 over the followed edges whose
+  far end has a vector (weighted by `type_weights:`, pairs of a type and a
+  weight above 0), and the vector is the sum over hops 0 to `hops:` (2)
+  of `weights:` (1, 0.5, 0.25, ...) times each hop (at unit length, in a
+  cosine or normalised source). It stays in the source's dimensions and
+  metric, and the space names the source's model and version, so a query
+  vector from that model can search it. A node with nothing within reach
+  has no vector.
+- `embed.pool`: one vector for each group, the mean of its members'
+  vectors in `from:`, in a space of keys: `by: "radius"`, a node of
+  `labels:` and the nodes within `radius:` (1) followed hops of it, key
+  `around:<id>` (or `around:<identity value>` with `identity:`; `prefix:`
+  changes `around`); `by: "property"`, the nodes sharing a value of
+  `key:`, key `<property>=<value>` with the value written as JSON, a
+  float holding a whole number an integer can hold written as that
+  integer, any other float as its shortest decimal and NaN as `NaN`
+  (`k=1`, `k="1"`, `k=[1,2]`, `k=true`; nodes without the property are in
+  none). Groups go by exact value: two numbers share a group exactly when
+  they are the same number, whichever type carries it, which is the
+  engine's own grouping wherever its equality is exact; past 2^53 the
+  engine compares an integer with a float after rounding the integer (so
+  9007199254740993 equals 9007199254740992.0 to it), and there a pool
+  keeps them apart;
+  `by: "graph"`, every node (of
+  `labels:`), key `graph`. A radius group above `max_members:` (100,000)
+  is refused.
+- `embed.edges`: a vector for each followed edge from its endpoints'
+  vectors in `from:`: `op:` `mean` ((a+b)/2), `hadamard` (a*b) or
+  `difference` (b-a), plus `type_weight:` (0.5) times a random unit
+  vector of its type. An edge an endpoint of which has no vector has none.
+
+Each space records the procedure (`algorithm`), every setting
+(`config`, including the source space's name, model and when it was
+made), the code version (`embed-fastrp/1`, ...) and what its vectors
+follow, so it says what made it. The same database, arguments and seed
+give the same bits on both tiers and every toolchain; with `identity:`
+(and `start: "labels"`), the same data under other ids gives vectors
+within 1e-6 an element and the same nearest neighbours.
+
+**Runs, in pieces.** A call returns one row with the run's totals
+(`space`, `procedure`, `mode`: `full` or `update`, `affected`: nodes or
+edges within reach of a change, `recomputed`, `written`, `removed`,
+`calls`, `why`: why a full run was made when an update was asked for),
+then the end row of "Answers in slices": `complete` is true when the run
+is done, and `next` is the cursor to carry it on. Where the run stopped
+and how many records the call handled are in the message. With `limit:`
+a call handles at most that many records (nodes, edges, journal entries,
+set members) and returns; repeat the same call with `after:` set to
+`next`, letting other statements through between calls. A call without
+`after:` starts the run again. The cursor names the run and the
+arguments: with other arguments it is refused as an error; when the run
+cannot be carried on (a node or an edge changed since its last call, the
+source or target space was written by something else, another run
+replaced it, or the database was reopened, recovered after a crash,
+restored or replicated so that the run's working state is not its own)
+the call answers `answered: false` with reason `replaced` and writes
+nothing. What a run needs between two records is scratch, kept in files
+beside the database (`<db>-tmp/embed/`, or the system temp directory for
+a graph in memory; in memory where there is no filesystem): it is not
+logged, not replicated, not checkpointed into the database and does not
+move the revision, and pieces give exactly the bytes of one call. A full
+run costs the database and the log what putting its vectors costs. While
+a run is under way the space says it is not known to be current; a run
+never records the space complete. When it is done, run `CALL
+vector.complete(space:)`.
+
+**Bringing a space up to date.** `update: true` recomputes only what can
+have changed since the last finished run of that space: the nodes the
+change journal names (and nodes whose source vector was put again or
+removed), then everything within `iterations:` (or `hops:`, or `radius:`)
+hops against the followed direction; for `pool`, the groups those touch;
+for `edges`, the edges the journal names and the edges at nodes whose
+source vector was put or removed. This holds for a space derived from a
+space derived from another, to any depth: every put and every removal in
+a source space, by an application, by another extension or by an embed
+run, is seen (a removal leaves a tombstone in the source, 28 bytes with
+its key, until the node gets a vector again or is deleted; only spaces of
+nodes keep them, since only those can be a source, so a space holds at
+most one tombstone a node of the graph, counted in `vector.spaces()`'s
+`bytes` and `tombstones`). The result
+is byte for byte what a full run on the current graph gives. An update
+that was interrupted (cut short, cancelled, refused with `replaced`, or a
+call that failed) can be started again as an update: what it had written
+is redone. A full run that did not finish leaves no base: until a run of
+the space finishes, an update refuses and says so. When the journal
+cannot answer (it is not installed, or its floor is past the last run,
+after a `CLEAR`, the space written by something else), the call says why
+and refuses, or with `otherwise: "full"` makes a full run and says why in
+`why`.
+
+**Where a call can stop.** Every record a call handles, and every node's
+edges, pass through one function (`step` in `src/ext/embed.rs`), the
+place the statement budget (G2) is counted. A call stopped there fails
+like any failed call: what it wrote to the database rolls back with the
+statement, its scratch is marked as from a call that did not end, and
+the next call with its cursor answers `replaced`.
+
+**Scratch, and what can be left.** A run's scratch lives in
+`<db>-tmp/embed/run-<token>/` beside a database file, and in
+`glider-embed-<pid>/run-<token>/` under the system temp directory
+(`TMPDIR` on Unix) for a graph in memory: about four rows of `dims` 32-bit
+floats a node for `fastrp` and `propagate` (1 GB for 64 dimensions at a
+million nodes), a byte a node for each set an update uses, and less for
+`pool` and `edges`. It is removed when its run finishes, is started
+again, refused or cancelled, and when the graph object that started it is
+dropped, in the middle of a run too; a process that drops its graphs and
+exits leaves nothing, not even an empty directory. A process that is
+killed leaves its runs' scratch, up to the sizes above for each run in
+progress, and nothing ever removes it: no process can prove another gone
+in every case (another pid namespace or machine sharing the directory
+sees every process as gone), so none removes another's scratch, ever. A
+database file's own `<db>-tmp/embed/` is cleared by its next run, since
+one process holds the file. An application that wants scratch elsewhere
+sets `TMPDIR` (memory graphs) or opens its database where `<db>-tmp` may
+grow; it may delete `<db>-tmp/embed/` while the database is not open, and
+a `glider-embed-<pid>` in the temp directory when it knows that process
+(in its own pid namespace) is not running.
+
+**A dropped space leaves nothing.** What `embed` keeps for a space (its
+last finished run, an unfinished run's record, a pool's groups and what
+an update touched) is removed by the next `embed` call on the database
+once the space is gone, whether it was dropped or made again under the
+same name; until then `check.run` names it (`embed.orphan`).
+
+**A call that fails before it writes costs nothing.** A bad argument, a
+refusal, or a failure before the call's first write to its run's scratch
+leaves the run as it was: the same cursor carries it on.
+
+### Limits
+
+- What is within reach of a change can be most of the graph: a node
+  joined to a hub (a catalogue tool used by thousands of work elements)
+  reaches everything the hub reaches. An update is then about as dear as
+  a full run (`bench/KNOWLEDGE.md`, "Embeddings").
+- A run's scratch is about four rows a node beside the database while it
+  runs (for `fastrp` and `propagate`: two iterates and two sums), removed
+  when it ends; it needs disk where the database's spill files go.
+- `embed.propagate` is unproven: on the benchmark, with a stand-in text
+  vector, blending with neighbours did not help and hurt at larger sizes;
+  measure it with real text embeddings before relying on it.
+- Every node change is taken as a change, even a property the vectors do
+  not depend on (the journal does not say which property changed), and
+  an edge change as a change at both its ends, whichever direction is
+  followed (the journal does not keep a removed edge's ends): a new
+  `USES_TOOL` edge puts every user of the tool within reach.
+- An update rewrites every node the journal names, even when its bits
+  are the same, so that the space can be recorded complete; a space made
+  from it (`edges` from a `fastrp` space, say) then takes those as
+  changed source vectors.
+- Means forget how many: a hub with two leaves and one with one look
+  alike two hops out.
+- Trained embeddings (random walks, graph2vec), subtree counts and text
+  models are not here; the stand-in text vectors of the benchmark are a
+  hashed bag of words.

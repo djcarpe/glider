@@ -27,6 +27,7 @@
 pub mod changes;
 pub mod check;
 pub mod context;
+pub mod embed;
 pub mod slices;
 pub mod structure;
 pub mod text;
@@ -197,6 +198,7 @@ fn registry() -> &'static RwLock<Vec<Arc<dyn Extension>>> {
             Arc::new(changes::Changes) as Arc<dyn Extension>,
             Arc::new(check::Check),
             Arc::new(context::Context),
+            Arc::new(embed::Embed),
             Arc::new(structure::Structure),
             Arc::new(vector::Vector),
         ])
