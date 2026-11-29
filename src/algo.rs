@@ -8,11 +8,25 @@
 //! the stack. Indices are dense positions, not node ids; a node's position
 //! is its rank in ascending id order, and its neighbours come in the same
 //! order in every view.
+//!
+//! Every algorithm keeps the running statement's budget ([`crate::meter`]):
+//! each node it takes up counts one step, and each edge it looks at
+//! another. The algorithms count, not the views, so a call takes the same
+//! steps on every tier. Steps are counted in a local [`Tally`], reach the
+//! meter [`crate::meter::CHUNK`] at a time and are all passed on when the
+//! algorithm returns. A view going through a long neighbour list, and a
+//! sort of one, look at the meter every [`crate::meter::SCAN`] entries, and
+//! a pass over every node is counted [`crate::meter::SCAN`] nodes at a
+//! time, so the work between two looks is bounded whatever the degree.
+//! Once the budget is spent an algorithm returns with whatever partial
+//! state it has; the statement then fails with the budget's error and
+//! nothing it computed is used. Outside a metered statement nothing stops.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 
 use crate::graph::Csr;
+use crate::meter::{Count, Free, Tally, SCAN};
 use crate::ooc::{SpillQueue, SpillStack, StateVec};
 
 /// A graph as the algorithms see it: dense positions `0..len()`, and each
@@ -32,11 +46,20 @@ pub trait Adjacency {
         out
     }
     fn has_negative_weights(&self) -> bool {
-        (0..self.len()).any(|v| {
+        let mut tally = Tally::new();
+        let neg = (0..self.len()).any(|v| {
+            if tally.spent(1) {
+                return false;
+            }
             let mut neg = false;
-            self.each(v, &mut |_, w, _| neg |= w < 0.0);
+            self.each(v, &mut |_, w, _| {
+                tally.add(1);
+                neg |= w < 0.0
+            });
             neg
-        })
+        });
+        tally.flush();
+        neg
     }
 }
 
@@ -50,16 +73,43 @@ impl Adjacency for Csr {
     }
     #[inline]
     fn each(&self, v: usize, f: &mut dyn FnMut(usize, f64, u64)) {
+        // Kept as small as it was: a look at the meter in here costs
+        // pagerank a tenth (the callback stops being devirtualised). A hub's
+        // list is still cut: the callbacks count each edge and, once the
+        // statement is stopped, pass over the rest doing nothing.
         for i in self.range(v) {
             f(self.adj[i] as usize, self.weights[i], self.eids[i]);
         }
     }
     fn targets(&self, v: usize) -> Vec<usize> {
-        self.out(v).iter().map(|t| *t as usize).collect()
+        let out = self.out(v);
+        if out.len() > SCAN {
+            return targets_long(out);
+        }
+        out.iter().map(|t| *t as usize).collect()
     }
     fn has_negative_weights(&self) -> bool {
-        self.weights.iter().any(|w| *w < 0.0)
+        let mut tally = Tally::new();
+        let neg = self
+            .weights
+            .chunks(SCAN)
+            .any(|piece| !tally.spent(piece.len() as u64) && piece.iter().any(|w| *w < 0.0));
+        tally.flush();
+        neg
     }
+}
+
+#[cold]
+#[inline(never)]
+fn targets_long(out: &[u32]) -> Vec<usize> {
+    let mut list = Vec::with_capacity(out.len());
+    for (i, piece) in out.chunks(SCAN).enumerate() {
+        if i > 0 && crate::meter::poll() {
+            break;
+        }
+        list.extend(piece.iter().map(|t| *t as usize));
+    }
+    list
 }
 
 /// f64 ordered for use in a heap. Smaller comes out first (min-heap via Reverse).
@@ -86,9 +136,16 @@ impl Ord for Weighted {
 /// undirected, simple-graph view some algorithms need.
 fn simple_nbrs<A: Adjacency + ?Sized>(a: &A, v: usize) -> Vec<usize> {
     let mut list: Vec<usize> = a.targets(v).into_iter().filter(|t| *t != v).collect();
-    list.sort_unstable();
-    list.dedup();
+    sort_unique(&mut list);
     list
+}
+
+/// Sort and deduplicate; a long list looks at the meter as it goes
+/// ([`crate::meter::sort`]).
+#[inline]
+fn sort_unique(list: &mut Vec<usize>) {
+    crate::meter::sort(list);
+    list.dedup();
 }
 
 // ----------------------------------------------------------------- traversal
@@ -107,6 +164,20 @@ pub fn bfs_each<A: Adjacency + ?Sized>(
     max_depth: Option<u32>,
     f: &mut dyn FnMut(Visit) -> bool,
 ) {
+    if crate::meter::active() {
+        bfs_each_counted(a, source, max_depth, f, Tally::new())
+    } else {
+        bfs_each_counted(a, source, max_depth, f, Free)
+    }
+}
+
+fn bfs_each_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    source: usize,
+    max_depth: Option<u32>,
+    f: &mut dyn FnMut(Visit) -> bool,
+    mut tally: C,
+) {
     let n = a.len();
     if source >= n {
         return;
@@ -116,6 +187,9 @@ pub fn bfs_each<A: Adjacency + ?Sized>(
     seen.set(source, true);
     q.push_back((source as u64, 0, NO_PARENT));
     while let Some((v, d, parent)) = q.pop_front() {
+        if tally.spent(1) {
+            return;
+        }
         let v = v as usize;
         let visit = Visit {
             node: v,
@@ -123,6 +197,7 @@ pub fn bfs_each<A: Adjacency + ?Sized>(
             parent: (parent != NO_PARENT).then_some(parent as usize),
         };
         if !f(visit) {
+            tally.flush();
             return;
         }
         if let Some(limit) = max_depth {
@@ -131,12 +206,14 @@ pub fn bfs_each<A: Adjacency + ?Sized>(
             }
         }
         a.each(v, &mut |t, _, _| {
+            tally.add(1);
             if !seen.get(t) {
                 seen.set(t, true);
                 q.push_back((t as u64, d + 1, v as u64));
             }
         });
     }
+    tally.flush();
 }
 
 pub fn bfs<A: Adjacency + ?Sized>(a: &A, source: usize, max_depth: Option<u32>) -> Vec<Visit> {
@@ -156,6 +233,20 @@ pub fn dfs_each<A: Adjacency + ?Sized>(
     max_depth: Option<u32>,
     f: &mut dyn FnMut(Visit) -> bool,
 ) {
+    if crate::meter::active() {
+        dfs_each_counted(a, source, max_depth, f, Tally::new())
+    } else {
+        dfs_each_counted(a, source, max_depth, f, Free)
+    }
+}
+
+fn dfs_each_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    source: usize,
+    max_depth: Option<u32>,
+    f: &mut dyn FnMut(Visit) -> bool,
+    mut tally: C,
+) {
     let n = a.len();
     if source >= n {
         return;
@@ -164,6 +255,9 @@ pub fn dfs_each<A: Adjacency + ?Sized>(
     let mut stack: SpillStack<(u64, u32, u64)> = SpillStack::new();
     stack.push((source as u64, 0, NO_PARENT));
     while let Some((v, d, parent)) = stack.pop() {
+        if tally.spent(1) {
+            return;
+        }
         let v = v as usize;
         if seen.get(v) {
             continue;
@@ -175,6 +269,7 @@ pub fn dfs_each<A: Adjacency + ?Sized>(
             parent: (parent != NO_PARENT).then_some(parent as usize),
         };
         if !f(visit) {
+            tally.flush();
             return;
         }
         if let Some(limit) = max_depth {
@@ -183,12 +278,15 @@ pub fn dfs_each<A: Adjacency + ?Sized>(
             }
         }
         // Reverse so the first neighbour is explored first.
-        for t in a.targets(v).into_iter().rev() {
+        let targets = a.targets(v);
+        tally.add(targets.len() as u64);
+        for t in targets.into_iter().rev() {
             if !seen.get(t) {
                 stack.push((t as u64, d + 1, v as u64));
             }
         }
     }
+    tally.flush();
 }
 
 pub fn dfs<A: Adjacency + ?Sized>(a: &A, source: usize, max_depth: Option<u32>) -> Vec<Visit> {
@@ -249,6 +347,14 @@ impl Paths {
 
 /// Unweighted single-source shortest paths (hop count).
 pub fn bfs_paths<A: Adjacency + ?Sized>(a: &A, source: usize) -> Paths {
+    if crate::meter::active() {
+        bfs_paths_counted(a, source, Tally::new())
+    } else {
+        bfs_paths_counted(a, source, Free)
+    }
+}
+
+fn bfs_paths_counted<A: Adjacency + ?Sized, C: Count>(a: &A, source: usize, mut tally: C) -> Paths {
     let n = a.len();
     let mut p = Paths::new(n);
     if source >= n {
@@ -258,9 +364,13 @@ pub fn bfs_paths<A: Adjacency + ?Sized>(a: &A, source: usize) -> Paths {
     let mut q: SpillQueue<u64> = SpillQueue::new();
     q.push_back(source as u64);
     while let Some(v) = q.pop_front() {
+        if tally.spent(1) {
+            break;
+        }
         let v = v as usize;
         let dv = p.dist.get(v);
         a.each(v, &mut |t, _, _| {
+            tally.add(1);
             if !p.dist.get(t).is_finite() {
                 p.dist.set(t, dv + 1.0);
                 p.parent.set(t, v as u64);
@@ -268,12 +378,21 @@ pub fn bfs_paths<A: Adjacency + ?Sized>(a: &A, source: usize) -> Paths {
             }
         });
     }
+    tally.flush();
     p
 }
 
 /// Weighted single-source shortest paths. Negative weights are rejected by the
 /// caller; here they'd simply produce wrong answers, as with any Dijkstra.
 pub fn dijkstra<A: Adjacency + ?Sized>(a: &A, source: usize) -> Paths {
+    if crate::meter::active() {
+        dijkstra_counted(a, source, Tally::new())
+    } else {
+        dijkstra_counted(a, source, Free)
+    }
+}
+
+fn dijkstra_counted<A: Adjacency + ?Sized, C: Count>(a: &A, source: usize, mut tally: C) -> Paths {
     let n = a.len();
     let mut p = Paths::new(n);
     if source >= n {
@@ -283,10 +402,14 @@ pub fn dijkstra<A: Adjacency + ?Sized>(a: &A, source: usize) -> Paths {
     p.dist.set(source, 0.0);
     heap.push(Weighted(0.0, source));
     while let Some(Weighted(d, v)) = heap.pop() {
+        if tally.spent(1) {
+            break;
+        }
         if d > p.dist.get(v) {
             continue; // stale entry
         }
         a.each(v, &mut |t, w, _| {
+            tally.add(1);
             let nd = d + w;
             if nd < p.dist.get(t) {
                 p.dist.set(t, nd);
@@ -295,6 +418,7 @@ pub fn dijkstra<A: Adjacency + ?Sized>(a: &A, source: usize) -> Paths {
             }
         });
     }
+    tally.flush();
     p
 }
 
@@ -310,6 +434,20 @@ pub fn astar<A: Adjacency + ?Sized, H: Fn(usize) -> f64>(
     target: usize,
     h: H,
 ) -> Option<Vec<usize>> {
+    if crate::meter::active() {
+        astar_counted(a, source, target, h, Tally::new())
+    } else {
+        astar_counted(a, source, target, h, Free)
+    }
+}
+
+fn astar_counted<A: Adjacency + ?Sized, H: Fn(usize) -> f64, C: Count>(
+    a: &A,
+    source: usize,
+    target: usize,
+    h: H,
+    mut tally: C,
+) -> Option<Vec<usize>> {
     let n = a.len();
     if source >= n || target >= n {
         return None;
@@ -319,11 +457,15 @@ pub fn astar<A: Adjacency + ?Sized, H: Fn(usize) -> f64>(
     p.dist.set(source, 0.0);
     heap.push(Weighted(h(source), source));
     while let Some(Weighted(_, v)) = heap.pop() {
+        if tally.spent(1) {
+            return None;
+        }
         if v == target {
             break;
         }
         let gv = p.dist.get(v);
         a.each(v, &mut |t, w, _| {
+            tally.add(1);
             let ng = gv + w;
             if ng < p.dist.get(t) {
                 p.dist.set(t, ng);
@@ -332,6 +474,7 @@ pub fn astar<A: Adjacency + ?Sized, H: Fn(usize) -> f64>(
             }
         });
     }
+    tally.flush();
     p.path_to(target)
 }
 
@@ -349,6 +492,20 @@ pub fn pagerank<A: Adjacency + ?Sized>(
     max_iter: u32,
     tolerance: f64,
 ) -> PageRank {
+    if crate::meter::active() {
+        pagerank_counted(a, damping, max_iter, tolerance, Tally::new())
+    } else {
+        pagerank_counted(a, damping, max_iter, tolerance, Free)
+    }
+}
+
+fn pagerank_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    damping: f64,
+    max_iter: u32,
+    tolerance: f64,
+    mut tally: C,
+) -> PageRank {
     let n = a.len();
     if n == 0 {
         return PageRank {
@@ -362,25 +519,38 @@ pub fn pagerank<A: Adjacency + ?Sized>(
     let mut next = StateVec::new(n, 0.0f64);
     // Out-degrees don't change between iterations: count them once.
     let mut deg = StateVec::new(n, 0u64);
-    for v in 0..n {
-        deg.set(v, a.degree(v) as u64);
-    }
     let mut iterations = 0;
     let mut delta = 0.0;
+    for v in 0..n {
+        if tally.spent(1) {
+            break;
+        }
+        deg.set(v, a.degree(v) as u64);
+    }
 
-    for it in 0..max_iter {
+    'run: for it in 0..max_iter {
         iterations = it + 1;
         // Dangling nodes redistribute their mass evenly.
         let mut dangling = 0.0;
-        for v in 0..n {
-            if deg.get(v) == 0 {
-                dangling += rank.get(v);
+        // a pass over every node, counted a piece at a time
+        for lo in (0..n).step_by(C::PIECE) {
+            let hi = lo.saturating_add(C::PIECE).min(n);
+            if tally.spent((hi - lo) as u64) {
+                break 'run;
+            }
+            for v in lo..hi {
+                if deg.get(v) == 0 {
+                    dangling += rank.get(v);
+                }
             }
         }
         let leak = damping * dangling * base;
         next.fill((1.0 - damping) * base + leak);
         for v in 0..n {
             let d = deg.get(v);
+            if tally.spent(1 + d) {
+                break 'run;
+            }
             if d == 0 {
                 continue;
             }
@@ -391,14 +561,21 @@ pub fn pagerank<A: Adjacency + ?Sized>(
             });
         }
         delta = 0.0;
-        for v in 0..n {
-            delta += (rank.get(v) - next.get(v)).abs();
+        for lo in (0..n).step_by(C::PIECE) {
+            let hi = lo.saturating_add(C::PIECE).min(n);
+            if tally.spent((hi - lo) as u64) {
+                break 'run;
+            }
+            for v in lo..hi {
+                delta += (rank.get(v) - next.get(v)).abs();
+            }
         }
         rank.swap(&mut next);
         if delta < tolerance {
             break;
         }
     }
+    tally.flush();
 
     PageRank {
         scores: rank,
@@ -419,6 +596,20 @@ pub fn betweenness_with<A: Adjacency + ?Sized, R: Adjacency + ?Sized>(
     sources: Option<&[usize]>,
     normalize: bool,
 ) -> StateVec<f64> {
+    if crate::meter::active() {
+        betweenness_with_counted(a, rev, sources, normalize, Tally::new())
+    } else {
+        betweenness_with_counted(a, rev, sources, normalize, Free)
+    }
+}
+
+fn betweenness_with_counted<A: Adjacency + ?Sized, R: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    rev: &R,
+    sources: Option<&[usize]>,
+    normalize: bool,
+    mut tally: C,
+) -> StateVec<f64> {
     let n = a.len();
     let mut score = StateVec::new(n, 0.0f64);
     let mut sigma = StateVec::new(n, 0.0f64);
@@ -426,9 +617,14 @@ pub fn betweenness_with<A: Adjacency + ?Sized, R: Adjacency + ?Sized>(
     let mut delta = StateVec::new(n, 0.0f64);
     let mut order = StateVec::new(n, 0u64);
 
-    let mut run = |s: usize| {
+    // false once the statement must stop
+    let mut run = |s: usize| -> bool {
         if s >= n {
-            return;
+            return true;
+        }
+        // resetting the per-source arrays looks at every node
+        if tally.spent(n as u64) {
+            return false;
         }
         sigma.fill(0.0);
         dist.fill(-1);
@@ -439,11 +635,15 @@ pub fn betweenness_with<A: Adjacency + ?Sized, R: Adjacency + ?Sized>(
         dist.set(s, 0);
         q.push_back(s as u64);
         while let Some(v) = q.pop_front() {
+            if tally.spent(1) {
+                return false;
+            }
             let v = v as usize;
             order.set(len, v as u64);
             len += 1;
             let (dv, sv) = (dist.get(v), sigma.get(v));
             a.each(v, &mut |t, _, _| {
+                tally.add(1);
                 if dist.get(t) < 0 {
                     dist.set(t, dv + 1);
                     q.push_back(t as u64);
@@ -455,12 +655,16 @@ pub fn betweenness_with<A: Adjacency + ?Sized, R: Adjacency + ?Sized>(
             });
         }
         for i in (0..len).rev() {
+            if tally.spent(1) {
+                return false;
+            }
             let w = order.get(i) as usize;
             let coeff = (1.0 + delta.get(w)) / sigma.get(w);
             let dw = dist.get(w);
             // w's predecessors: nodes one level up with an edge into w, once
             // per such edge, as the forward pass counted them.
             rev.each(w, &mut |v, _, _| {
+                tally.add(1);
                 if dist.get(v) == dw - 1 && dw > 0 {
                     let x = delta.get(v);
                     delta.set(v, x + sigma.get(v) * coeff);
@@ -471,16 +675,21 @@ pub fn betweenness_with<A: Adjacency + ?Sized, R: Adjacency + ?Sized>(
                 score.set(w, x + delta.get(w));
             }
         }
+        true
     };
     match sources {
         Some(srcs) => {
             for &s in srcs {
-                run(s);
+                if !run(s) {
+                    return score;
+                }
             }
         }
         None => {
             for s in 0..n {
-                run(s);
+                if !run(s) {
+                    return score;
+                }
             }
         }
     }
@@ -488,10 +697,14 @@ pub fn betweenness_with<A: Adjacency + ?Sized, R: Adjacency + ?Sized>(
     if normalize && n > 2 {
         let scale = 1.0 / ((n - 1) * (n - 2)) as f64;
         for v in 0..n {
+            if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
+                return score;
+            }
             let x = score.get(v);
             score.set(v, x * scale);
         }
     }
+    tally.flush();
     score
 }
 
@@ -504,9 +717,25 @@ pub fn betweenness(csr: &Csr, sources: Option<&[usize]>, normalize: bool) -> Sta
 /// Closeness centrality: inverse of mean distance to reachable nodes, scaled by
 /// the reachable fraction (Wasserman-Faust), so disconnected graphs behave.
 pub fn closeness<A: Adjacency + ?Sized>(a: &A, weighted: bool) -> StateVec<f64> {
+    if crate::meter::active() {
+        closeness_counted(a, weighted, Tally::new())
+    } else {
+        closeness_counted(a, weighted, Free)
+    }
+}
+
+fn closeness_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    weighted: bool,
+    mut tally: C,
+) -> StateVec<f64> {
     let n = a.len();
     let mut out = StateVec::new(n, 0.0f64);
-    for s in 0..n {
+    'run: for s in 0..n {
+        // the search counts itself
+        if tally.spent(1) {
+            break;
+        }
         let mut paths = if weighted {
             dijkstra(a, s)
         } else {
@@ -514,7 +743,11 @@ pub fn closeness<A: Adjacency + ?Sized>(a: &A, weighted: bool) -> StateVec<f64> 
         };
         let mut total = 0.0;
         let mut reached = 0usize;
+        // then the distance to every node
         for v in 0..n {
+            if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
+                break 'run;
+            }
             let d = paths.dist.get(v);
             if v != s && d.is_finite() {
                 total += d;
@@ -530,16 +763,32 @@ pub fn closeness<A: Adjacency + ?Sized>(a: &A, weighted: bool) -> StateVec<f64> 
             },
         );
     }
+    tally.flush();
     out
 }
 
 pub fn degree_centrality<A: Adjacency + ?Sized>(a: &A) -> StateVec<f64> {
+    if crate::meter::active() {
+        degree_centrality_counted(a, Tally::new())
+    } else {
+        degree_centrality_counted(a, Free)
+    }
+}
+
+fn degree_centrality_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    mut tally: C,
+) -> StateVec<f64> {
     let n = a.len();
     let denom = (n.saturating_sub(1)).max(1) as f64;
     let mut out = StateVec::new(n, 0.0f64);
     for v in 0..n {
+        if tally.spent(1) {
+            break;
+        }
         out.set(v, a.degree(v) as f64 / denom);
     }
+    tally.flush();
     out
 }
 
@@ -550,26 +799,57 @@ pub const NONE: u64 = u64::MAX;
 /// Connected components over the given view. Pass a `Dir::Both` view for
 /// weakly connected components of a directed graph.
 pub fn components<A: Adjacency + ?Sized>(a: &A) -> (StateVec<u64>, u64) {
+    if crate::meter::active() {
+        components_counted(a, Tally::new())
+    } else {
+        components_counted(a, Free)
+    }
+}
+
+fn components_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    mut tally: C,
+) -> (StateVec<u64>, u64) {
     let n = a.len();
     let mut comp = StateVec::new(n, NONE);
     let mut count = 0u64;
     let mut q: SpillQueue<u64> = SpillQueue::new();
-    for s in 0..n {
+    // the pass over every node, counted a piece at a time; the searches
+    // count as they go
+    'run: for s in 0..n {
+        if C::COUNTS && s % SCAN == 0 && tally.spent(SCAN.min(n - s) as u64) {
+            break;
+        }
         if comp.get(s) != NONE {
             continue;
         }
         comp.set(s, count);
         q.push_back(s as u64);
         while let Some(v) = q.pop_front() {
-            a.each(v as usize, &mut |t, _, _| {
-                if comp.get(t) == NONE {
-                    comp.set(t, count);
-                    q.push_back(t as u64);
-                }
-            });
+            if tally.spent(1) {
+                break 'run;
+            }
+            if C::COUNTS {
+                a.each(v as usize, &mut |t, _, _| {
+                    tally.add(1);
+                    if comp.get(t) == NONE {
+                        comp.set(t, count);
+                        q.push_back(t as u64);
+                    }
+                });
+            } else {
+                // the callback as it was, capturing nothing more
+                a.each(v as usize, &mut |t, _, _| {
+                    if comp.get(t) == NONE {
+                        comp.set(t, count);
+                        q.push_back(t as u64);
+                    }
+                });
+            }
         }
         count += 1;
     }
+    tally.flush();
     (comp, count)
 }
 
@@ -642,6 +922,17 @@ impl DfsFrames {
 
 /// Tarjan's strongly connected components, iterative.
 pub fn strongly_connected<A: Adjacency + ?Sized>(a: &A) -> (StateVec<u64>, u64) {
+    if crate::meter::active() {
+        strongly_connected_counted(a, Tally::new())
+    } else {
+        strongly_connected_counted(a, Free)
+    }
+}
+
+fn strongly_connected_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    mut tally: C,
+) -> (StateVec<u64>, u64) {
     let n = a.len();
     let mut index = StateVec::new(n, NONE);
     let mut low = StateVec::new(n, 0u64);
@@ -652,7 +943,10 @@ pub fn strongly_connected<A: Adjacency + ?Sized>(a: &A) -> (StateVec<u64>, u64) 
     let mut count = 0u64;
     let mut call = DfsFrames::new();
 
-    for root in 0..n {
+    'run: for root in 0..n {
+        if tally.spent(1) {
+            break;
+        }
         if index.get(root) != NONE {
             continue;
         }
@@ -663,7 +957,11 @@ pub fn strongly_connected<A: Adjacency + ?Sized>(a: &A) -> (StateVec<u64>, u64) 
         stack.push(root as u64);
         on_stack.set(root, true);
 
+        // one neighbour looked at, or one node finished, per round
         while let Some((v, next)) = call.next(a) {
+            if tally.spent(1) {
+                break 'run;
+            }
             if let Some(w) = next {
                 if index.get(w) == NONE {
                     index.set(w, next_index);
@@ -679,6 +977,10 @@ pub fn strongly_connected<A: Adjacency + ?Sized>(a: &A) -> (StateVec<u64>, u64) 
             } else {
                 if low.get(v) == index.get(v) {
                     while let Some(w) = stack.pop() {
+                        // a large component is many nodes to finish
+                        if tally.spent(1) {
+                            break 'run;
+                        }
                         let w = w as usize;
                         on_stack.set(w, false);
                         comp.set(w, count);
@@ -696,6 +998,7 @@ pub fn strongly_connected<A: Adjacency + ?Sized>(a: &A) -> (StateVec<u64>, u64) 
             }
         }
     }
+    tally.flush();
     (comp, count)
 }
 
@@ -753,20 +1056,43 @@ impl NbrCache {
 /// Neighbour lists are fetched as needed, through a bounded cache, rather
 /// than all held at once.
 pub fn triangles<A: Adjacency + ?Sized>(a: &A) -> (StateVec<u64>, u64) {
+    if crate::meter::active() {
+        triangles_counted(a, Tally::new())
+    } else {
+        triangles_counted(a, Free)
+    }
+}
+
+fn triangles_counted<A: Adjacency + ?Sized, C: Count>(a: &A, mut tally: C) -> (StateVec<u64>, u64) {
     let n = a.len();
     let mut counts = StateVec::new(n, 0u64);
     let mut total = 0u64;
     let mut cache = NbrCache::new();
-    for v in 0..n {
+    'run: for v in 0..n {
         let nv = cache.get(a, v);
+        if tally.spent(1 + nv.len() as u64) {
+            break;
+        }
         for &u in nv.iter() {
             if u <= v {
                 continue;
             }
             let nu = cache.get(a, u);
-            // Intersect the two sorted neighbour lists.
-            let (mut i, mut j) = (0usize, 0usize);
+            // the intersection looks at both lists
+            if tally.spent((nv.len() + nu.len()) as u64) {
+                break 'run;
+            }
+            // Intersect the two sorted neighbour lists; two hubs' take a
+            // look at the meter every so often.
+            let big = nv.len() + nu.len() > SCAN;
+            let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
             while i < nv.len() && j < nu.len() {
+                if big {
+                    k += 1;
+                    if k % SCAN == 0 && tally.poll() {
+                        break 'run;
+                    }
+                }
                 match nv[i].cmp(&nu[j]) {
                     Ordering::Less => i += 1,
                     Ordering::Greater => j += 1,
@@ -786,15 +1112,32 @@ pub fn triangles<A: Adjacency + ?Sized>(a: &A) -> (StateVec<u64>, u64) {
             }
         }
     }
+    tally.flush();
     (counts, total)
 }
 
 /// Local clustering coefficient, given triangle counts from `triangles`.
 pub fn clustering<A: Adjacency + ?Sized>(a: &A, tri: &mut StateVec<u64>) -> StateVec<f64> {
+    if crate::meter::active() {
+        clustering_counted(a, tri, Tally::new())
+    } else {
+        clustering_counted(a, tri, Free)
+    }
+}
+
+fn clustering_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    tri: &mut StateVec<u64>,
+    mut tally: C,
+) -> StateVec<f64> {
     let n = a.len();
     let mut out = StateVec::new(n, 0.0f64);
     for v in 0..n {
-        let k = simple_nbrs(a, v).len() as f64;
+        let k = simple_nbrs(a, v).len();
+        if tally.spent(1 + k as u64) {
+            break;
+        }
+        let k = k as f64;
         out.set(
             v,
             if k > 1.0 {
@@ -804,22 +1147,37 @@ pub fn clustering<A: Adjacency + ?Sized>(a: &A, tri: &mut StateVec<u64>) -> Stat
             },
         );
     }
+    tally.flush();
     out
 }
 
 /// k-core decomposition (Batagelj-Zaveršnik): the core number of each node.
 pub fn core_numbers<A: Adjacency + ?Sized>(a: &A) -> StateVec<u64> {
+    if crate::meter::active() {
+        core_numbers_counted(a, Tally::new())
+    } else {
+        core_numbers_counted(a, Free)
+    }
+}
+
+fn core_numbers_counted<A: Adjacency + ?Sized, C: Count>(a: &A, mut tally: C) -> StateVec<u64> {
     let n = a.len();
     let mut deg = StateVec::new(n, 0u64);
     let mut max_deg = 0usize;
     for v in 0..n {
+        if tally.spent(1) {
+            return deg;
+        }
         let d = a.degree(v);
         deg.set(v, d as u64);
         max_deg = max_deg.max(d);
     }
-
+    // the bucket sort below looks at every node twice, a piece at a time
     let mut bin = vec![0usize; max_deg + 2];
     for v in 0..n {
+        if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
+            return deg;
+        }
         bin[deg.get(v) as usize] += 1;
     }
     let mut start = 0usize;
@@ -831,6 +1189,9 @@ pub fn core_numbers<A: Adjacency + ?Sized>(a: &A) -> StateVec<u64> {
     let mut pos = StateVec::new(n, 0u64);
     let mut vert = StateVec::new(n, 0u64);
     for v in 0..n {
+        if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
+            return deg;
+        }
         let d = deg.get(v) as usize;
         pos.set(v, bin[d] as u64);
         vert.set(bin[d], v as u64);
@@ -844,9 +1205,14 @@ pub fn core_numbers<A: Adjacency + ?Sized>(a: &A) -> StateVec<u64> {
     for i in 0..n {
         let v = vert.get(i) as usize;
         let mut seen = a.targets(v);
-        seen.sort_unstable();
-        seen.dedup();
-        for u in seen {
+        if tally.spent(1 + seen.len() as u64) {
+            break;
+        }
+        sort_unique(&mut seen);
+        for (k, u) in seen.into_iter().enumerate() {
+            if k % SCAN == SCAN - 1 && tally.poll() {
+                break;
+            }
             let (du, dv) = (deg.get(u), deg.get(v));
             if du > dv {
                 let du = du as usize;
@@ -864,22 +1230,41 @@ pub fn core_numbers<A: Adjacency + ?Sized>(a: &A) -> StateVec<u64> {
             }
         }
     }
+    tally.flush();
     deg
 }
 
 /// Kahn's topological sort: the order as positions. `None` when the graph
 /// has a cycle.
 pub fn topological_sort<A: Adjacency + ?Sized>(a: &A) -> Option<StateVec<u64>> {
+    if crate::meter::active() {
+        topological_sort_counted(a, Tally::new())
+    } else {
+        topological_sort_counted(a, Free)
+    }
+}
+
+fn topological_sort_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    mut tally: C,
+) -> Option<StateVec<u64>> {
     let n = a.len();
     let mut indeg = StateVec::new(n, 0u64);
     for v in 0..n {
+        if tally.spent(1) {
+            return None;
+        }
         a.each(v, &mut |t, _, _| {
+            tally.add(1);
             let x = indeg.get(t);
             indeg.set(t, x + 1);
         });
     }
     let mut q: SpillQueue<u64> = SpillQueue::new();
     for v in 0..n {
+        if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
+            return None;
+        }
         if indeg.get(v) == 0 {
             q.push_back(v as u64);
         }
@@ -887,9 +1272,13 @@ pub fn topological_sort<A: Adjacency + ?Sized>(a: &A) -> Option<StateVec<u64>> {
     let mut order = StateVec::new(n, 0u64);
     let mut len = 0usize;
     while let Some(v) = q.pop_front() {
+        if tally.spent(1) {
+            return None;
+        }
         order.set(len, v);
         len += 1;
         a.each(v as usize, &mut |t, _, _| {
+            tally.add(1);
             let x = indeg.get(t) - 1;
             indeg.set(t, x);
             if x == 0 {
@@ -897,6 +1286,7 @@ pub fn topological_sort<A: Adjacency + ?Sized>(a: &A) -> Option<StateVec<u64>> {
             }
         });
     }
+    tally.flush();
     if len == n {
         Some(order)
     } else {
@@ -910,16 +1300,34 @@ pub fn topological_sort<A: Adjacency + ?Sized>(a: &A) -> Option<StateVec<u64>> {
 /// Returns the levels and how many there are; `None` when the graph has a
 /// cycle.
 pub fn topological_levels<A: Adjacency + ?Sized>(a: &A) -> Option<(StateVec<u64>, u64)> {
+    if crate::meter::active() {
+        topological_levels_counted(a, Tally::new())
+    } else {
+        topological_levels_counted(a, Free)
+    }
+}
+
+fn topological_levels_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    mut tally: C,
+) -> Option<(StateVec<u64>, u64)> {
     let n = a.len();
     let mut indeg = StateVec::new(n, 0u64);
     for v in 0..n {
+        if tally.spent(1) {
+            return None;
+        }
         a.each(v, &mut |t, _, _| {
+            tally.add(1);
             let x = indeg.get(t);
             indeg.set(t, x + 1);
         });
     }
     let mut q: SpillQueue<u64> = SpillQueue::new();
     for v in 0..n {
+        if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
+            return None;
+        }
         if indeg.get(v) == 0 {
             q.push_back(v as u64);
         }
@@ -928,11 +1336,15 @@ pub fn topological_levels<A: Adjacency + ?Sized>(a: &A) -> Option<(StateVec<u64>
     let mut seen = 0usize;
     let mut count = 0u64;
     while let Some(v) = q.pop_front() {
+        if tally.spent(1) {
+            return None;
+        }
         seen += 1;
         // Final: every predecessor was popped before v's in-degree hit zero.
         let lv = level.get(v as usize);
         count = count.max(lv + 1);
         a.each(v as usize, &mut |t, _, _| {
+            tally.add(1);
             if level.get(t) < lv + 1 {
                 level.set(t, lv + 1);
             }
@@ -943,6 +1355,7 @@ pub fn topological_levels<A: Adjacency + ?Sized>(a: &A) -> Option<(StateVec<u64>
             }
         });
     }
+    tally.flush();
     if seen == n {
         Some((level, count))
     } else {
@@ -956,6 +1369,17 @@ pub fn topological_levels<A: Adjacency + ?Sized>(a: &A) -> Option<(StateVec<u64>
 /// `None` when the graph has a cycle. One walk of each node's descendants:
 /// O(V·(V+E)) time, O(V) state.
 pub fn transitive_reduction<A: Adjacency + ?Sized>(a: &A) -> Option<Vec<u64>> {
+    if crate::meter::active() {
+        transitive_reduction_counted(a, Tally::new())
+    } else {
+        transitive_reduction_counted(a, Free)
+    }
+}
+
+fn transitive_reduction_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    mut tally: C,
+) -> Option<Vec<u64>> {
     topological_sort(a)?;
     let n = a.len();
     const UNSEEN: u64 = u64::MAX;
@@ -966,12 +1390,19 @@ pub fn transitive_reduction<A: Adjacency + ?Sized>(a: &A) -> Option<Vec<u64>> {
     let mut redundant = Vec::new();
     let mut stack: SpillStack<u64> = SpillStack::new();
     for u in 0..n {
+        if tally.spent(1) {
+            return None;
+        }
         if a.degree(u) < 2 {
             continue;
         }
         let mark = u as u64;
         a.each(u, &mut |c, _, _| {
+            if tally.spent(1) {
+                return;
+            }
             a.each(c, &mut |t, _, _| {
+                tally.add(1);
                 if seen.get(t) != mark {
                     seen.set(t, mark);
                     stack.push(t as u64);
@@ -979,14 +1410,22 @@ pub fn transitive_reduction<A: Adjacency + ?Sized>(a: &A) -> Option<Vec<u64>> {
             });
         });
         while let Some(v) = stack.pop() {
+            if tally.spent(1) {
+                return None;
+            }
             a.each(v as usize, &mut |t, _, _| {
+                tally.add(1);
                 if seen.get(t) != mark {
                     seen.set(t, mark);
                     stack.push(t as u64);
                 }
             });
         }
+        if tally.spent(0) {
+            return None;
+        }
         a.each(u, &mut |w, _, eid| {
+            tally.add(1);
             if seen.get(w) == mark || first.get(w) == mark {
                 redundant.push(eid);
             } else {
@@ -994,22 +1433,38 @@ pub fn transitive_reduction<A: Adjacency + ?Sized>(a: &A) -> Option<Vec<u64>> {
             }
         });
     }
+    tally.flush();
     Some(redundant)
 }
 
 pub fn find_cycle<A: Adjacency + ?Sized>(a: &A) -> Option<Vec<usize>> {
+    if crate::meter::active() {
+        find_cycle_counted(a, Tally::new())
+    } else {
+        find_cycle_counted(a, Free)
+    }
+}
+
+fn find_cycle_counted<A: Adjacency + ?Sized, C: Count>(a: &A, mut tally: C) -> Option<Vec<usize>> {
     let n = a.len();
     // 0 = unvisited, 1 = on stack, 2 = done
     let mut state = StateVec::new(n, 0u8);
     let mut parent = StateVec::new(n, NO_PARENT);
     for root in 0..n {
+        if tally.spent(1) {
+            return None;
+        }
         if state.get(root) != 0 {
             continue;
         }
         let mut call = DfsFrames::new();
         call.push(a, root);
         state.set(root, 1);
+        // one neighbour looked at, or one node finished, per round
         while let Some((v, next)) = call.next(a) {
+            if tally.spent(1) {
+                return None;
+            }
             match next {
                 Some(w) => match state.get(w) {
                     0 => {
@@ -1031,6 +1486,7 @@ pub fn find_cycle<A: Adjacency + ?Sized>(a: &A) -> Option<Vec<usize>> {
                         }
                         cycle.push(w);
                         cycle.reverse();
+                        tally.flush();
                         return Some(cycle);
                     }
                     _ => {}
@@ -1042,29 +1498,59 @@ pub fn find_cycle<A: Adjacency + ?Sized>(a: &A) -> Option<Vec<usize>> {
             }
         }
     }
+    tally.flush();
     None
 }
 
 /// Label propagation communities. Deterministic: ties break toward the
 /// smallest community id, and nodes are swept in index order.
 pub fn label_propagation<A: Adjacency + ?Sized>(a: &A, max_iter: u32) -> (StateVec<u64>, u64) {
+    if crate::meter::active() {
+        label_propagation_counted(a, max_iter, Tally::new())
+    } else {
+        label_propagation_counted(a, max_iter, Free)
+    }
+}
+
+fn label_propagation_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    max_iter: u32,
+    mut steps: C,
+) -> (StateVec<u64>, u64) {
     let n = a.len();
     let mut labels = StateVec::new(n, 0u64);
     for v in 0..n {
+        if v % SCAN == 0 && steps.spent(SCAN.min(n - v) as u64) {
+            return (labels, 0);
+        }
         labels.set(v, v as u64);
     }
-    for _ in 0..max_iter {
+    'run: for _ in 0..max_iter {
         let mut changed = false;
         for v in 0..n {
-            if a.degree(v) == 0 {
+            let d = a.degree(v);
+            if steps.spent(1 + d as u64) {
+                break 'run;
+            }
+            if d == 0 {
                 continue;
             }
             let mut tally: Vec<(u64, u32)> = Vec::new();
             a.each(v, &mut |t, _, _| {
+                if steps.spent(0) {
+                    return;
+                }
                 let l = labels.get(t);
-                match tally.iter_mut().find(|(lab, _)| *lab == l) {
-                    Some(slot) => slot.1 += 1,
-                    None => tally.push((l, 1)),
+                // the labels compared are looked at too
+                match tally.iter().position(|(lab, _)| *lab == l) {
+                    Some(i) => {
+                        steps.add(i as u64);
+                        tally[i].1 += 1
+                    }
+                    None => {
+                        steps.add(tally.len() as u64);
+                        tally.push((l, 1))
+                    }
                 }
             });
             if let Some(&(best, _)) = tally
@@ -1086,6 +1572,9 @@ pub fn label_propagation<A: Adjacency + ?Sized>(a: &A, max_iter: u32) -> (StateV
     let mut remap = StateVec::new(n, NONE);
     let mut count = 0u64;
     for v in 0..n {
+        if steps.spent(1) {
+            break;
+        }
         let l = labels.get(v) as usize;
         let mut m = remap.get(l);
         if m == NONE {
@@ -1095,6 +1584,7 @@ pub fn label_propagation<A: Adjacency + ?Sized>(a: &A, max_iter: u32) -> (StateV
         }
         labels.set(v, m);
     }
+    steps.flush();
     (labels, count)
 }
 
@@ -1102,13 +1592,31 @@ pub fn label_propagation<A: Adjacency + ?Sized>(a: &A, max_iter: u32) -> (StateV
 /// Returns the chosen edge ids and the total weight. Candidate edges are
 /// sorted externally, so their number is not bounded by memory.
 pub fn minimum_spanning_forest<A: Adjacency + ?Sized>(a: &A) -> (Vec<u64>, f64) {
+    if crate::meter::active() {
+        minimum_spanning_forest_counted(a, Tally::new())
+    } else {
+        minimum_spanning_forest_counted(a, Free)
+    }
+}
+
+fn minimum_spanning_forest_counted<A: Adjacency + ?Sized, C: Count>(
+    a: &A,
+    mut tally: C,
+) -> (Vec<u64>, f64) {
     use crate::storage::extsort::Sorter;
     let n = a.len();
     let dir = crate::ooc::temp_dir();
     let mut sorter = Sorter::new(&dir, "mst", 64 << 20).expect("mst sort");
     let mut seq = 0u64;
     for v in 0..n {
+        if tally.spent(1) {
+            return (Vec::new(), 0.0);
+        }
         a.each(v, &mut |t, w, eid| {
+            // stopped, the rest of a hub's list is passed over
+            if tally.spent(1) {
+                return;
+            }
             if v < t {
                 // Key: weight in total order, then arrival (a stable sort).
                 let bits = w.to_bits();
@@ -1131,6 +1639,9 @@ pub fn minimum_spanning_forest<A: Adjacency + ?Sized>(a: &A) -> (Vec<u64>, f64) 
     }
     let mut parent = StateVec::new(n, 0u64);
     for v in 0..n {
+        if v % SCAN == 0 && tally.spent(SCAN.min(n - v) as u64) {
+            return (Vec::new(), 0.0);
+        }
         parent.set(v, v as u64);
     }
     fn find(parent: &mut StateVec<u64>, mut x: usize) -> usize {
@@ -1149,6 +1660,9 @@ pub fn minimum_spanning_forest<A: Adjacency + ?Sized>(a: &A) -> (Vec<u64>, f64) 
     let mut total = 0.0;
     let mut it = sorter.finish().expect("mst sort");
     while let Some((key, val)) = it.next().expect("mst sort") {
+        if tally.spent(1) {
+            break;
+        }
         let k = u64::from_be_bytes(key[..8].try_into().unwrap());
         let bits = if k >> 63 == 1 { k ^ (1 << 63) } else { !k };
         let w = f64::from_bits(bits);
@@ -1162,5 +1676,6 @@ pub fn minimum_spanning_forest<A: Adjacency + ?Sized>(a: &A) -> (Vec<u64>, f64) 
             total += w;
         }
     }
+    tally.flush();
     (chosen, total)
 }
