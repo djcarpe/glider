@@ -2437,11 +2437,12 @@ fn search_result(
     s: &Space,
     q: &[f64],
     opts: &Search,
-    fresh: Freshness,
-    counts: bool,
+    args: &Args,
     from: Option<(Fresh, String)>,
-    probes: Option<usize>,
 ) -> Result<QueryResult> {
+    let fresh = fresh_arg(args)?;
+    let probes = probes_arg(args)?;
+    let counts = args.bool("counts", false);
     let judge = Judge::new(g, s);
     let cur = current(g, s)?;
     let require = matches!(fresh, Freshness::Require);
@@ -2593,16 +2594,7 @@ fn search_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     )?;
     let q = prepare(&s, &q)?;
     let opts = search_opts(a)?;
-    search_result(
-        g,
-        &s,
-        &q,
-        &opts,
-        fresh_arg(a)?,
-        a.bool("counts", false),
-        None,
-        probes_arg(a)?,
-    )
+    search_result(g, &s, &q, &opts, a, None)
 }
 
 fn similar_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
@@ -2638,16 +2630,7 @@ fn similar_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     if from.of == into.of {
         opts.exclude = Some(t.clone());
     }
-    search_result(
-        g,
-        &into,
-        &q,
-        &opts,
-        fresh_arg(a)?,
-        a.bool("counts", false),
-        Some(state),
-        probes_arg(a)?,
-    )
+    search_result(g, &into, &q, &opts, a, Some(state))
 }
 
 fn hex(b: &[u8]) -> String {
