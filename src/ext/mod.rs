@@ -24,14 +24,25 @@
 //! `<name>.<function>(...)` in any expression, in every database that
 //! installs it.
 
+pub mod changes;
+pub mod check;
 pub mod context;
+pub mod embed;
+pub mod slices;
+pub mod structure;
 pub mod text;
+pub mod vector;
 
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::graph::{Error, Graph, Result};
 use crate::query::QueryResult;
 use crate::value::Value;
+
+/// The statement budget, for extension code: count the nodes and edges a
+/// procedure or function looks at, and stop when told to (see
+/// [`crate::meter`]).
+pub use crate::meter::{check, spent, step, steps, stopped};
 
 /// One procedure an extension offers, for `CALL <ext>.help()` and errors.
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +69,25 @@ pub struct NodeImage {
     pub props: Vec<(String, Value)>,
 }
 
+/// An edge as a write hook sees it, before or after the write.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeImage {
+    pub from: u64,
+    pub to: u64,
+    pub etype: String,
+    pub props: Vec<(String, Value)>,
+}
+
+/// A write that may have changed anything, reported to
+/// [`Extension::on_bulk_write`] instead of one call per record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BulkWrite {
+    /// `CLEAR` (or [`Graph::clear`]): the graph is now empty, and the
+    /// extension's keys that do not start with `!` are already gone.
+    Clear,
+}
+
 /// What an extension implements. Only `name`, `version`, `summary`,
 /// `procedures` and `call` are required.
 pub trait Extension: Send + Sync {
@@ -73,8 +103,19 @@ pub trait Extension: Send + Sync {
     /// Run `CALL <name>.<procedure>(args)`. The procedure is one listed by
     /// [`procedures`](Extension::procedures). Runs inside the statement's
     /// transaction: writes commit with it or roll back with it.
+    ///
+    /// It runs within the graph's algorithm memory, as a built-in algorithm
+    /// does: [`crate::ooc::StateVec`] and the other spilling types it makes
+    /// spill to the graph's temporary directory past
+    /// [`Graph::algorithm_memory`]. It keeps the statement's time and step
+    /// budget by counting what it looks at with [`steps`] and returning the
+    /// error that comes back; if it returns normally after a stop, the
+    /// statement fails anyway.
     fn call(&self, g: &mut Graph, procedure: &str, args: &Args) -> Result<QueryResult>;
-    /// Evaluate `<name>.<function>(args)` for one row.
+    /// Evaluate `<name>.<function>(args)` for one row. Each evaluation
+    /// counts one step against the statement's budget; a function that does
+    /// more counts it with [`spent`], and the statement stops at its next
+    /// step.
     fn eval(&self, _g: &Graph, _function: &str, _args: &[Arg]) -> Value {
         Value::Null
     }
@@ -84,12 +125,17 @@ pub trait Extension: Send + Sync {
     fn wants_writes(&self, _g: &Graph) -> bool {
         false
     }
-    /// Called after every node write made through the graph API (queries
-    /// included), in the same transaction, with the node before and after
-    /// (`None`: absent). Writes it makes — usually [`Graph::ext_write`] —
-    /// are logged like any other, so recovery and replicas replay them
-    /// without running the hook again. Bulk loads do not call it; an
-    /// extension rebuilds from a scan instead.
+    /// Whether [`on_edge_write`](Extension::on_edge_write) should run in
+    /// this database. Asked when `wants_writes` is.
+    fn wants_edge_writes(&self, _g: &Graph) -> bool {
+        false
+    }
+    /// Called after every node write, in the same transaction, with the
+    /// node before and after (`None`: absent). Every path that changes a
+    /// node calls it: queries, the graph API, imports, `apply_op`. Writes
+    /// it makes — usually [`Graph::ext_write`] — are logged like any other,
+    /// so recovery and replicas replay them without running the hook
+    /// again. An error fails the write and rolls the statement back.
     fn on_node_write(
         &self,
         _g: &mut Graph,
@@ -97,6 +143,28 @@ pub trait Extension: Send + Sync {
         _before: Option<&NodeImage>,
         _after: Option<&NodeImage>,
     ) -> Result<()> {
+        Ok(())
+    }
+    /// Called after every edge write when
+    /// [`wants_edge_writes`](Extension::wants_edge_writes) says so: an add,
+    /// a delete, a property set or unset, and each edge that goes with a
+    /// deleted node (before the node's own call), by every path that makes
+    /// them. Same transaction, logging and failure rules as
+    /// [`on_node_write`](Extension::on_node_write).
+    fn on_edge_write(
+        &self,
+        _g: &mut Graph,
+        _id: u64,
+        _before: Option<&EdgeImage>,
+        _after: Option<&EdgeImage>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Called, for an extension that wants node or edge writes, after a
+    /// write that may have changed anything and reports no records of its
+    /// own (see [`BulkWrite`]), in the same transaction. Derived state
+    /// must be rebuilt, or marked as needing it, here.
+    fn on_bulk_write(&self, _g: &mut Graph, _what: BulkWrite) -> Result<()> {
         Ok(())
     }
     /// Run once by `CREATE EXTENSION`, in the same transaction that records
@@ -113,11 +181,28 @@ pub trait Extension: Send + Sync {
     fn upgrade(&self, _g: &mut Graph, _from: &str) -> Result<()> {
         Ok(())
     }
+    /// Check what this extension derives from the graph against the graph,
+    /// for `CALL check.run()`: report through `probe` every record that
+    /// differs from what a rebuild would make, writing nothing. Returns
+    /// false when it does not know how (the default), which `check.run`
+    /// reports as unchecked. See [`check::Probe`] for working in slices.
+    fn check(&self, _g: &Graph, _probe: &mut check::Probe) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 fn registry() -> &'static RwLock<Vec<Arc<dyn Extension>>> {
     static REGISTRY: OnceLock<RwLock<Vec<Arc<dyn Extension>>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| RwLock::new(vec![Arc::new(context::Context) as Arc<dyn Extension>]))
+    REGISTRY.get_or_init(|| {
+        RwLock::new(vec![
+            Arc::new(changes::Changes) as Arc<dyn Extension>,
+            Arc::new(check::Check),
+            Arc::new(context::Context),
+            Arc::new(embed::Embed),
+            Arc::new(structure::Structure),
+            Arc::new(vector::Vector),
+        ])
+    })
 }
 
 /// Make an extension available to every graph in this process. One with the
@@ -198,12 +283,20 @@ pub fn call(g: &mut Graph, qualified: &str, args: &[(String, Value)]) -> Result<
             ext.name()
         )));
     }
-    ext.call(g, &proc, &Args(args.to_vec()))
+    // The same memory budget and spill directory a built-in algorithm gets.
+    let (budget, tmp) = (g.algorithm_memory(), g.temp_dir());
+    let r = crate::ooc::with_budget(budget, tmp, || ext.call(g, &proc, &Args(args.to_vec())));
+    crate::meter::check()?;
+    r
 }
 
 /// Evaluate an extension function. Installation was checked when the
 /// statement started.
 pub fn eval(g: &Graph, qualified: &str, args: &[Arg]) -> Value {
+    // One step per row; a stop is noticed at the statement's next step.
+    if crate::meter::spent(1) {
+        return Value::Null;
+    }
     match resolve(g, qualified) {
         Ok((ext, f)) => ext.eval(g, &f, args),
         Err(_) => Value::Null,

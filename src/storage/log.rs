@@ -88,13 +88,19 @@ fn list_segments(dir: &Path) -> io::Result<Vec<u64>> {
     Ok(v)
 }
 
-fn frame(out: &mut Vec<u8>, kind: u8, payload: &[u8]) {
+/// What a frame adds around its payload: the kind, the length and the
+/// checksum. A commit marker is a frame with no payload.
+pub const FRAME_BYTES: u64 = 9;
+
+/// Frame `payload` onto `out`; returns the frame's checksum.
+fn frame(out: &mut Vec<u8>, kind: u8, payload: &[u8]) -> u32 {
     let start = out.len();
     out.push(kind);
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(payload);
     let crc = crc32(&out[start..]);
     out.extend_from_slice(&crc.to_le_bytes());
+    crc
 }
 
 /// One step of replay: a record of a committed transaction, or the end of
@@ -254,11 +260,14 @@ impl Wal {
         Ok(())
     }
 
-    pub fn append(&mut self, payload: &[u8]) -> io::Result<()> {
+    /// Append a record of the open transaction; returns its frame's
+    /// checksum.
+    pub fn append(&mut self, payload: &[u8]) -> io::Result<u32> {
         let mut buf = Vec::with_capacity(payload.len() + 9);
-        frame(&mut buf, K_DATA, payload);
+        let crc = frame(&mut buf, K_DATA, payload);
         self.pending_records += 1;
-        self.write_bytes(&buf)
+        self.write_bytes(&buf)?;
+        Ok(crc)
     }
 
     /// End the transaction: write the commit marker and sync per the mode.
@@ -327,6 +336,11 @@ impl Wal {
 
     pub fn committed_lsn(&self) -> u64 {
         self.committed
+    }
+
+    /// Position just past the last record written, committed or not.
+    pub fn end_lsn(&self) -> u64 {
+        self.lsn
     }
 
     /// Bytes of log since `lsn`.
@@ -569,20 +583,25 @@ impl MemLog {
     }
 
     /// One frame, laid out as [`frame`] lays it out for the file.
-    fn frame(&mut self, kind: u8, payload: &[u8]) {
+    fn frame(&mut self, kind: u8, payload: &[u8]) -> u32 {
         let mut head = [kind, 0, 0, 0, 0];
         head[1..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         let mut crc = Crc32::new();
         crc.update(&head);
         crc.update(payload);
+        let crc = crc.finish();
         self.push(&head);
         self.push(payload);
-        self.push(&crc.finish().to_le_bytes());
+        self.push(&crc.to_le_bytes());
+        crc
     }
 
-    pub fn append(&mut self, payload: &[u8]) {
-        self.frame(K_DATA, payload);
+    /// Append a record of the open transaction; returns its frame's
+    /// checksum.
+    pub fn append(&mut self, payload: &[u8]) -> u32 {
+        let crc = self.frame(K_DATA, payload);
         self.pending_records += 1;
+        crc
     }
 
     /// End the transaction with a commit marker. Then, if the committed log
@@ -627,6 +646,11 @@ impl MemLog {
     /// Position just past the last commit marker.
     pub fn committed_lsn(&self) -> u64 {
         self.committed
+    }
+
+    /// Position just past the last record appended, committed or not.
+    pub fn end_lsn(&self) -> u64 {
+        self.lsn
     }
 
     pub fn cap(&self) -> u64 {

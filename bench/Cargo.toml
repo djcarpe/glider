@@ -18,6 +18,18 @@ glider = { path = ".." }
 [lints]
 workspace = true
 
+[lib]
+name = "glider_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mfg-gen"
+path = "src/bin/mfg-gen.rs"
+
+[[bin]]
+name = "mfg-bench"
+path = "src/bin/mfg-bench.rs"
+
 [[bin]]
 name = "ldbc-gen"
 path = "src/bin/ldbc-gen.rs"
@@ -49,3 +61,11 @@ path = "src/bin/hotbench.rs"
 [[bin]]
 name = "memprobe"
 path = "src/bin/memprobe.rs"
+
+[[bin]]
+name = "algobench"
+path = "src/bin/algobench.rs"
+
+[[bin]]
+name = "kept-cost"
+path = "src/bin/kept-cost.rs"
