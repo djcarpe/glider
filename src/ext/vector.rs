@@ -1813,11 +1813,11 @@ fn search_where(
             return Err(e);
         }
     } else {
-        let scope = Space {
+        let label_scope = Space {
             labels: opts.labels.clone(),
             ..s.clone()
         };
-        each_member(g, &scope, None, &mut |_, id| {
+        each_member(g, &label_scope, None, &mut |_, id| {
             let t = id.to_be_bytes();
             if exclude.as_deref() == Some(&t[..])
                 || scope.is_some_and(|scope| !scope.allows(g, &Target::Id(id)))
