@@ -1705,25 +1705,34 @@ struct Best {
 }
 
 impl Best {
+    fn competitive(&self, score: f64, target: &[u8]) -> bool {
+        if !score.is_finite() {
+            // The caller must still check admission before reporting bad data.
+            return true;
+        }
+        if self.min.is_some_and(|min| score < min) || self.top == 0 {
+            return false;
+        }
+        if self.heap.len() < self.top {
+            return true;
+        }
+        let worst = self.heap.peek().unwrap();
+        score
+            .total_cmp(&worst.score)
+            .then_with(|| worst.target.as_slice().cmp(target))
+            .is_gt()
+    }
+
     fn offer(&mut self, score: f64, target: &[u8]) {
         self.scored += 1;
         if !score.is_finite() {
             self.nonfinite = true;
             return;
         }
-        if self.min.is_some_and(|m| score < m) || self.top == 0 {
+        if !self.competitive(score, target) {
             return;
         }
         if self.heap.len() == self.top {
-            let worst = self.heap.peek().unwrap();
-            let better = match score.total_cmp(&worst.score) {
-                Ordering::Greater => true,
-                Ordering::Less => false,
-                Ordering::Equal => target < worst.target.as_slice(),
-            };
-            if !better {
-                return;
-            }
             self.heap.pop();
         }
         self.heap.push(Cand {
@@ -1748,7 +1757,8 @@ pub struct Search {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
     pub rows: Vec<(Target, f64)>,
-    /// Candidates scored.
+    /// Admitted candidates scored. Indexed searches only count contenders
+    /// that could enter the shortlist when inspected.
     pub scored: u64,
 }
 
@@ -2687,7 +2697,17 @@ fn search_result(
         }
         rows.push(row);
     }
-    let st = stats(g, s);
+    let volume = if scope.is_some() || !opts.labels.is_empty() {
+        format!("{} admitted contenders scored", found.scored)
+    } else if probes.is_some() {
+        format!(
+            "{} of {} vectors competed for the shortlist",
+            found.scored,
+            stats(g, s).count
+        )
+    } else {
+        format!("{} of {} vectors scored", found.scored, stats(g, s).count)
+    };
     let mut columns = vec![target_col(s), "score".into(), "state".into()];
     if include_hash {
         columns.push("hash".into());
@@ -2698,9 +2718,7 @@ fn search_result(
         _ => String::new(),
     };
     r.message = Some(format!(
-        "{} of {} vectors scored in space '{}' ({}, {} dims), {method}; {}{}{}; at revision {}",
-        found.scored,
-        st.count,
+        "{volume} in space '{}' ({}, {} dims), {method}; {}{}{}; at revision {}",
         s.name,
         s.metric.name(),
         s.dims,
