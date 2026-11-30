@@ -2117,3 +2117,53 @@ fn dropping_a_space_or_the_extension_leaves_nothing_behind() {
     q(&mut g, "DROP EXTENSION vector");
     assert!(keyspace(&g, vector::NS).is_empty());
 }
+
+#[test]
+fn approximate_search_tracks_rows_labels_transactions_and_reopen() {
+    let path = temp("ann");
+    let query =
+        "CALL vector.search(space: 'test', vector: [1,0,0], labels: ['Doc'], probes: 1, top: 10)";
+    let create = "CALL vector.index(space: 'test')";
+    let mut g = Graph::open(&path, glider::Sync::Normal).unwrap();
+    q(&mut g, "CREATE EXTENSION vector");
+    q(
+        &mut g,
+        "CALL vector.create(space: 'test', dims: 3, metric: 'cosine')",
+    );
+    let ids = nodes(&mut g, "Doc", 2);
+    let hidden = nodes(&mut g, "Other", 1);
+    put(&mut g, "test", &ids, &[vec![1., 0., 0.], vec![-1., 0., 0.]]);
+    assert!(err(&mut g, query, &[]).contains("vector.index"));
+    q(&mut g, "BEGIN");
+    q(&mut g, create);
+    assert_eq!(q(&mut g, query).rows.len(), 1);
+    q(&mut g, "ROLLBACK");
+    assert!(err(&mut g, query, &[]).contains("vector.index"));
+    q(&mut g, create);
+    q(&mut g, create);
+    put(&mut g, "test", &hidden, &[vec![1., 0., 0.]]);
+    let result = q(&mut g, query);
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0][0], Value::Int(ids[0] as i64));
+    assert!(result.message.unwrap().contains("approximate"));
+    q(&mut g, "BEGIN");
+    put(&mut g, "test", &[ids[0]], &[vec![-1., 0., 0.]]);
+    assert!(q(&mut g, query).rows.is_empty());
+    q(&mut g, "ROLLBACK");
+    assert_eq!(q(&mut g, query).rows.len(), 1);
+    drop(g);
+    let mut g = Graph::open(&path, glider::Sync::Normal).unwrap();
+    assert_eq!(q(&mut g, query).rows.len(), 1);
+    g.delete_node(ids[0]).unwrap();
+    assert!(q(&mut g, query).rows.is_empty());
+    assert!(err(&mut g, &query.replace("probes: 1", "probes: 1.5"), &[]).contains("integer"));
+    q(&mut g, "CLEAR");
+    assert!(q(&mut g, query).rows.is_empty());
+    let new_ids = nodes(&mut g, "Doc", 1);
+    put(&mut g, "test", &new_ids, &[vec![1., 0., 0.]]);
+    assert_eq!(q(&mut g, query).rows.len(), 1);
+    assert!(check_findings(&g).is_empty());
+    q(&mut g, "CALL vector.drop(space: 'test')");
+    drop(g);
+    cleanup(&path);
+}

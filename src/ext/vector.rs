@@ -1,4 +1,4 @@
-//! `vector`: vectors beside the graph, in named spaces, searched exactly.
+//! `vector`: vectors beside the graph, in named spaces, with exact and indexed search.
 //!
 //! ```text
 //! CREATE EXTENSION vector
@@ -97,6 +97,8 @@ use crate::graph::{Error, Graph, Result};
 use crate::query::QueryResult;
 use crate::value::Value;
 
+pub mod ann;
+
 pub struct Vector;
 
 /// The keyspace, and the extension's name.
@@ -129,6 +131,7 @@ const BATCH: usize = 4_096;
 const NEXT_KEY: &[u8] = b"!n";
 
 const PROCEDURES: &[Spec] = &[
+    Spec { name: "index", args: "(space)", doc: "Build a persistent angular locality-sensitive index for approximate cosine search" },
     Spec {
         name: "create",
         args: "(space, dims, metric, normalized, of, follows, labels, algorithm, config, model, model_version, code, at)",
@@ -171,12 +174,12 @@ const PROCEDURES: &[Spec] = &[
     },
     Spec {
         name: "search",
-        args: "(space, vector, top, labels, min_score, fresh, counts)",
-        doc: "Exact search: every candidate scored, the best returned as id, score, state, ties to the lower id; says whether the space is current (yes, no, unknown) and, with counts: true, how many vectors are stale, missing or unknown",
+        args: "(space, vector, top, labels, min_score, fresh, counts, probes)",
+        doc: "Search exactly by default or approximately with probes on an indexed cosine space; the best matches returned as id, score, state, ties to the lower id; says whether the space is current (yes, no, unknown) and, with counts: true, how many vectors are stale, missing or unknown",
     },
     Spec {
         name: "similar",
-        args: "(space, id | key, top, in, labels, min_score, fresh, counts)",
+        args: "(space, id | key, top, in, labels, min_score, fresh, counts, probes)",
         doc: "Search from a stored vector, in its space or in another whose dims, metric, algorithm, model and model version agree",
     },
     Spec {
@@ -894,6 +897,8 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
     // A target given a vector again has no tombstone.
     let mut tombs = Vec::new();
     let mut done = Put::default();
+    let mut index_dels = Vec::new();
+    let indexed = ann::enabled(g, s);
     for (tb, packed, hash) in plan {
         let mk = rec_key(b'm', s.sid, &tb);
         let vk = rec_key(b'v', s.sid, &tb);
@@ -914,6 +919,16 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
                 st.bytes +=
                     (rec_bytes(vk.len(), packed.len()) + rec_bytes(mk.len(), meta.len())) as u64;
             }
+        }
+        if indexed {
+            let key = ann::posting(s, &packed, &tb)?;
+            if let Some(previous) = g.ext_get(NS, &vk) {
+                let previous_key = ann::posting(s, &previous, &tb)?;
+                if previous_key != key {
+                    index_dels.push(previous_key);
+                }
+            }
+            puts.push((key, ann::compact(&packed)));
         }
         tombs.push(rec_key(b'x', s.sid, &tb));
         puts.push((vk, packed));
@@ -944,7 +959,8 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
         ..touched(g, s)
     };
     puts.push((touched_key(s.sid), t.encode()));
-    g.ext_write(NS, puts, tombs)?;
+    index_dels.extend(tombs);
+    g.ext_write(NS, puts, index_dels)?;
     Ok(done)
 }
 
@@ -963,6 +979,7 @@ pub fn delete(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
 fn delete_inner(g: &mut Graph, s: &Space, targets: &[Target], note: bool) -> Result<u64> {
     let mut st = stats(g, s);
     let mut dels = Vec::new();
+    let indexed = ann::enabled(g, s);
     let mut tbs = Vec::new();
     let mut n = 0;
     for t in targets {
@@ -977,6 +994,11 @@ fn delete_inner(g: &mut Graph, s: &Space, targets: &[Target], note: bool) -> Res
         st.bytes = st.bytes.saturating_sub(
             (rec_bytes(mk.len(), old.len()) + rec_bytes(vk.len(), s.dims * 4)) as u64,
         );
+        if indexed {
+            if let Some(v) = g.ext_get(NS, &vk) {
+                dels.push(ann::posting(s, &v, &tb)?);
+            }
+        }
         dels.push(mk);
         dels.push(vk);
         tbs.push(tb);
@@ -1974,7 +1996,7 @@ fn drop_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let name = name_arg(a)?;
     let s = space_or_err(g, &name)?;
     let mut n = 0u64;
-    for tag in *b"mvx" {
+    for tag in *b"mvxb" {
         loop {
             let mut dels = Vec::new();
             g.ext_scan(NS, &rec_key(tag, s.sid, &[]), &mut |k, _| {
@@ -1995,6 +2017,7 @@ fn drop_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         NS,
         Vec::new(),
         vec![
+            ann::marker(&s),
             def_key(&name),
             stats_key(s.sid),
             mark_key(s.sid),
@@ -2415,6 +2438,7 @@ fn search_result(
     fresh: Freshness,
     counts: bool,
     from: Option<(Fresh, String)>,
+    probes: Option<usize>,
 ) -> Result<QueryResult> {
     let judge = Judge::new(g, s);
     let cur = current(g, s)?;
@@ -2508,7 +2532,10 @@ fn search_result(
             ));
         }
     }
-    let found = search(g, s, q, opts)?;
+    let (found, method) = match probes {
+        Some(n) => (ann::search(g, s, q, opts, n, |_| true)?, "approximate"),
+        None => (search(g, s, q, opts)?, "exact"),
+    };
     let mut rows = Vec::with_capacity(found.rows.len());
     for (t, sc) in &found.rows {
         let tb = t.bytes();
@@ -2529,7 +2556,7 @@ fn search_result(
         _ => String::new(),
     };
     r.message = Some(format!(
-        "{} of {} vectors scored in space '{}' ({}, {} dims), exact; {}{}{}; at revision {}",
+        "{} of {} vectors scored in space '{}' ({}, {} dims), {method}; {}{}{}; at revision {}",
         found.scored,
         st.count,
         s.name,
@@ -2542,6 +2569,17 @@ fn search_result(
     ));
     slices::finish(&mut r, &about(standing));
     Ok(r)
+}
+
+fn probes_arg(a: &Args) -> Result<Option<usize>> {
+    a.get("probes")
+        .map(|v| match v {
+            Value::Int(n) if (1..=65536).contains(n) => Ok(*n as usize),
+            _ => Err(Error::Msg(
+                "probes must be an integer from 1 to 65536".into(),
+            )),
+        })
+        .transpose()
 }
 
 fn search_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
@@ -2561,6 +2599,7 @@ fn search_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         fresh_arg(a)?,
         a.bool("counts", false),
         None,
+        probes_arg(a)?,
     )
 }
 
@@ -2605,6 +2644,7 @@ fn similar_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         fresh_arg(a)?,
         a.bool("counts", false),
         Some(state),
+        probes_arg(a)?,
     )
 }
 
@@ -2807,13 +2847,17 @@ impl Extension for Vector {
         "1.0"
     }
     fn summary(&self) -> &str {
-        "vectors beside the graph: named spaces of packed 32-bit floats, exact search, and which vectors no longer match their source"
+        "vectors beside the graph: named spaces of packed 32-bit floats, exact and indexed cosine search, and which vectors no longer match their source"
     }
     fn procedures(&self) -> &[Spec] {
         PROCEDURES
     }
     fn call(&self, g: &mut Graph, procedure: &str, a: &Args) -> Result<QueryResult> {
         match procedure {
+            "index" => {
+                let s = space_or_err(g, &name_arg(a)?)?;
+                ann::build(g, &s)
+            }
             "create" => create_proc(g, a),
             "drop" => drop_proc(g, a),
             "put" => put_proc(g, a),
@@ -2982,6 +3026,15 @@ fn check_record(
         }
         return;
     }
+    if let Some(raw) = k.strip_prefix(b"!i") {
+        let space = <[u8; 4]>::try_from(raw)
+            .ok()
+            .and_then(|id| by_sid.get(&u32::from_be_bytes(id)));
+        if !space.is_some_and(|s| s.metric == Metric::Cosine) || v != ann::VERSION {
+            bad(probe, "invalid angular index definition");
+        }
+        return;
+    }
     if let Some(name) = k.strip_prefix(b"!d") {
         match std::str::from_utf8(name)
             .ok()
@@ -3093,6 +3146,14 @@ fn check_record(
             }
             if tag == b'v' {
                 e.0 += 1;
+                if ann::enabled(g, s)
+                    && ann::posting(s, v, tb)
+                        .ok()
+                        .and_then(|k| g.ext_get(NS, &k))
+                        .is_none()
+                {
+                    bad(probe, "missing angular index posting");
+                }
                 if v.len() != s.dims * 4 {
                     probe.found(
                         "length",
@@ -3128,6 +3189,18 @@ fn check_record(
                         format!("a vector for a {} that does not exist", s.of.name()),
                     );
                 }
+            }
+        }
+        b'b' if tb.len() >= 2 => {
+            let target = &tb[2..];
+            let canonical = g.ext_get(NS, &rec_key(b'v', sid, target));
+            if !ann::enabled(g, s)
+                || !canonical.is_some_and(|packed| {
+                    ann::posting(s, &packed, target).ok().as_deref() == Some(k)
+                        && ann::compact(&packed) == v
+                })
+            {
+                bad(probe, "invalid angular index posting")
             }
         }
         _ => bad(probe, "a record this extension does not write"),
