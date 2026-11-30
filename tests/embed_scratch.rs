@@ -89,7 +89,7 @@ fn scratch_does_not_outlive_its_graph_or_its_process() {
     let dir = tmp();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_var("TMPDIR", &dir);
+    std::env::set_var(if cfg!(windows) { "TMP" } else { "TMPDIR" }, &dir);
     let mine = format!("glider-embed-{}", std::process::id());
 
     // Dropped in the middle of a run: its scratch goes with it, and the
@@ -123,7 +123,7 @@ fn scratch_does_not_outlive_its_graph_or_its_process() {
     let status = std::process::Command::new(exe)
         .args(["child_starts_a_run_and_is_killed", "--exact", "--ignored"])
         .env("EMBED_SCRATCH_CHILD", "1")
-        .env("TMPDIR", &dir)
+        .env(if cfg!(windows) { "TMP" } else { "TMPDIR" }, &dir)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -159,7 +159,7 @@ fn scratch_does_not_outlive_its_graph_or_its_process() {
         .arg(&exe)
         .args(["child_runs_in_another_namespace", "--exact", "--ignored"])
         .env("EMBED_SCRATCH_CHILD", "1")
-        .env("TMPDIR", &dir)
+        .env(if cfg!(windows) { "TMP" } else { "TMPDIR" }, &dir)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();

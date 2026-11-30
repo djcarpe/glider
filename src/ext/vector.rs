@@ -1,4 +1,4 @@
-//! `vector`: vectors beside the graph, in named spaces, searched exactly.
+//! `vector`: vectors beside the graph, in named spaces, with exact and indexed search.
 //!
 //! ```text
 //! CREATE EXTENSION vector
@@ -30,6 +30,8 @@
 //! |---|---|
 //! | `!n` | the next space number (4 bytes) |
 //! | `!d<name>` | a space's definition ([`Space`]) |
+//! | `!i<space>` | angular index format version for indexed cosine spaces |
+//! | `b<space><bucket><target>` | inverse norm and quantized direction used for candidate selection |
 //! | `c<space>` | its count, bytes and the revision it last changed at ([`Stats`]) |
 //! | `w<space>` | the positions of its last put and its last removal the journal does not see ([`Touched`]) |
 //! | `x<space><target>` | a tombstone: the position a target's vector was removed at by [`delete`] (not by its node's or edge's delete), until it is given one again or is deleted |
@@ -97,6 +99,8 @@ use crate::graph::{Error, Graph, Result};
 use crate::query::QueryResult;
 use crate::value::Value;
 
+pub mod ann;
+
 pub struct Vector;
 
 /// The keyspace, and the extension's name.
@@ -129,6 +133,7 @@ const BATCH: usize = 4_096;
 const NEXT_KEY: &[u8] = b"!n";
 
 const PROCEDURES: &[Spec] = &[
+    Spec { name: "index", args: "(space)", doc: "Build a persistent angular locality-sensitive index for approximate cosine search" },
     Spec {
         name: "create",
         args: "(space, dims, metric, normalized, of, follows, labels, algorithm, config, model, model_version, code, at)",
@@ -171,12 +176,12 @@ const PROCEDURES: &[Spec] = &[
     },
     Spec {
         name: "search",
-        args: "(space, vector, top, labels, min_score, fresh, counts)",
-        doc: "Exact search: every candidate scored, the best returned as id, score, state, ties to the lower id; says whether the space is current (yes, no, unknown) and, with counts: true, how many vectors are stale, missing or unknown",
+        args: "(space, vector, top, labels, min_score, fresh, counts, probes, scope_labels, required_label, scope_workspaces, scope_no_workspace, scope_owners, include_hash)",
+        doc: "Search exactly by default or approximately with probes on an indexed cosine space; the best matches returned as id, score, state, ties to the lower id; says whether the space is current (yes, no, unknown) and, with counts: true, how many vectors are stale, missing or unknown",
     },
     Spec {
         name: "similar",
-        args: "(space, id | key, top, in, labels, min_score, fresh, counts)",
+        args: "(space, id | key, top, in, labels, min_score, fresh, counts, probes)",
         doc: "Search from a stored vector, in its space or in another whose dims, metric, algorithm, model and model version agree",
     },
     Spec {
@@ -894,6 +899,8 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
     // A target given a vector again has no tombstone.
     let mut tombs = Vec::new();
     let mut done = Put::default();
+    let mut index_dels = Vec::new();
+    let indexed = ann::enabled(g, s);
     for (tb, packed, hash) in plan {
         let mk = rec_key(b'm', s.sid, &tb);
         let vk = rec_key(b'v', s.sid, &tb);
@@ -914,6 +921,16 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
                 st.bytes +=
                     (rec_bytes(vk.len(), packed.len()) + rec_bytes(mk.len(), meta.len())) as u64;
             }
+        }
+        if indexed {
+            let key = ann::posting(s, &packed, &tb)?;
+            if let Some(previous) = g.ext_get(NS, &vk) {
+                let previous_key = ann::posting(s, &previous, &tb)?;
+                if previous_key != key {
+                    index_dels.push(previous_key);
+                }
+            }
+            puts.push((key, ann::compact(&packed)));
         }
         tombs.push(rec_key(b'x', s.sid, &tb));
         puts.push((vk, packed));
@@ -944,7 +961,8 @@ pub fn put(g: &mut Graph, s: &Space, items: &[Item]) -> Result<Put> {
         ..touched(g, s)
     };
     puts.push((touched_key(s.sid), t.encode()));
-    g.ext_write(NS, puts, tombs)?;
+    index_dels.extend(tombs);
+    g.ext_write(NS, puts, index_dels)?;
     Ok(done)
 }
 
@@ -963,6 +981,7 @@ pub fn delete(g: &mut Graph, s: &Space, targets: &[Target]) -> Result<u64> {
 fn delete_inner(g: &mut Graph, s: &Space, targets: &[Target], note: bool) -> Result<u64> {
     let mut st = stats(g, s);
     let mut dels = Vec::new();
+    let indexed = ann::enabled(g, s);
     let mut tbs = Vec::new();
     let mut n = 0;
     for t in targets {
@@ -977,6 +996,11 @@ fn delete_inner(g: &mut Graph, s: &Space, targets: &[Target], note: bool) -> Res
         st.bytes = st.bytes.saturating_sub(
             (rec_bytes(mk.len(), old.len()) + rec_bytes(vk.len(), s.dims * 4)) as u64,
         );
+        if indexed {
+            if let Some(v) = g.ext_get(NS, &vk) {
+                dels.push(ann::posting(s, &v, &tb)?);
+            }
+        }
         dels.push(mk);
         dels.push(vk);
         tbs.push(tb);
@@ -1731,6 +1755,16 @@ pub struct Found {
 /// Exact search: every candidate is scored, the best `top` kept in a
 /// bounded heap. `q` must come from [`prepare`].
 pub fn search(g: &Graph, s: &Space, q: &[f64], opts: &Search) -> Result<Found> {
+    search_where(g, s, q, opts, None)
+}
+
+fn search_where(
+    g: &Graph,
+    s: &Space,
+    q: &[f64],
+    opts: &Search,
+    scope: Option<&NodeScope>,
+) -> Result<Found> {
     if !opts.labels.is_empty() && s.of != Of::Node {
         return Err(Error::Msg(format!(
             "labels: restricts the nodes of a node space, and space '{}' is about {}s",
@@ -1766,7 +1800,11 @@ pub fn search(g: &Graph, s: &Space, q: &[f64], opts: &Search) -> Result<Found> {
                 err = Some(bad(t));
                 return false;
             }
-            if exclude.as_deref() != Some(t) {
+            if exclude.as_deref() != Some(t)
+                && scope.map_or(true, |scope| {
+                    Target::from_bytes(s.of, t).is_some_and(|target| scope.allows(g, &target))
+                })
+            {
                 best.offer(score(s.metric, s.normalized, q, v), t);
             }
             true
@@ -1775,13 +1813,15 @@ pub fn search(g: &Graph, s: &Space, q: &[f64], opts: &Search) -> Result<Found> {
             return Err(e);
         }
     } else {
-        let scope = Space {
+        let label_scope = Space {
             labels: opts.labels.clone(),
             ..s.clone()
         };
-        each_member(g, &scope, None, &mut |_, id| {
+        each_member(g, &label_scope, None, &mut |_, id| {
             let t = id.to_be_bytes();
-            if exclude.as_deref() == Some(&t[..]) {
+            if exclude.as_deref() == Some(&t[..])
+                || scope.is_some_and(|scope| !scope.allows(g, &Target::Id(id)))
+            {
                 return Ok(true);
             }
             if let Some(v) = g.ext_get(NS, &rec_key(b'v', s.sid, &t)) {
@@ -1974,7 +2014,7 @@ fn drop_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let name = name_arg(a)?;
     let s = space_or_err(g, &name)?;
     let mut n = 0u64;
-    for tag in *b"mvx" {
+    for tag in *b"mvxb" {
         loop {
             let mut dels = Vec::new();
             g.ext_scan(NS, &rec_key(tag, s.sid, &[]), &mut |k, _| {
@@ -1995,6 +2035,7 @@ fn drop_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         NS,
         Vec::new(),
         vec![
+            ann::marker(&s),
             def_key(&name),
             stats_key(s.sid),
             mark_key(s.sid),
@@ -2404,6 +2445,118 @@ fn search_opts(a: &Args) -> Result<Search> {
     })
 }
 
+fn strings_arg(a: &Args, name: &str) -> Result<Option<Vec<String>>> {
+    match a.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::List(values)) => values
+            .iter()
+            .map(|value| match value {
+                Value::Text(text) => Ok(text.clone()),
+                _ => Err(Error::Msg(format!("{name}: expected a list of strings"))),
+            })
+            .collect::<Result<_>>()
+            .map(Some),
+        _ => Err(Error::Msg(format!(
+            "{name}: expected a list of strings or null"
+        ))),
+    }
+}
+
+/// Live node admission, applied before either search can retain a candidate.
+struct NodeScope {
+    labels: Option<Vec<u32>>,
+    required_label: Option<Option<u32>>,
+    workspaces: Option<Vec<String>>,
+    no_workspace: bool,
+    owners: Option<Vec<String>>,
+    workspace_key: Option<u32>,
+    visibility_key: Option<u32>,
+    owner_key: Option<u32>,
+}
+
+impl NodeScope {
+    fn from_args(g: &Graph, s: &Space, a: &Args) -> Result<Option<Self>> {
+        let labels = strings_arg(a, "scope_labels")?.map(|labels| {
+            labels
+                .iter()
+                .filter_map(|label| g.strings.lookup(label))
+                .collect()
+        });
+        let required_label = match a.get("required_label") {
+            None | Some(Value::Null) => None,
+            Some(Value::Text(label)) => Some(g.strings.lookup(label)),
+            _ => return Err(Error::Msg("required_label: expected a string".into())),
+        };
+        let workspaces = strings_arg(a, "scope_workspaces")?;
+        let owners = strings_arg(a, "scope_owners")?;
+        let no_workspace = match a.get("scope_no_workspace") {
+            None => true,
+            Some(Value::Bool(include)) => *include,
+            _ => return Err(Error::Msg("scope_no_workspace: expected a boolean".into())),
+        };
+        if labels.is_none()
+            && required_label.is_none()
+            && workspaces.is_none()
+            && no_workspace
+            && owners.is_none()
+        {
+            return Ok(None);
+        }
+        if s.of != Of::Node {
+            return Err(Error::Msg("scope filters require a node space".into()));
+        }
+        Ok(Some(Self {
+            labels,
+            required_label,
+            workspaces,
+            no_workspace,
+            owners,
+            workspace_key: g.strings.lookup("ws"),
+            visibility_key: g.strings.lookup("visibility"),
+            owner_key: g.strings.lookup("owner"),
+        }))
+    }
+
+    fn allows(&self, g: &Graph, target: &Target) -> bool {
+        let Target::Id(id) = *target else {
+            return false;
+        };
+        let Some(node) = g.node_shared(id) else {
+            return false;
+        };
+        if self
+            .labels
+            .as_ref()
+            .is_some_and(|labels| !labels.iter().any(|&label| node.has_label(label)))
+            || self
+                .required_label
+                .is_some_and(|label| !label.is_some_and(|label| node.has_label(label)))
+        {
+            return false;
+        }
+        if self.workspaces.is_some() || !self.no_workspace {
+            match self.workspace_key.and_then(|key| node.prop(key)) {
+                None | Some(Value::Null) if self.no_workspace => {}
+                None | Some(Value::Null) => return false,
+                Some(Value::Text(ws))
+                    if self
+                        .workspaces
+                        .as_ref()
+                        .map_or(true, |allowed| allowed.contains(&ws)) => {}
+                Some(_) if self.workspaces.is_none() => {}
+                Some(_) => return false,
+            }
+        }
+        if let Some(owners) = &self.owners {
+            if matches!(self.visibility_key.and_then(|key| node.prop(key)), Some(Value::Text(value)) if value == "person")
+            {
+                return matches!(self.owner_key.and_then(|key| node.prop(key)), Some(Value::Text(owner)) if owners.contains(&owner));
+            }
+        }
+        true
+    }
+}
+
 /// Search, then say how the searched space stands (D4): each row's state,
 /// and the space's counts in the message; with `fresh: "require"` anything
 /// but clean is an error.
@@ -2412,10 +2565,12 @@ fn search_result(
     s: &Space,
     q: &[f64],
     opts: &Search,
-    fresh: Freshness,
-    counts: bool,
+    args: &Args,
     from: Option<(Fresh, String)>,
 ) -> Result<QueryResult> {
+    let fresh = fresh_arg(args)?;
+    let probes = probes_arg(args)?;
+    let counts = args.bool("counts", false);
     let judge = Judge::new(g, s);
     let cur = current(g, s)?;
     let require = matches!(fresh, Freshness::Require);
@@ -2508,28 +2663,42 @@ fn search_result(
             ));
         }
     }
-    let found = search(g, s, q, opts)?;
+    let scope = NodeScope::from_args(g, s, args)?;
+    let allowed = |target: &Target| scope.as_ref().map_or(true, |scope| scope.allows(g, target));
+    let (found, method) = match probes {
+        Some(n) => (ann::search(g, s, q, opts, n, allowed)?, "approximate"),
+        None => (search_where(g, s, q, opts, scope.as_ref())?, "exact"),
+    };
+    let include_hash = args.bool("include_hash", false);
     let mut rows = Vec::with_capacity(found.rows.len());
     for (t, sc) in &found.rows {
         let tb = t.bytes();
-        let rev = g
+        let meta = g
             .ext_get(NS, &rec_key(b'm', s.sid, &tb))
-            .and_then(|b| Meta::decode(&b))
-            .map_or(u64::MAX, |m| m.revision);
-        rows.push(vec![
+            .and_then(|b| Meta::decode(&b));
+        let rev = meta.as_ref().map_or(u64::MAX, |m| m.revision);
+        let mut row = vec![
             t.value(),
             Value::Float(*sc),
             Value::Text(judge.judge(g, &tb, rev).0.name().into()),
-        ]);
+        ];
+        if include_hash {
+            row.push(meta.and_then(|m| m.hash).map_or(Value::Null, Value::Text));
+        }
+        rows.push(row);
     }
     let st = stats(g, s);
-    let mut r = QueryResult::table(vec![target_col(s), "score".into(), "state".into()], rows);
+    let mut columns = vec![target_col(s), "score".into(), "state".into()];
+    if include_hash {
+        columns.push("hash".into());
+    }
+    let mut r = QueryResult::table(columns, rows);
     let from_note = match &from {
         Some((f, _)) if *f != Fresh::Fresh => format!("; the vector searched from is {}", f.name()),
         _ => String::new(),
     };
     r.message = Some(format!(
-        "{} of {} vectors scored in space '{}' ({}, {} dims), exact; {}{}{}; at revision {}",
+        "{} of {} vectors scored in space '{}' ({}, {} dims), {method}; {}{}{}; at revision {}",
         found.scored,
         st.count,
         s.name,
@@ -2544,6 +2713,17 @@ fn search_result(
     Ok(r)
 }
 
+fn probes_arg(a: &Args) -> Result<Option<usize>> {
+    a.get("probes")
+        .map(|v| match v {
+            Value::Int(n) if (1..=65536).contains(n) => Ok(*n as usize),
+            _ => Err(Error::Msg(
+                "probes must be an integer from 1 to 65536".into(),
+            )),
+        })
+        .transpose()
+}
+
 fn search_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let s = space_or_err(g, &name_arg(a)?)?;
     let q = floats(
@@ -2553,15 +2733,7 @@ fn search_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     )?;
     let q = prepare(&s, &q)?;
     let opts = search_opts(a)?;
-    search_result(
-        g,
-        &s,
-        &q,
-        &opts,
-        fresh_arg(a)?,
-        a.bool("counts", false),
-        None,
-    )
+    search_result(g, &s, &q, &opts, a, None)
 }
 
 fn similar_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
@@ -2597,15 +2769,7 @@ fn similar_proc(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     if from.of == into.of {
         opts.exclude = Some(t.clone());
     }
-    search_result(
-        g,
-        &into,
-        &q,
-        &opts,
-        fresh_arg(a)?,
-        a.bool("counts", false),
-        Some(state),
-    )
+    search_result(g, &into, &q, &opts, a, Some(state))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -2807,13 +2971,17 @@ impl Extension for Vector {
         "1.0"
     }
     fn summary(&self) -> &str {
-        "vectors beside the graph: named spaces of packed 32-bit floats, exact search, and which vectors no longer match their source"
+        "vectors beside the graph: named spaces of packed 32-bit floats, exact and indexed cosine search, and which vectors no longer match their source"
     }
     fn procedures(&self) -> &[Spec] {
         PROCEDURES
     }
     fn call(&self, g: &mut Graph, procedure: &str, a: &Args) -> Result<QueryResult> {
         match procedure {
+            "index" => {
+                let s = space_or_err(g, &name_arg(a)?)?;
+                ann::build(g, &s)
+            }
             "create" => create_proc(g, a),
             "drop" => drop_proc(g, a),
             "put" => put_proc(g, a),
@@ -2982,6 +3150,15 @@ fn check_record(
         }
         return;
     }
+    if let Some(raw) = k.strip_prefix(b"!i") {
+        let space = <[u8; 4]>::try_from(raw)
+            .ok()
+            .and_then(|id| by_sid.get(&u32::from_be_bytes(id)));
+        if !space.is_some_and(|s| s.metric == Metric::Cosine) || v != ann::VERSION {
+            bad(probe, "invalid angular index definition");
+        }
+        return;
+    }
     if let Some(name) = k.strip_prefix(b"!d") {
         match std::str::from_utf8(name)
             .ok()
@@ -3093,6 +3270,14 @@ fn check_record(
             }
             if tag == b'v' {
                 e.0 += 1;
+                if ann::enabled(g, s)
+                    && ann::posting(s, v, tb)
+                        .ok()
+                        .and_then(|k| g.ext_get(NS, &k))
+                        .is_none()
+                {
+                    bad(probe, "missing angular index posting");
+                }
                 if v.len() != s.dims * 4 {
                     probe.found(
                         "length",
@@ -3128,6 +3313,18 @@ fn check_record(
                         format!("a vector for a {} that does not exist", s.of.name()),
                     );
                 }
+            }
+        }
+        b'b' if tb.len() >= 2 => {
+            let target = &tb[2..];
+            let canonical = g.ext_get(NS, &rec_key(b'v', sid, target));
+            if !ann::enabled(g, s)
+                || !canonical.is_some_and(|packed| {
+                    ann::posting(s, &packed, target).ok().as_deref() == Some(k)
+                        && ann::compact(&packed) == v
+                })
+            {
+                bad(probe, "invalid angular index posting")
             }
         }
         _ => bad(probe, "a record this extension does not write"),

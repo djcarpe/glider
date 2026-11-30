@@ -1109,7 +1109,7 @@ CALL vector.get(space: "text", ids: [12])     CALL vector.delete(space: "text", 
 CALL vector.spaces()                          CALL vector.drop(space: "text")
 ```
 
-Every answer but those of `create`, `put`, `delete`, `drop` and
+Every answer but those of `create`, `index`, `put`, `delete`, `drop` and
 `complete` ends with the end row ("Answers in slices", above): `stale`
 and `spaces` (`limit:`, `after:` set to the end row's `next`) in slices;
 `get`, `hashes` and `confirm` (at most 9,999 ids a call) and `search` and
@@ -1155,7 +1155,31 @@ no vector: those are the ones to make vectors for again and put.
 `vector.hashes` gives the stored hashes, so you can tell which sources
 changed without the engine seeing your text.
 
-**Searching** is exact: every candidate is scored and the best returned,
+**Indexed cosine search.** Build an index once per space, before or after loading vectors.
+Both `vector.search` and `vector.similar` accept an optional integer `probes` from 1 to 65536.
+It sets how many nearby angular hash buckets to visit. More probes usually improve recall and
+increase latency. The index shortlists candidates by quantized direction, then rescores
+the shortlist against the original vectors. Returned scores use the same metric as exact
+search. Approximation can omit a true neighbor. Each posting adds one byte per dimension
+plus four bytes and its key, in addition to the canonical bytes in `vector.spaces()`.
+The index uses Glider's own storage and is maintained with vector updates and deletes.
+
+Node spaces can restrict live candidates before either exact top-k or the
+approximate shortlist. `scope_labels` requires any label from a second list
+in addition to the existing `labels` filter, and `required_label` requires one
+specific label. `scope_workspaces` restricts the node's `ws` property to a list,
+with missing or null workspace included unless `scope_no_workspace: false`.
+`scope_owners` restricts nodes whose `visibility` is `person` to owners in
+the given list. Omitted or null lists disable their respective filter. Use
+`include_hash: true` to return each result's stored source hash as `hash`.
+
+
+```cypher
+CALL vector.index(space: "text")
+CALL vector.search(space: "text", vector: [...], top: 10, probes: 384)
+```
+
+**Searching without probes** is exact: every candidate is scored and the best returned,
 ties to the lower id. Higher scores are closer for every metric: cosine
 similarity, the dot product, or the negated Euclidean distance for `l2`
 (so `min_score: -0.5` keeps vectors within 0.5). A query of the wrong
@@ -1214,7 +1238,7 @@ vectors (an id that does not exist, a wrong length, a value that is not
 finite, a revision past the database's, a count that disagrees).
 
 **What it costs.** 4 bytes a dimension and 48 bytes a vector beside (plus
-its hash), against 9 a dimension as a list property; a search reads every
+its hash), against 9 a dimension as a list property; an exact search reads every
 candidate's floats, and counting how fresh the space is reads every
 vector's metadata and journal entry as well. Measured in
 `bench/KNOWLEDGE.md`, "Vectors". A database with the extension and no
@@ -1223,8 +1247,7 @@ deletes, with an edge space) look up and remove their vectors.
 
 ### Limits
 
-- Exact search only: its time grows with the space. There is no
-  approximate index yet.
+- Approximate search supports cosine spaces. Exact search supports all three metrics and scans the eligible candidates.
 - `labels:` applies to node spaces; an edge space cannot say which edges
   should have a vector.
 - With `follows: "self"` a node's vector is stale when the node's labels
