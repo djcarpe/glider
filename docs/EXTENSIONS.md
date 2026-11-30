@@ -1164,6 +1164,16 @@ search. Approximation can omit a true neighbor. Each posting adds one byte per d
 plus four bytes and its key, in addition to the canonical bytes in `vector.spaces()`.
 The index uses Glider's own storage and is maintained with vector updates and deletes.
 
+Node spaces can restrict live candidates before either exact top-k or the
+approximate shortlist. `scope_labels` requires any label from a second list
+in addition to the existing `labels` filter, and `required_label` requires one
+specific label. `scope_workspaces` restricts the node's `ws` property to a list,
+with missing or null workspace included unless `scope_no_workspace: false`.
+`scope_owners` restricts nodes whose `visibility` is `person` to owners in
+the given list. Omitted or null lists disable their respective filter. Use
+`include_hash: true` to return each result's stored source hash as `hash`.
+
+
 ```cypher
 CALL vector.index(space: "text")
 CALL vector.search(space: "text", vector: [...], top: 10, probes: 384)

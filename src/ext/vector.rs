@@ -176,7 +176,7 @@ const PROCEDURES: &[Spec] = &[
     },
     Spec {
         name: "search",
-        args: "(space, vector, top, labels, min_score, fresh, counts, probes)",
+        args: "(space, vector, top, labels, min_score, fresh, counts, probes, scope_labels, required_label, scope_workspaces, scope_no_workspace, scope_owners, include_hash)",
         doc: "Search exactly by default or approximately with probes on an indexed cosine space; the best matches returned as id, score, state, ties to the lower id; says whether the space is current (yes, no, unknown) and, with counts: true, how many vectors are stale, missing or unknown",
     },
     Spec {
@@ -1755,6 +1755,16 @@ pub struct Found {
 /// Exact search: every candidate is scored, the best `top` kept in a
 /// bounded heap. `q` must come from [`prepare`].
 pub fn search(g: &Graph, s: &Space, q: &[f64], opts: &Search) -> Result<Found> {
+    search_where(g, s, q, opts, None)
+}
+
+fn search_where(
+    g: &Graph,
+    s: &Space,
+    q: &[f64],
+    opts: &Search,
+    scope: Option<&NodeScope>,
+) -> Result<Found> {
     if !opts.labels.is_empty() && s.of != Of::Node {
         return Err(Error::Msg(format!(
             "labels: restricts the nodes of a node space, and space '{}' is about {}s",
@@ -1790,7 +1800,11 @@ pub fn search(g: &Graph, s: &Space, q: &[f64], opts: &Search) -> Result<Found> {
                 err = Some(bad(t));
                 return false;
             }
-            if exclude.as_deref() != Some(t) {
+            if exclude.as_deref() != Some(t)
+                && scope.map_or(true, |scope| {
+                    Target::from_bytes(s.of, t).is_some_and(|target| scope.allows(g, &target))
+                })
+            {
                 best.offer(score(s.metric, s.normalized, q, v), t);
             }
             true
@@ -1805,7 +1819,9 @@ pub fn search(g: &Graph, s: &Space, q: &[f64], opts: &Search) -> Result<Found> {
         };
         each_member(g, &scope, None, &mut |_, id| {
             let t = id.to_be_bytes();
-            if exclude.as_deref() == Some(&t[..]) {
+            if exclude.as_deref() == Some(&t[..])
+                || scope.is_some_and(|scope| !scope.allows(g, &Target::Id(id)))
+            {
                 return Ok(true);
             }
             if let Some(v) = g.ext_get(NS, &rec_key(b'v', s.sid, &t)) {
@@ -2429,6 +2445,118 @@ fn search_opts(a: &Args) -> Result<Search> {
     })
 }
 
+fn strings_arg(a: &Args, name: &str) -> Result<Option<Vec<String>>> {
+    match a.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::List(values)) => values
+            .iter()
+            .map(|value| match value {
+                Value::Text(text) => Ok(text.clone()),
+                _ => Err(Error::Msg(format!("{name}: expected a list of strings"))),
+            })
+            .collect::<Result<_>>()
+            .map(Some),
+        _ => Err(Error::Msg(format!(
+            "{name}: expected a list of strings or null"
+        ))),
+    }
+}
+
+/// Live node admission, applied before either search can retain a candidate.
+struct NodeScope {
+    labels: Option<Vec<u32>>,
+    required_label: Option<Option<u32>>,
+    workspaces: Option<Vec<String>>,
+    no_workspace: bool,
+    owners: Option<Vec<String>>,
+    workspace_key: Option<u32>,
+    visibility_key: Option<u32>,
+    owner_key: Option<u32>,
+}
+
+impl NodeScope {
+    fn from_args(g: &Graph, s: &Space, a: &Args) -> Result<Option<Self>> {
+        let labels = strings_arg(a, "scope_labels")?.map(|labels| {
+            labels
+                .iter()
+                .filter_map(|label| g.strings.lookup(label))
+                .collect()
+        });
+        let required_label = match a.get("required_label") {
+            None | Some(Value::Null) => None,
+            Some(Value::Text(label)) => Some(g.strings.lookup(label)),
+            _ => return Err(Error::Msg("required_label: expected a string".into())),
+        };
+        let workspaces = strings_arg(a, "scope_workspaces")?;
+        let owners = strings_arg(a, "scope_owners")?;
+        let no_workspace = match a.get("scope_no_workspace") {
+            None => true,
+            Some(Value::Bool(include)) => *include,
+            _ => return Err(Error::Msg("scope_no_workspace: expected a boolean".into())),
+        };
+        if labels.is_none()
+            && required_label.is_none()
+            && workspaces.is_none()
+            && no_workspace
+            && owners.is_none()
+        {
+            return Ok(None);
+        }
+        if s.of != Of::Node {
+            return Err(Error::Msg("scope filters require a node space".into()));
+        }
+        Ok(Some(Self {
+            labels,
+            required_label,
+            workspaces,
+            no_workspace,
+            owners,
+            workspace_key: g.strings.lookup("ws"),
+            visibility_key: g.strings.lookup("visibility"),
+            owner_key: g.strings.lookup("owner"),
+        }))
+    }
+
+    fn allows(&self, g: &Graph, target: &Target) -> bool {
+        let Target::Id(id) = *target else {
+            return false;
+        };
+        let Some(node) = g.node_shared(id) else {
+            return false;
+        };
+        if self
+            .labels
+            .as_ref()
+            .is_some_and(|labels| !labels.iter().any(|&label| node.has_label(label)))
+            || self
+                .required_label
+                .is_some_and(|label| !label.is_some_and(|label| node.has_label(label)))
+        {
+            return false;
+        }
+        if self.workspaces.is_some() || !self.no_workspace {
+            match self.workspace_key.and_then(|key| node.prop(key)) {
+                None | Some(Value::Null) if self.no_workspace => {}
+                None | Some(Value::Null) => return false,
+                Some(Value::Text(ws))
+                    if self
+                        .workspaces
+                        .as_ref()
+                        .map_or(true, |allowed| allowed.contains(&ws)) => {}
+                Some(_) if self.workspaces.is_none() => {}
+                Some(_) => return false,
+            }
+        }
+        if let Some(owners) = &self.owners {
+            if matches!(self.visibility_key.and_then(|key| node.prop(key)), Some(Value::Text(value)) if value == "person")
+            {
+                return matches!(self.owner_key.and_then(|key| node.prop(key)), Some(Value::Text(owner)) if owners.contains(&owner));
+            }
+        }
+        true
+    }
+}
+
 /// Search, then say how the searched space stands (D4): each row's state,
 /// and the space's counts in the message; with `fresh: "require"` anything
 /// but clean is an error.
@@ -2535,25 +2663,36 @@ fn search_result(
             ));
         }
     }
+    let scope = NodeScope::from_args(g, s, args)?;
+    let allowed = |target: &Target| scope.as_ref().map_or(true, |scope| scope.allows(g, target));
     let (found, method) = match probes {
-        Some(n) => (ann::search(g, s, q, opts, n, |_| true)?, "approximate"),
-        None => (search(g, s, q, opts)?, "exact"),
+        Some(n) => (ann::search(g, s, q, opts, n, allowed)?, "approximate"),
+        None => (search_where(g, s, q, opts, scope.as_ref())?, "exact"),
     };
+    let include_hash = args.bool("include_hash", false);
     let mut rows = Vec::with_capacity(found.rows.len());
     for (t, sc) in &found.rows {
         let tb = t.bytes();
-        let rev = g
+        let meta = g
             .ext_get(NS, &rec_key(b'm', s.sid, &tb))
-            .and_then(|b| Meta::decode(&b))
-            .map_or(u64::MAX, |m| m.revision);
-        rows.push(vec![
+            .and_then(|b| Meta::decode(&b));
+        let rev = meta.as_ref().map_or(u64::MAX, |m| m.revision);
+        let mut row = vec![
             t.value(),
             Value::Float(*sc),
             Value::Text(judge.judge(g, &tb, rev).0.name().into()),
-        ]);
+        ];
+        if include_hash {
+            row.push(meta.and_then(|m| m.hash).map_or(Value::Null, Value::Text));
+        }
+        rows.push(row);
     }
     let st = stats(g, s);
-    let mut r = QueryResult::table(vec![target_col(s), "score".into(), "state".into()], rows);
+    let mut columns = vec![target_col(s), "score".into(), "state".into()];
+    if include_hash {
+        columns.push("hash".into());
+    }
+    let mut r = QueryResult::table(columns, rows);
     let from_note = match &from {
         Some((f, _)) if *f != Fresh::Fresh => format!("; the vector searched from is {}", f.name()),
         _ => String::new(),

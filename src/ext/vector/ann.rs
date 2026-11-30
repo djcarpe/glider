@@ -218,10 +218,9 @@ pub fn search(
                 if v.len() != s.dims + 4 {
                     return Err(Error::Msg("bad vector index row".into()));
                 }
-                if opts.exclude.as_ref() == Some(&t) || !allowed(&t) {
+                if opts.exclude.as_ref() == Some(&t) {
                     return Ok(());
                 }
-                let sc = rough(&query_bytes, v);
                 if !opts.labels.is_empty() {
                     let Target::Id(id) = t else {
                         return Ok(());
@@ -230,7 +229,9 @@ pub fn search(
                         return Ok(());
                     }
                 }
-                best.offer(sc, raw);
+                if allowed(&t) {
+                    best.offer(rough(&query_bytes, v), raw);
+                }
                 Ok(())
             })();
             result.is_ok()
