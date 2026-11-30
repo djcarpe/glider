@@ -221,6 +221,13 @@ pub fn search(
                 if opts.exclude.as_ref() == Some(&t) {
                     return Ok(());
                 }
+                let score = rough(&query_bytes, v);
+                // The threshold contains only admitted targets. A worse row
+                // cannot change the shortlist, whatever its access scope.
+                // Every row that can enter still needs the live checks below.
+                if !best.competitive(score, raw) {
+                    return Ok(());
+                }
                 if !opts.labels.is_empty() {
                     let Target::Id(id) = t else {
                         return Ok(());
@@ -230,7 +237,7 @@ pub fn search(
                     }
                 }
                 if allowed(&t) {
-                    best.offer(rough(&query_bytes, v), raw);
+                    best.offer(score, raw);
                 }
                 Ok(())
             })();

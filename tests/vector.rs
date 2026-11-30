@@ -2170,7 +2170,9 @@ fn approximate_search_tracks_rows_labels_transactions_and_reopen() {
 
 #[test]
 fn live_scope_applies_before_index_shortlist_and_exact_top_k() {
-    let mut g = Graph::memory();
+    let path = temp("scoped-ann");
+    let mut g = Graph::open(&path, Sync::Normal).unwrap();
+    q(&mut g, "CREATE EXTENSION changes");
     q(&mut g, "CREATE EXTENSION vector");
     q(
         &mut g,
@@ -2213,8 +2215,61 @@ fn live_scope_applies_before_index_shortlist_and_exact_top_k() {
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0][0], Value::Int(id as i64));
         assert_eq!(result.rows[0][3], Value::Text("source".into()));
+        assert!(result
+            .message
+            .unwrap()
+            .contains("1 admitted contenders scored"));
     }
+    let ann = format!("{search}, probes: 1)");
+    q(&mut g, "BEGIN");
     g.set_node_prop(id, "ws", Value::Text("other".into()))
         .unwrap();
-    assert!(q(&mut g, &format!("{search}, probes: 1)")).rows.is_empty());
+    assert!(q(&mut g, &ann).rows.is_empty());
+    q(&mut g, "ROLLBACK");
+    assert_eq!(q(&mut g, &ann).rows.len(), 1);
+    g.set_node_prop(id, "visibility", Value::Text("person".into()))
+        .unwrap();
+    assert!(q(&mut g, &ann).rows.is_empty());
+    g.set_node_prop(id, "owner", Value::Text("mine".into()))
+        .unwrap();
+    assert_eq!(q(&mut g, &ann).rows.len(), 1);
+    drop(g);
+    let mut g = Graph::open(&path, Sync::Normal).unwrap();
+    assert_eq!(q(&mut g, &ann).rows.len(), 1);
+    g.delete_node(id).unwrap();
+    assert!(q(&mut g, &ann).rows.is_empty());
+    drop(g);
+    cleanup(&path);
+}
+
+#[test]
+fn approximate_scope_checks_only_candidates_that_can_change_the_shortlist() {
+    let mut g = Graph::memory();
+    q(&mut g, "CREATE EXTENSION vector");
+    q(
+        &mut g,
+        "CALL vector.create(space: 'test', dims: 2, of: 'node')",
+    );
+    q(&mut g, "CALL vector.index(space: 'test')");
+    let ids = nodes(&mut g, "Doc", 100);
+    put(&mut g, "test", &ids, &vec![vec![1.0, 0.0]; ids.len()]);
+    let space = vector::space(&g, "test").unwrap();
+    let opts = vector::Search {
+        top: 1,
+        ..Default::default()
+    };
+    let mut checked = Vec::new();
+    let result = vector::ann::search(&g, &space, &[1.0, 0.0], &opts, 1, |target| {
+        let Target::Id(id) = *target else {
+            unreachable!()
+        };
+        checked.push(id);
+        id >= ids[24]
+    })
+    .unwrap();
+    assert_eq!(result.rows, vec![(Target::Id(ids[24]), 1.0)]);
+    // Reject 24 unauthorized leading ties, then fill the 18-slot shortlist
+    // with the lowest eligible IDs. The other ties cannot displace them.
+    assert_eq!(checked, ids[..42]);
+    assert_eq!(result.scored, 18);
 }
