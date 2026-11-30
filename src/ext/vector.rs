@@ -30,6 +30,8 @@
 //! |---|---|
 //! | `!n` | the next space number (4 bytes) |
 //! | `!d<name>` | a space's definition ([`Space`]) |
+//! | `!i<space>` | angular index format version for indexed cosine spaces |
+//! | `b<space><bucket><target>` | inverse norm and quantized direction used for candidate selection |
 //! | `c<space>` | its count, bytes and the revision it last changed at ([`Stats`]) |
 //! | `w<space>` | the positions of its last put and its last removal the journal does not see ([`Touched`]) |
 //! | `x<space><target>` | a tombstone: the position a target's vector was removed at by [`delete`] (not by its node's or edge's delete), until it is given one again or is deleted |

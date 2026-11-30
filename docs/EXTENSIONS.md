@@ -1228,7 +1228,7 @@ vectors (an id that does not exist, a wrong length, a value that is not
 finite, a revision past the database's, a count that disagrees).
 
 **What it costs.** 4 bytes a dimension and 48 bytes a vector beside (plus
-its hash), against 9 a dimension as a list property; a search reads every
+its hash), against 9 a dimension as a list property; an exact search reads every
 candidate's floats, and counting how fresh the space is reads every
 vector's metadata and journal entry as well. Measured in
 `bench/KNOWLEDGE.md`, "Vectors". A database with the extension and no
@@ -1237,8 +1237,7 @@ deletes, with an edge space) look up and remove their vectors.
 
 ### Limits
 
-- Exact search only: its time grows with the space. There is no
-  approximate index yet.
+- Approximate search supports cosine spaces. Exact search supports all three metrics and scans the eligible candidates.
 - `labels:` applies to node spaces; an edge space cannot say which edges
   should have a vector.
 - With `follows: "self"` a node's vector is stale when the node's labels
