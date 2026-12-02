@@ -47,7 +47,14 @@ fn name_of(key: &str, v: &Value) -> Result<Name> {
     };
     match v {
         Value::Int(i) if *i >= 0 => Ok(Name::Id(*i as u64)),
-        Value::Float(f) if *f >= 0.0 && f.fract() == 0.0 => Ok(Name::Id(*f as u64)),
+        Value::Float(f)
+            if f.is_finite()
+                && *f >= 0.0
+                && *f < 18_446_744_073_709_551_616.0
+                && f.fract() == 0.0 =>
+        {
+            Ok(Name::Id(*f as u64))
+        }
         Value::Text(s) => {
             let s = s.trim();
             if s.starts_with('@') {
@@ -381,12 +388,14 @@ pub(super) fn search(
             into.of.name()
         )));
     }
-    let top = a.usize("vector_top", 5);
-    if top == 0 || top > 9_999 {
-        return Err(Error::Msg(
-            "vector_top: how many nearest nodes become seeds, from 1 to 9999".into(),
-        ));
-    }
+    let top = match a.get("vector_top") {
+        None | Some(Value::Null) => 5,
+        Some(Value::Int(n)) if (1..=9_999).contains(n) => *n as usize,
+        _ => return Err(Error::Msg(
+            "vector_top: give an integer from 1 to 9999 for how many nearest nodes become seeds"
+                .into(),
+        )),
+    };
     let probes = match a.get("vector_probes") {
         None | Some(Value::Null) => None,
         Some(Value::Int(n)) if (1..=65536).contains(n) => Some(*n as usize),

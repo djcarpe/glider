@@ -5,6 +5,7 @@ mod context_common;
 
 use context_common::*;
 use glider::ext::slices::{self, Freshness, Reason};
+use glider::ext::Args;
 use glider::graph::Graph;
 use glider::query;
 use glider::value::Value;
@@ -181,6 +182,68 @@ fn weights_that_have_no_meaning_are_refused_with_what_to_pass() {
         "CALL context.retrieve(seeds: [1], data: true, weightz: [1])",
     );
     assert!(e.contains("no option 'weightz'"), "{e}");
+}
+
+#[test]
+fn numeric_node_ids_do_not_saturate_at_u64_max() {
+    let (mut g, _) = graph(83, 20);
+    let out_of_range = 18_446_744_073_709_551_616.0;
+    for value in [out_of_range, f64::INFINITY, f64::NAN] {
+        let args = Args(vec![("ids".into(), Value::Float(value))]);
+        assert!(args.ids("ids").is_err(), "{value:?} was accepted as an id");
+        let result = query::execute_with(
+            &mut g,
+            "CALL context.retrieve(seeds: [$id], data: true)",
+            &[("id".into(), Value::Float(value))],
+        );
+        let error = result
+            .err()
+            .expect("invalid seed id must be rejected")
+            .to_string();
+        assert!(error.contains("seeds: expected node ids"), "{error}");
+    }
+    assert_eq!(
+        Args(vec![("ids".into(), Value::Float(42.0))])
+            .ids("ids")
+            .unwrap(),
+        vec![42]
+    );
+}
+
+#[test]
+fn vector_top_requires_an_integer_in_range() {
+    let (mut g, _) = graph(84, 8);
+    ok(&mut g, "CREATE EXTENSION vector");
+    ok(
+        &mut g,
+        "CALL vector.create(space: 'v', dims: 2, metric: 'cosine')",
+    );
+    ok(
+        &mut g,
+        "CALL vector.put(space: 'v', ids: [1], vectors: [[1, 0]])",
+    );
+    for invalid in [
+        Value::Int(0),
+        Value::Int(-1),
+        Value::Int(10_000),
+        Value::Float(1.5),
+        Value::Text("2".into()),
+        Value::Bool(true),
+    ] {
+        let result = query::execute_with(
+            &mut g,
+            "CALL context.retrieve(vector_space: 'v', vector: [1, 0], vector_top: $top)",
+            &[("top".into(), invalid.clone())],
+        );
+        let error = result
+            .err()
+            .expect("invalid top must be rejected")
+            .to_string();
+        assert!(
+            error.contains("vector_top: give an integer"),
+            "{invalid:?}: {error}"
+        );
+    }
 }
 
 /// A space with random vectors, some repeated (ties), for every node.
