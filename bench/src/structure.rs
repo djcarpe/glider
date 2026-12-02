@@ -56,6 +56,8 @@ pub struct Station {
     pub id: u64,
     pub design: u64,
     pub deviated: bool,
+    /// The line it is on.
+    pub line: u64,
 }
 
 pub fn stations(truth: &[Json]) -> Vec<Station> {
@@ -65,6 +67,7 @@ pub fn stations(truth: &[Json]) -> Vec<Station> {
         .map(|r| Station {
             id: r.get("id").and_then(|v| v.as_u64()).unwrap_or(0),
             design: r.get("design").and_then(|v| v.as_u64()).unwrap_or(0),
+            line: r.get("line").and_then(|v| v.as_u64()).unwrap_or(0),
             deviated: r
                 .get("deviations")
                 .and_then(|v| v.as_array())

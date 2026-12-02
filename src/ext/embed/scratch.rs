@@ -649,6 +649,30 @@ impl Scratch {
         }
     }
 
+    /// Cell `id` of file `tag`, `out.len()` bytes; zeros when it was never
+    /// written. Fixed-size raw cells (`embed.wl`'s colours).
+    pub fn cell_get(&mut self, tag: u8, id: u64, out: &mut [u8]) -> Result<()> {
+        check_id(id)?;
+        let len = out.len();
+        match self.store {
+            Store::Dir { .. } => self.on_file(tag, |f| f.read(id * len as u64, out))?,
+            Store::Mem { .. } => match self.mem_get(tag, id)? {
+                Some(v) if v.len() == len => out.copy_from_slice(&v),
+                _ => out.iter_mut().for_each(|b| *b = 0),
+            },
+        }
+        Ok(())
+    }
+
+    pub fn cell_put(&mut self, tag: u8, id: u64, v: &[u8]) -> Result<()> {
+        check_id(id)?;
+        fail_point()?;
+        match self.store {
+            Store::Dir { .. } => self.on_file(tag, |f| f.write(id * v.len() as u64, v)),
+            Store::Mem { .. } => self.mem_put(tag, id, v.to_vec()),
+        }
+    }
+
     /// The distance of `id` in set `tag`, if it is there.
     pub fn set_get(&mut self, tag: u8, id: u64) -> Result<Option<u8>> {
         check_id(id)?;

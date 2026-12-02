@@ -23,22 +23,52 @@
 use super::*;
 
 #[derive(Clone, PartialEq)]
-enum By {
+pub(super) enum By {
     Radius(u8),
     Property(String),
     Graph,
 }
 
 pub(super) struct Pool {
-    def: Space,
-    src: Space,
-    by: By,
-    prefix: String,
+    pub(super) def: Space,
+    /// Where members' vectors come from: a source space (their mean), or
+    /// `embed.wl`'s colours in the run's scratch (the sum of their
+    /// features).
+    pub(super) member: Member,
+    pub(super) by: By,
+    pub(super) prefix: String,
     types: Vec<String>,
     dir: Dir,
     labels: Vec<String>,
     identity: Vec<String>,
     max_members: usize,
+}
+
+pub(super) enum Member {
+    Mean(Space),
+    Wl(super::wl::Features),
+}
+
+/// A pool for `embed.wl`'s sets: groups by property or the whole graph,
+/// each the sum of its members' features.
+pub(super) fn for_wl(
+    def: Space,
+    by: By,
+    prefix: String,
+    labels: Vec<String>,
+    features: super::wl::Features,
+) -> Pool {
+    Pool {
+        def,
+        member: Member::Wl(features),
+        by,
+        prefix,
+        types: Vec::new(),
+        dir: Dir::Out,
+        labels,
+        identity: Vec::new(),
+        max_members: 100_000,
+    }
 }
 
 pub(super) fn pool(g: &Graph, a: &Args) -> Result<Pool> {
@@ -106,7 +136,7 @@ pub(super) fn pool(g: &Graph, a: &Args) -> Result<Pool> {
     );
     Ok(Pool {
         def,
-        src,
+        member: Member::Mean(src),
         by,
         prefix,
         types,
@@ -186,7 +216,7 @@ fn touch(g: &mut Graph, cx: &mut Cx, k: &[u8]) -> Result<()> {
 
 /// Bring the groups and keys unfinished runs touched back into the run's
 /// scratch.
-fn seed_touched(g: &mut Graph, cx: &mut Cx) -> Result<()> {
+pub(super) fn seed_touched(g: &mut Graph, cx: &mut Cx) -> Result<()> {
     for (k, _) in scan(g, &key(b'T', cx.target.sid, &[]), None, usize::MAX) {
         step(1)?;
         cx.scr.key_put(b't', &k[5..])?;
@@ -199,7 +229,7 @@ fn member_key(sid: u32, id: u64) -> Vec<u8> {
 }
 
 /// `M<space><len><key>`: the members of a group, then the id.
-fn group_prefix(sid: u32, k: &[u8]) -> Vec<u8> {
+pub(super) fn group_prefix(sid: u32, k: &[u8]) -> Vec<u8> {
     let mut rest = (k.len() as u16).to_be_bytes().to_vec();
     rest.extend_from_slice(k);
     key(b'M', sid, &rest)
@@ -228,17 +258,39 @@ fn acc_save(run: &mut Run, n: u64, v: &[f64]) {
 }
 
 impl Pool {
-    fn unit_len(&self) -> bool {
-        unit_source(&self.src)
+    fn src(&self) -> Option<&Space> {
+        match &self.member {
+            Member::Mean(s) => Some(s),
+            Member::Wl(_) => None,
+        }
     }
 
-    fn add(&self, g: &Graph, id: u64, n: &mut u64, sum: &mut [f64]) {
-        if let Some(v) = source_vector(g, &self.src, id, self.unit_len()) {
-            for (s, x) in sum.iter_mut().zip(&v) {
-                *s += x;
+    /// Add a member's vector to a group's sum.
+    fn add(
+        &self,
+        g: &Graph,
+        scr: &mut Scratch,
+        id: u64,
+        n: &mut u64,
+        sum: &mut [f64],
+    ) -> Result<()> {
+        match &self.member {
+            Member::Mean(src) => {
+                if let Some(v) = source_vector(g, src, id, unit_source(src)) {
+                    for (s, x) in sum.iter_mut().zip(&v) {
+                        *s += x;
+                    }
+                    *n += 1;
+                }
             }
-            *n += 1;
+            Member::Wl(f) => {
+                if g.node_shared(id).is_some() {
+                    f.add_node(scr, id, sum)?;
+                    *n += 1;
+                }
+            }
         }
+        Ok(())
     }
 
     /// Put a group's mean, or remove its vector when no member had one.
@@ -254,7 +306,10 @@ impl Pool {
         let t = Target::Key(String::from_utf8_lossy(k).into_owned());
         let target = cx.target.clone();
         run.recomputed += 1;
-        let mean: Vec<f64> = sum.iter().map(|x| x / n.max(1) as f64).collect();
+        let mean: Vec<f64> = match self.member {
+            Member::Mean(_) => sum.iter().map(|x| x / n.max(1) as f64).collect(),
+            Member::Wl(_) => sum.to_vec(),
+        };
         if n == 0 || is_zero(&mean) {
             if vector::has(g, &target, &t) {
                 run.removed += 1;
@@ -344,7 +399,7 @@ impl Pool {
         let mut n = 0u64;
         let mut sum = vec![0.0; self.def.dims];
         for &m in &seen {
-            self.add(g, m, &mut n, &mut sum);
+            self.add(g, &mut cx.scr, m, &mut n, &mut sum)?;
         }
         step(seen.len() as u64)?;
         if !self.identity.is_empty() {
@@ -426,7 +481,7 @@ impl Pool {
 
     /// Full run: remove what the keeps of this space say (groups and
     /// members), a batch a step.
-    fn wipe(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool> {
+    pub(super) fn wipe(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool> {
         cx.out.flush_ext(g)?;
         let sid = cx.target.sid;
         for tag in *b"mMT" {
@@ -452,7 +507,13 @@ impl Pool {
     }
 
     /// Full run, property: record each node's group.
-    fn members(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx, sel: &Select) -> Result<bool> {
+    pub(super) fn members(
+        &self,
+        g: &mut Graph,
+        run: &mut Run,
+        cx: &mut Cx,
+        sel: &Select,
+    ) -> Result<bool> {
         let sid = cx.target.sid;
         loop {
             let from = if run.cursor.is_empty() {
@@ -485,7 +546,13 @@ impl Pool {
     }
 
     /// Update, property: move each changed node to the group it is in now.
-    fn regroup(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx, sel: &Select) -> Result<bool> {
+    pub(super) fn regroup(
+        &self,
+        g: &mut Graph,
+        run: &mut Run,
+        cx: &mut Cx,
+        sel: &Select,
+    ) -> Result<bool> {
         let sid = cx.target.sid;
         loop {
             let batch = cx.scr.set_scan(b'a', set_cursor(run), SCAN)?;
@@ -496,7 +563,16 @@ impl Pool {
                 if !cx.take()? {
                     return Ok(false);
                 }
-                if let Some(old) = g.ext_get(NS, &member_key(sid, id)) {
+                let now = self.group_of(g, sel, id);
+                let old = g.ext_get(NS, &member_key(sid, id));
+                if old.is_some() && old.as_deref() == now.as_ref().map(|k| k.as_bytes()) {
+                    // Still in its group: the group is touched, nothing
+                    // moves.
+                    touch(g, cx, old.as_deref().unwrap())?;
+                    run.cursor = id.to_be_bytes().to_vec();
+                    continue;
+                }
+                if let Some(old) = old {
                     let mut mk = group_prefix(sid, &old);
                     mk.extend_from_slice(&id.to_be_bytes());
                     cx.out.del(g, mk)?;
@@ -506,7 +582,7 @@ impl Pool {
                 // Deletes go out before puts in one record: flush so a node
                 // that stays in its group is put back after its removal.
                 cx.out.flush_ext(g)?;
-                if let Some(k) = self.group_of(g, sel, id) {
+                if let Some(k) = now {
                     self.join(g, cx, sid, id, k.as_bytes())?;
                 }
                 run.cursor = id.to_be_bytes().to_vec();
@@ -518,7 +594,7 @@ impl Pool {
     /// is the group under way (`level` 0) or the last one finished
     /// (`level` 1); the running sum and the last member read are kept in
     /// the run between calls.
-    fn groups(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool> {
+    pub(super) fn groups(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool> {
         let d = self.def.dims;
         let sid = cx.target.sid;
         loop {
@@ -563,7 +639,7 @@ impl Pool {
                         return Ok(false);
                     }
                     let id = u64::from_be_bytes(mk[mk.len() - 8..].try_into().unwrap());
-                    self.add(g, id, &mut n, &mut sum);
+                    self.add(g, &mut cx.scr, id, &mut n, &mut sum)?;
                     last = Some(id);
                 }
             }
@@ -574,7 +650,13 @@ impl Pool {
     }
 
     /// The whole graph's mean.
-    fn graph(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx, sel: &Select) -> Result<bool> {
+    pub(super) fn graph(
+        &self,
+        g: &mut Graph,
+        run: &mut Run,
+        cx: &mut Cx,
+        sel: &Select,
+    ) -> Result<bool> {
         let d = self.def.dims;
         let (mut n, mut sum) = acc_load(run, d);
         loop {
@@ -593,7 +675,7 @@ impl Pool {
                     return Ok(false);
                 }
                 if sel.picks(g, id) {
-                    self.add(g, id, &mut n, &mut sum);
+                    self.add(g, &mut cx.scr, id, &mut n, &mut sum)?;
                 }
                 run.cursor = id.to_be_bytes().to_vec();
             }
@@ -606,7 +688,7 @@ impl Pool {
     /// Remove the vectors of keys no longer made: in a full run, every key
     /// in the space this run did not write; in an update, the touched keys
     /// it did not write.
-    fn prune(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool> {
+    pub(super) fn prune(&self, g: &mut Graph, run: &mut Run, cx: &mut Cx) -> Result<bool> {
         cx.out.flush_ext(g)?;
         let target = cx.target.clone();
         loop {
@@ -650,7 +732,7 @@ impl Job for Pool {
         &self.def
     }
     fn source(&self) -> Option<&Space> {
-        Some(&self.src)
+        self.src()
     }
     fn first(&self, update: bool) -> u8 {
         match (&self.by, update) {

@@ -118,7 +118,7 @@ functions work in any expression as `<extension>.<function>(...)`.
 A procedure that answers a piece at a time (`changes.since`, `check.run`,
 `structure.colors`, `classes`, `read`, `templates`, `paths`, `plan`,
 `expand` and `quotient`, `vector.stale` and `vector.spaces`, `embed.fastrp`,
-`propagate`, `pool` and `edges`, and the algorithms `louvain`, `ppr` and
+`propagate`, `pool`, `edges` and `wl`, and the algorithms `louvain`, `ppr` and
 `steiner`) gives the facts a caller needs to go on as data, in one shape for all of them. Procedures that answer one
 row an id or a bounded `top` (`vector.get`, `hashes`, `confirm`,
 `search`, `similar`) end with the same end row, always complete. This is part of the contract; the message beside the table says the
@@ -253,7 +253,7 @@ same in words, but its wording is not, and may change.
       and is not, or the graph is not the state the cursor carries), the
       continuation is refused as data, reason `moved`, never answered with
       what is left of the list.
-    - *A run* (`embed.fastrp`, `propagate`, `pool`, `edges`). Its answer
+    - *A run* (`embed.fastrp`, `propagate`, `pool`, `edges`, `wl`). Its answer
       is not a list read from the graph but the run's own progress (what it
       wrote, and where its next call goes on), and a continuation after a
       node, an edge or a source or target space changed is refused as
@@ -1426,6 +1426,8 @@ CALL embed.pool(space: "stations", from: "text", by: "radius", radius: 4, labels
 CALL embed.pool(space: "groups", from: "text", by: "property", key: "community")
 CALL embed.pool(space: "whole", from: "text", by: "graph")
 CALL embed.edges(space: "links", from: "shape", op: "mean", types: ["USES_TOOL"])
+CALL embed.wl(space: "built", depth: 4, dims: 1024, types: [...], labels: ["Station"])   what its surroundings are built like
+CALL embed.wl(space: "kinds", by: "property", key: "kind")       one vector a set; by: "graph" for the whole graph
 CALL embed.fastrp(space: "shape", ..., update: true)           only what can have changed
 CALL embed.fastrp(space: "shape", ..., limit: 100000)          in pieces: then again with after: set to the end row's next
 CALL embed.runs()                CALL embed.cancel(space: "shape")
@@ -1481,6 +1483,24 @@ CALL vector.complete(space: "shape")                           then record the s
   vectors in `from:`: `op:` `mean` ((a+b)/2), `hadamard` (a*b) or
   `difference` (b-a), plus `type_weight:` (0.5) times a random unit
   vector of its type. An edge an endpoint of which has no vector has none.
+- `embed.wl`: what a node's surroundings, a set of nodes or the graph is
+  built like, with no seed and no model: the hashed, signed count of the
+  Weisfeiler-Lehman colours in it, the colours `structure.colors` gives
+  for the same `types:`, `dir:` (`out` by default, as there) and `props:`.
+  A node of `labels:` (all without) counts the nodes within `depth:` (3)
+  followed hops, each with its colours at the depths that, added to its
+  distance, come to at most `depth:`; `by: "property"` (`key:`, grouped
+  and keyed as `embed.pool` groups) and `by: "graph"` (key `graph`) count
+  every member's colours at depths 0 to `depth:`. The feature of colour
+  `c` at depth `k` is the SipHash `h` of the byte `W`, `k` and `c`; it
+  adds +1 (the top bit of `h` clear) or -1 to element `lo(h) mod dims`
+  (`dims:` 512). Vectors are raw counts (cosine spaces, not normalised),
+  so the inner product of two is the Weisfeiler-Lehman subtree kernel
+  (pairs of equal colours at equal depths), plus a collision term that is
+  zero on average and zero when no element holds two of their features.
+  The same content, under any ids, load order, tier or database, gives
+  the same bits. A node's surroundings above `max_members:` (100,000)
+  are refused.
 
 Each space records the procedure (`algorithm`), every setting
 (`config`, including the source space's name, model and when it was

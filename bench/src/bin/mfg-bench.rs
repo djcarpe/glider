@@ -1632,6 +1632,9 @@ const UNDER: &[&str] = &[
     "HAS_INSTRUCTION",
 ];
 
+/// Dimensions of the `embed.wl` spaces.
+const WL_DIMS: usize = 1024;
+
 /// What an `embed` call carried to its end cost.
 struct Cost {
     r: QueryResult,
@@ -1854,6 +1857,119 @@ fn embed_updates(
 ///   between work elements), each space brought up to date: ms against
 ///   the full run's, nodes within reach, recomputed, written, and (to
 ///   150,000 nodes) whether it is byte for byte a full run's.
+/// `embed.sets`: lines and shops built alike. In the truth a line is the
+/// multiset of its stations' designs, and a shop the multiset of its
+/// lines' stations' designs (deviations aside); no two are equal at these
+/// sizes, so "built alike" is graded: the truth similarity of two is the
+/// overlap of their multisets (the sum over designs of the smaller count)
+/// over the larger size. For each line (shop): whether the nearest other
+/// line (shop) by vector is one of the most similar in the truth
+/// (`p_at_1`), and the similarity of the nearest over the best there is
+/// (`sim_ratio`, 1 when the nearest is as alike as any); by `embed.wl`
+/// (`line_w`, `shop_w`) and by the label-start projection (`shape_l`),
+/// and by chance (`chance_p_at_1`: the share of others that are most
+/// similar, averaged). Exact classes (equal colours at the target's depth)
+/// put every line and shop alone, so they say nothing here.
+fn embed_sets(run: &mut Run) -> Result<(), String> {
+    use glider::ext::vector as vx;
+    use std::collections::BTreeMap;
+    type Comp = BTreeMap<u64, u64>;
+    let mut line_comp: BTreeMap<u64, Comp> = BTreeMap::new();
+    for s in run.stations {
+        *line_comp
+            .entry(s.line)
+            .or_default()
+            .entry(s.design)
+            .or_default() += 1;
+    }
+    let has_line = run.g.strings.lookup("HAS_LINE");
+    let mut shop_comp: BTreeMap<u64, Comp> = BTreeMap::new();
+    for (&l, c) in &line_comp {
+        let mut shop = None;
+        run.g
+            .for_each_adj(l, glider::Dir::In, has_line, |a| shop = Some(a.other));
+        if let Some(sh) = shop {
+            let e = shop_comp.entry(sh).or_default();
+            for (d, n) in c {
+                *e.entry(*d).or_default() += n;
+            }
+        }
+    }
+    fn sim(a: &Comp, b: &Comp) -> f64 {
+        let size = |c: &Comp| c.values().sum::<u64>();
+        let over: u64 = a
+            .iter()
+            .map(|(d, n)| (*n).min(b.get(d).copied().unwrap_or(0)))
+            .sum();
+        over as f64 / size(a).max(size(b)).max(1) as f64
+    }
+    for (what, label, wl_space, comp) in [
+        ("line", "Line", "line_w", &line_comp),
+        ("shop", "Shop", "shop_w", &shop_comp),
+    ] {
+        if comp.len() < 2 {
+            continue;
+        }
+        let ids: Vec<u64> = comp.keys().copied().collect();
+        // Per target: the best similarity to another, and those reaching it.
+        let mut best: BTreeMap<u64, (f64, Vec<u64>)> = BTreeMap::new();
+        let mut chance = 0.0f64;
+        for &a in &ids {
+            let mut b = (-1.0f64, Vec::new());
+            for &o in &ids {
+                if o == a {
+                    continue;
+                }
+                let x = sim(&comp[&a], &comp[&o]);
+                if x > b.0 + 1e-12 {
+                    b = (x, vec![o]);
+                } else if (x - b.0).abs() <= 1e-12 {
+                    b.1.push(o);
+                }
+            }
+            chance += b.1.len() as f64 / (ids.len() - 1) as f64;
+            best.insert(a, b);
+        }
+        for space in [wl_space, "shape_l"] {
+            let s = vx::space(&run.g, space).ok_or("no space")?;
+            let (mut p1, mut ratio) = (0.0f64, 0.0f64);
+            for &id in &ids {
+                let qv: Vec<f64> = vx::get(&run.g, &s, &vx::Target::Id(id))
+                    .ok_or("a target without a vector")?
+                    .0
+                    .iter()
+                    .map(|x| *x as f64)
+                    .collect();
+                let near = nearest(&run.g, space, &qv, 1, &[label], Some(id))?;
+                let Some(n) = near.first().map(target_id) else {
+                    continue;
+                };
+                let (b, top) = &best[&id];
+                if top.contains(&n) {
+                    p1 += 1.0;
+                }
+                ratio += if *b > 0.0 {
+                    sim(&comp[&id], &comp[&n]) / b
+                } else {
+                    1.0
+                };
+            }
+            let m = ids.len() as f64;
+            run.emit(
+                "embed.sets",
+                Obj::new()
+                    .s("of", what)
+                    .s("space", space)
+                    .u("targets", ids.len() as u64)
+                    .raw("p_at_1", &format!("{:.3}", p1 / m))
+                    .raw("sim_ratio", &format!("{:.3}", ratio / m))
+                    .raw("chance_p_at_1", &format!("{:.3}", chance / m)),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn embed(run: &mut Run) -> Result<(), String> {
     use glider::ext::vector as vx;
     use glider_bench::embed::{self as ev, Bow};
@@ -1910,6 +2026,9 @@ fn embed(run: &mut Run) -> Result<(), String> {
         ("pool", "station_pool", format!("CALL embed.pool(space: 'station_pool', from: 'text', by: 'radius', radius: 4, labels: ['Station'], types: {under}, dir: 'out')")),
         ("pool", "line_pool", format!("CALL embed.pool(space: 'line_pool', from: 'text', by: 'radius', radius: 5, labels: ['Line'], types: {under}, dir: 'out')")),
         ("edges", "uses", "CALL embed.edges(space: 'uses', from: 'shape', types: ['USES_TOOL', 'CONSUMES'])".into()),
+        ("wl", "shape_w", format!("CALL embed.wl(space: 'shape_w', depth: {}, dims: {WL_DIMS}, types: {design}, dir: 'out', labels: ['Station'])", shapes::DESIGN_DEPTH)),
+        ("wl", "line_w", format!("CALL embed.wl(space: 'line_w', depth: {}, dims: {WL_DIMS}, types: {design}, dir: 'out', labels: ['Line'], max_members: 100000000)", shapes::DESIGN_DEPTH + 1)),
+        ("wl", "shop_w", format!("CALL embed.wl(space: 'shop_w', depth: {}, dims: {WL_DIMS}, types: {design}, dir: 'out', labels: ['Shop'], max_members: 100000000)", shapes::DESIGN_DEPTH + 2)),
     ];
     let mut full_ms = std::collections::BTreeMap::new();
     for (proc_, space, call) in &calls {
@@ -2011,7 +2130,7 @@ fn embed(run: &mut Run) -> Result<(), String> {
             cr += hit as f64 / rel as f64;
         }
     }
-    for space in ["shape", "shape_l"] {
+    for space in ["shape", "shape_l", "shape_w"] {
         let t = Instant::now();
         let ks = [1usize, 5, 10, 50];
         let mut p = [0.0f64; 4];
@@ -2067,6 +2186,8 @@ fn embed(run: &mut Run) -> Result<(), String> {
             .i("ms", (t.elapsed().as_secs_f64() * 1e3) as i64);
         run.emit("embed.alike", o);
     }
+
+    embed_sets(run)?;
 
     // Found by its surroundings: the questions.
     for space in ["text", "near"] {
@@ -2250,6 +2371,9 @@ fn embed(run: &mut Run) -> Result<(), String> {
         "line_pool",
         "uses",
         "text",
+        "shape_w",
+        "line_w",
+        "shop_w",
     ] {
         run.run(&format!("CALL vector.drop(space: '{space}')"), &[])?;
     }
