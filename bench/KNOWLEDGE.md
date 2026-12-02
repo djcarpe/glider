@@ -728,6 +728,14 @@ All kinds:
 | n1000000-s1 | 4000 | 0.20 | 0.21 (0.29) | 0.25 | 0.33 (0.43) | 0.19 | 0.29 (0.37) | 0.20 | 0.32 (0.40) |
 
 Similarity ("which instructions are about the same thing as this one"):
+**eight questions** (29 expected instructions in all at 10k), so each
+moves a figure by about an eighth. Their answers are the members of a
+topic group: paraphrases sharing the anchor's object words ("Seal spare
+wheel well joints", "Caulk spare wheel well seams"), and the space was
+built from the same words. The figures therefore show that vector seeds
+reach what word search misses when the space is good for the question,
+not how good a real text model's space will be; the reviewer, with a
+space and a scoring of their own, found 0.03 to 0.86 at 1,000 tokens.
 
 | dataset | budget | seeds | + scope | + vector | + both | query | + scope | + vector | + both |
 |---|---|---|---|---|---|---|---|---|---|
@@ -763,7 +771,8 @@ other plants.
 
 What the numbers say:
 
-- **Vector seeds help where the question is about likeness**: similarity
+- **Vector seeds help where the question is about likeness, on eight
+  questions and a lexical space** (above): similarity
   from the anchor goes from 0.04 / 0.05 / 0.00 (10k / 100k / 1M at 1,000
   tokens) to 0.90 / 0.76 / 0.23, and from the words 0.38 / 0.39 / 0.07 to
   0.60 / 0.47 / 0.15. They do nothing for lookup, multihop, aggregate and

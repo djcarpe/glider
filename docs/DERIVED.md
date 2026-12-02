@@ -2598,25 +2598,63 @@ What is true now:
   the caller what it meant to hide, so such a call is now checked and
   refused like any call of the new shape.
 - **The new shape.** A call that passes any option G15 added (`scope_*`,
-  `weights`, `vector_*`, `identity`, or `data: true` alone) has every option
-  checked against the list `retrieve` knows (a misspelt one is an error that
-  names it) and answers with what a caller acts on as data, in the same
-  statement as the text (D4, "What a caller acts on is data"). Text and JSON
-  forms: their columns, then `budget`, `revision` (the committed revision
-  read), `reached` (nodes the walk reached), `seeds` (each seed's handle,
-  where it came from, `given`, `query` or `vector`, the weight it started
-  with and whether it is shown), `left_out` (nodes reached and not shown,
-  edges at shown nodes not shown, whether that count is a lower bound, and
-  why: `budget`, `fanout`, `depth`, `memory`, `omission_line`), `expand`
-  (every shown node with edges left out, by type with counts: everything
-  the omission line says and what it had no room for; each handle is
-  accepted back as a seed), `space` (the vector space searched, or null),
-  and the end row (`src/ext/slices.rs`; the answer is whole: `complete`,
-  `kept`, `revision` and `fresh` the space's as `vector.search` gives them
-  when one was searched, otherwise `revision` the committed revision read).
-  Rows: per node `seed` and `left`, and `revision`, `reached`, `left_out`,
-  `space` on each row. A read never writes: no revision moves, no keyspace
-  changes.
+  `weights`, `vector_*`, `identity`, `database_facts`, or `data: true`
+  alone) has every option checked against the list `retrieve` knows (a
+  misspelt one is an error that names it) and answers with what a caller
+  acts on as data, in the same statement as the text (D4, "What a caller
+  acts on is data"). Text and JSON forms: their columns, then `budget`,
+  `revision` (the committed revision read; under a scope, see below),
+  `reached` (nodes the walk reached), `seeds` (each seed's handle, where it
+  came from, `given`, `query` or `vector`, the weight it started with and
+  whether it is shown), `left_out` (nodes reached and not shown, edges at
+  shown nodes not shown, whether that count is a lower bound, and why:
+  `budget`, `fanout`, `depth`, `memory`, `omission_line`), `expand` (every
+  shown node with edges left out, by type with counts: everything the
+  omission line says and what it had no room for; each handle is accepted
+  back as a seed), `space` (the vector space searched, or null),
+  `statistics` (under a scope, with words searched through the text index:
+  `kept` or `counted`, below; null otherwise) and the end row
+  (`src/ext/slices.rs`). Of the kinds of sliced answer, `retrieve` is none:
+  it answers whole, in one slice, its end row `complete` and no cursor.
+  The end row's `kept`, `revision` and `fresh` are the space's as
+  `vector.search` gives them when one was searched, otherwise `revision`
+  the committed revision read. Rows: per node `seed` and `left`, and
+  `revision`, `reached`, `left_out`, `space`, `statistics` on each row. A
+  read never writes: no revision moves, no keyspace changes.
+- **Nothing a scoped answer returns moves when only hidden things change
+  (first review, finding 1).** The revision is a position in the log: it
+  moved by exactly the bytes written anywhere, so a scoped caller could
+  watch how much the others wrote, and when (two writes to a hidden node
+  moved it 619, 2,647, 22,676). Every column, every field of the end row
+  and the message were asked the question. What moves with writes the
+  scope hides is the database's, not the scope's: the committed revision
+  (the column and the end row's), and what a space's record says (when it
+  was recorded complete, whether anything at all was written since).
+  Under a scope these are withheld: `revision` is null, the end row's
+  `revision` is null and a space's `fresh` is `unknown`, unless freshness is
+  established for what may be seen (`fresh: "require"`, which counts only
+  visible vectors and either answers `fresh` or refuses). Decided: a caller
+  that needs the database's facts (an application keying a cache by graph
+  version) asks for them by name, `database_facts: true`, and gets the
+  revision and the space's record as an unscoped call does; what comes
+  back then describes the whole database, is for the application, and must
+  not be shown to the reader the scope protects. Everything else (counts,
+  omissions, `expand`, seeds and their weights, `statistics`, the space's
+  `kept`, the message) depends only on what may be seen. The proof is in
+  the differential harness, for every option: after each call it makes a
+  write to what is hidden (a hidden node's property, a hidden node added
+  or deleted, an edge from a visible node to a hidden one, a hidden node's
+  vector) and asks again: every byte the same
+  (`a_scoped_call_answers_as_the_call_on_a_copy_without_what_is_hidden`;
+  the reviewer's case, 2,000 and 20,000 bytes, with the text index,
+  `fresh: "require"` and rows, in
+  `writes_to_what_is_hidden_change_nothing_a_scoped_call_returns`, which
+  failed before). The harness also asks the same scoped call of the copy
+  without the hidden nodes, which answers by the scope's rules: every
+  byte the same, with nothing left out of the comparison. Not covered:
+  timing, and whether a space is held by a run that writes it (a held
+  space is refused under `fresh: "require"` for every reader: it is a
+  state of the space, not of a hidden node).
 - **A scope** is an allow-list: `scope_labels:` (a node needs one of them)
   and `scope_key:` with `scope_values:` (its value of that key must be one
   of them), both when both are given. Matching is exact: the same type and
@@ -2639,13 +2677,13 @@ What is true now:
   and budgets from 32 to 1,200 tokens, the scoped call gives exactly what
   the same call without a scope gives on a copy of the graph from which the
   test deleted every node it worked out to be hidden (same ids), every
-  column but `revision` (the copy has been written to), the end row, the
-  message and the errors. What the scope costs: one read of a neighbour's
-  node (labels and one property) for each adjacency entry the walk looks
-  at, and, with the text index, a pass over the scope's nodes (its labels'
-  members, or every node when it has none) for the statistics, plus every
-  posting of the query's words. Timing is out of scope: how long a call
-  takes can depend on what is hidden.
+  column but the database's facts (below), the end row, the message and
+  the errors. What the scope costs: one read of a neighbour's node (labels
+  and one property) for each adjacency entry the walk looks at, and, with
+  the text index, the scope's kept statistics (one lookup) or a pass over
+  the scope's nodes (its labels' members, or every node when it has none),
+  plus every posting of the query's words. Timing is out of scope: how
+  long a call takes can depend on what is hidden.
 - **Weighted seeds.** `weights:`, one positive finite number a seed, in
   order. Decided: zero (a seed that starts with nothing), negative,
   infinite and not-a-number weights are refused, with an error that names
@@ -2690,37 +2728,85 @@ What is true now:
   `vector_seeds_weigh_together_what_they_are_told_against_the_others` and
   `fresh_require_refuses_as_data_and_spaces_that_differ_are_never_mixed`.
 - **Identity.** With `identity:` (a key, or a list: the first a node has
-  wins), handles follow the compact notation's rule (`structure`'s `Names`):
-  `@key=value` when no other node of the text's scope has that value,
-  otherwise or without a value `n<id>` with the property kept on the card.
-  Decided: the scope is every node the walk reached, which holds every node
-  the text writes, so that handles can be fixed before the text is chosen
-  (their length is part of its cost); a handle is unique among them, not in
-  the graph. A handle passed back (`seeds:`, `seen:`, `vector_of:`) names
-  every node that may be seen with that value, found by a scan of what may
-  be seen; one that names two is refused. Order follows content: cards
-  list labels by name and properties by key rank and name (the store keeps
-  them in the order names were first seen); each node's neighbours are
-  pushed to, scanned and admitted in the order of their identity, and ties
-  in every ranking go to the lower identity (then the edge's content: its
-  other end, type, direction and properties), so the walk's sums round the
-  same way; JSON names nodes by handle and edges by their ends; a rows
-  answer gives `id` only for a node written by id. Three things change
-  with it so that nothing depends on ids: a node with more than
-  `max_fanout` neighbours has all of them read when it is shown (its counts
-  are then exact, never "at least"); the text index reads every posting of
-  the query's words, not the first 50,000 by id; and `scan:` (the first
-  nodes by id) is refused. The proof
-  (`the_same_data_under_other_ids_gives_the_same_bytes_for_the_same_call`):
-  random data loaded twice in different orders (every node has another id,
-  labels, keys and types are first seen in another order, each node's
-  properties are given in another order), on the memory and the file tier,
-  with and without the text index and vector seeds, 750 random calls naming
-  nodes by handle: byte-identical output but for `revision` (and the end
-  row's `kept`, which names a space's definition by the position it was
-  made at), which name a state of one database. Where nodes share a value
-  or have none, ties between them go to the lower id: identity cannot be
-  more exact than the property.
+  wins), every node the answer writes is written `@key=value` and nothing
+  is written by id (first review, finding 2: a handle written `@code="x"`
+  because no other node the walk reached had `x` was refused when passed
+  back if a visible node elsewhere had it, and the refusal pointed to an
+  `nN` the answer never gave). Now every handle written names its node
+  alone among everything the scope may see, so it is accepted back as a
+  seed, in `seen:` and in `vector_of:` and means the node it was written
+  for, and two replicas write the same bytes. Where the values cannot give
+  that, the call is refused before writing anything, with an error that
+  names the value: `identity: @code="x" is the value of 2 nodes that may
+  be seen, ...`, or that a node it would show has no value. The check is
+  for the nodes the answer writes, in the answer's order (so the first
+  that fails is the same on every replica), and is a lookup a node through
+  the indexes on the identity key of every label a visible node can carry
+  (the scope's labels, or every label of the database); an application
+  that wants it cheap creates them (`CREATE INDEX ON :L(code)`). Without
+  them the same check is one pass over what may be seen for all the nodes
+  of the answer, with the same answer: which path is taken can depend on
+  labels the scope hides, so neither may change the answer, only its
+  time. A handle passed back is found the same way (index lookups, a pass
+  otherwise). The rule of the compact notation (an id where a value is
+  shared within a text's scope) is replaced here by the refusal: G16 will
+  write the compact form with the same handles. Order follows content:
+  cards list labels by name and properties by key rank and name (the
+  store keeps them in the order names were first seen); each node's
+  neighbours are pushed to, scanned and admitted in the order of their
+  identity, and ties in every ranking go to the lower identity (then the
+  edge's content: its other end, type, direction and properties), so the
+  walk's sums round the same way; JSON names nodes by handle and edges by
+  their ends; a rows answer's `id` is null. Three things change with it so
+  that nothing depends on ids: a node with more than `max_fanout`
+  neighbours has all of them read when it is shown (its counts are then
+  exact, never "at least"); the text index reads every posting of the
+  query's words, not the first 50,000 by id; and `scan:` (the first nodes
+  by id) is refused. Shown by
+  `the_same_data_under_other_ids_gives_the_same_bytes_for_the_same_call`
+  (random data loaded twice in different orders, memory and file, with
+  and without the text index and vector seeds, 750 calls naming nodes by
+  handle: byte-identical but for `revision` and the end row's `kept`, a
+  space's definition named by the position it was made at) and
+  `every_handle_written_names_its_node_among_what_may_be_seen` (the
+  reviewer's case refused naming the value, then once the value is unique
+  every handle accepted back for its node; a hidden twin ignored under the
+  scope and refused without it; a node with no value; with and without the
+  index).
+- **A scope's text statistics are a kept record (first review, finding
+  3).** A scoped call with words had to count the visible documents and
+  their lengths on every call, a pass over the scope (0.45 s scoped by
+  value and 0.9-1.0 s by label at 1M, against 35 ms unscoped).
+  `CALL context.keep_scope(scope_labels:, scope_key:, scope_values:)`
+  counts them once (a pass over the scope, a step a node, bounded by the
+  statement's budget; one row, so no slices) and keeps them in the
+  `context` keyspace under the scope's canonical form (labels sorted and
+  once each, the key, the values exactly encoded, sorted and once each):
+  identified by what the scope is, so a record is used for that scope
+  named in any order and for no other. `drop_scope` drops it, `scopes()`
+  lists them. Decided: the record is kept current by every node write in
+  the writing transaction (the hook that keeps the index's own statistics
+  takes off what a node counted if it could be seen before and adds what
+  it counts if it can be seen after), not judged fresh by the journal:
+  freshness judged by position would turn stale at a write to a hidden
+  node, and a call telling the caller it had no fresh statistics would say
+  that something hidden changed. A record present is therefore current; a
+  rollback takes it back with the writes; building or dropping the index
+  and `CLEAR` remove it; a database with the index and no kept scope pays
+  one seek a node write. A scoped call with words reads the record (one
+  lookup) and otherwise counts as before; either way the answer is byte
+  for byte the same, and `statistics` says `kept` or `counted`, so an
+  application can count the slow calls and keep the scopes it serves. The
+  differential harness asks every call with the text index both ways
+  (keeping the scope, then dropping it): the same bytes but for that
+  column; `kept_scope_statistics_stay_what_counting_gives_and_serve_only_their_scope`
+  compares the kept record with a fresh count after 200 random writes
+  (text, the scope's key set, unset and changed in type, labels added and
+  removed, nodes added and deleted, rolled-back transactions), and shows a
+  record used for its scope named in another order and for no other.
+  What is still read per call: every posting of the query's words, with a
+  visibility check of each posting's node (the document frequencies are of
+  what may be seen). Measured in `bench/KNOWLEDGE.md`, "Context": FACTOR_TEXT
 - **Budgets.** Every loop the slice added counts through the meter (`step`,
   or the adjacency walk's tally): the scope's scans, the handles' scan,
   the postings a scoped search reads, the vector scan (`vector`'s own
@@ -2757,9 +2843,12 @@ What is true now:
   helps where other plants filled the budget (all kinds from the words at
   1M and 4,000 tokens: 0.19 to 0.29) and can hurt where its statistics
   rank the search otherwise (similarity from the words at 100k: 0.39 to
-  0.33). A scope by value with the text index costs a pass over every node
-  a call (0.8-1.1 s at 1M against 50 ms); keeping a scope's statistics
-  between calls is not built.
+  0.33). The similarity figures rest on eight questions whose answers are
+  paraphrases sharing the anchor's words, found through a space built from
+  those words: they show that vector seeds reach what word search misses
+  when the space is good, not how good a real text model's space will be.
+  The cost of a scope with words: above, "A scope's text statistics are a
+  kept record".
 
 Left for G16, as planned:
 
