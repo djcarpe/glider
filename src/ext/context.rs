@@ -1689,13 +1689,7 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         g,
         &walk,
         &start,
-        &Push {
-            alpha,
-            eps,
-            depth,
-            max_fanout,
-            cap,
-        },
+        &push,
         &see,
         ident.as_ref(),
     )?;
