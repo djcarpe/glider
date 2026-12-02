@@ -1491,7 +1491,7 @@ What is true now, and what this slice decided where the plan was open:
   text, which the truth lists as look-alikes. No choice of keys separates
   them; that is why these are candidates and nothing is merged.
 
-## `structure`: sameness and repetition (colours, classes, templates, path patterns, plan and expand *built*)
+## `structure`: sameness and repetition (colours, classes, templates, path patterns, plan, expand and the quotient *built*)
 
 Graphs made by people repeat themselves. A plant has forty stations built
 the same way; each has two sides, each side its work locations, each
@@ -1543,7 +1543,7 @@ CALL structure.expand(of: <class, template or pattern>)
   reports is the saving a caller sees.
 
 What is true now for colours and classes (G7; templates, path patterns,
-plan and expand are G8, below; the quotient is G9). The user-facing
+plan and expand are G8, below; the quotient is G9, below that). The user-facing
 description is in `docs/EXTENSIONS.md`.
 
 - **Procedures.** `structure.colors`, `structure.classes`,
@@ -1713,8 +1713,9 @@ the user-facing description is in `docs/EXTENSIONS.md`, "Templates".
   (`the_plans_saving_is_exactly_plain_minus_compact_as_written`); when the
   compact text is not shorter nothing is chosen and it is the plain text
   (`a_candidate_that_does_not_pay_for_itself_is_not_used`). The choice is
-  greedy, not optimal. `lambda:` is accepted and recorded; no candidate
-  here leaves anything out.
+  greedy, not optimal. `lambda:` is accepted and recorded; no template or
+  pattern leaves anything out (G9 added the one candidate that does, a
+  kept quotient given as `quotient:`, below).
 - **Kept dictionaries (D3, D4).** Keyspace `structure`, beside the
   colourings: `d<name>` (revision, code `structure-templates/1`, arguments,
   the hash of the dictionary's text, counts, the hierarchy), `s<name>`
@@ -1816,11 +1817,254 @@ the user-facing description is in `docs/EXTENSIONS.md`, "Templates".
   2-3 ms at every size, 300 scattered nodes 15-17 ms at 1M, the same text
   as the whole-graph path.
 
-Built-in algorithms gain three names beside the existing ones:
-`CALL louvain()` (communities by modularity, deterministic, with levels),
-`CALL ppr(seeds: [...])` (the personalised PageRank that `context.retrieve`
-already computes, on its own), and `CALL steiner(nodes: [...])` (a small
-tree that connects the given nodes, for showing how a set of things relate).
+What is true now for the quotient (G9). The code is
+`src/ext/structure/quotient.rs`; the user-facing description is in
+`docs/EXTENSIONS.md`, "The graph of classes".
+
+- **Procedures.** `structure.quotient`, `structure.quotients`,
+  `structure.drop(quotient:)`, `structure.expand(of: <a row's handle>)`,
+  and `structure.plan(quotient: <a kept one>)` for the lossy candidate.
+- **The partition.** Every node is in exactly one class. A class key is
+  the node's labels (by name, sorted) and what the partition says of it:
+  `by: "labels"` nothing more; `by: "property", key:` the key's value
+  (absent is a value), compared as the engine compares values (`1` equals
+  `1.0`), for the nodes of `labels:` (every node when not given); `by:
+  "colors"` its colour, from a kept colouring (`colors: "<name>"`, which
+  splits the nodes it holds) or one computed in the call from the colour
+  arguments (`labels:` choosing the nodes it splits). A node the partition
+  does not split is classed by its labels alone, so the quotient of the
+  manufacturing graph by station design is the designs' stations apart
+  and everything else by kind. Decided here: the labels are part of every
+  class key, because a class must say what its members are, and a class of
+  every unsplit node of every label would say nothing.
+- **Rows.** One per class (`kind, name, id, labels, split, value, members,
+  edges, ..., shared, differ, handle`) and one per (class, edge type,
+  class) that edges join (`from, to, type, edges, shared, differ,
+  handle`). A class row counts its members and the edges leaving them;
+  `shared` is every property all members have with one value, `differ`
+  every other as `[key, distinct values, members having it]`; an edge row
+  says the same of its edges' properties. `id` is a 128-bit hash of the
+  class key (an edge row's, of its two class ids and its type): content
+  only, never ids, so the same data under other ids has the same quotient
+  row for row; distinct classes share an id only by a hash collision
+  (under 1.5e-21 for any two of a billion classes, as for colours), and nothing is merged by one: rows
+  are formed from keys compared in full. `name` is `Qk` (a class's place
+  in the order) and `Ek` (an edge row's).
+- **Exact.** Classes are formed by an external sort of (class key, id),
+  edge rows by one of (class, type, class); members sum to the nodes and
+  edges to the edges. Shown on random graphs with self-loops, parallel
+  edges, nodes without labels or properties, for every kind of partition,
+  against what the engine's own queries give (`MATCH (n) RETURN
+  count(n)`, the nodes' labels and properties, `MATCH (a)-[r]->(b)
+  RETURN id(r), id(a), id(b), type(r)` grouped by the classes of a and b):
+  `on_random_graphs_and_partitions_the_quotient_is_exact_and_expand_gives_back_what_each_row_stands_for`.
+  A node count behind the nodes is an error (a quotient of it could not
+  add up), and edges to a node that does not exist (a fault `check.run`
+  names) are in no row and counted in the message.
+- **Never in place of the members.** Every row's handle is taken by
+  `expand`, which gives back, from the graph as it is now, exactly the
+  members of a class (`kind: "node"`, every label and property) or the
+  edges of an edge row, in slices; the same test expands every class and
+  every edge row of every quotient, at slices of 3 and whole. No other
+  procedure returns a quotient: `classes`, `templates`, `plan` and
+  `retrieve` answer as before; `plan` proposes a kept quotient only when
+  given one, as a lossy candidate (below). Membership is never kept: a
+  handle is answered by classing nodes now.
+- **Order and cursors.** Classes largest first, then by id; then edge
+  rows, most edges first, then by id. A cursor names the last row's place
+  in that order (a key of it, not a place in a list), so a continuation
+  carries on after it whatever changed, and its end row says `fresh:
+  "stale"` when the database moved (sealed to the state, as every answer
+  computed in the call is). An `expand` names members by id and edges by
+  (from, edge id): keys too.
+- **Handles.** In the call, `q-<16 hex>-c<32 hex>` (or `-e`): the digest of
+  the partition and the row's id; `expand` must be given the same
+  partition arguments and refuses another partition's handle. Kept,
+  `q.<name>~<keeping>.Qk` (or `.Ek`): the keeping's identity (`kept`) and
+  the row's name, resolved through an index the keeping holds (each row's
+  class key, or two keys and a type); a handle of a keeping no longer kept
+  is refused as data (`replaced`), never answered from another keeping's
+  rows. Decided here: kept handles are by name so that a text can give
+  them in a few tokens (below).
+- **Kept (D3, D4, D10).** `store: "<name>"` keeps, in the `structure`
+  keyspace, `q<name>` (version 1: the log position it was computed at,
+  `CODE` `structure-quotient/1`, the partition as arguments, the keeping of
+  the colouring it was classed by, the counts, and a 128-bit digest of
+  every row and index record kept, in order), `r<name>\0<order key>` (the
+  rows, handles relative) and `u<name>\0<Q|E><k>` (the index). `name:`
+  reads it back in true slices, the end row giving `kept` (a digest of the
+  record, so of the content), `revision` and `fresh`; a continuation
+  across another keeping is refused (`replaced`); `fresh: "require"`
+  refuses a stale one as data. Fresh is as for a colouring (with the
+  journal answering, no node or edge changed since; otherwise only this
+  extension's own writes since), and, for a quotient by a kept colouring,
+  that colouring is still the keeping it was classed by. Keeping answers
+  with one row (`name, classes, edge_rows, nodes, edges, revision, kept`)
+  and is refused with `after:`; `structure.quotients()` lists the kept
+  ones (`..., code, args, kept`); `check.run` reports kept records that do
+  not decode. A keep rolled back leaves nothing; one rolled back and made
+  again at the same position over other data is another keeping, and over
+  the same data the same one
+  (`a_quotient_kept_and_rolled_back_then_kept_again_at_the_same_position_over_other_data_is_another_keeping`,
+  `a_kept_quotient_says_what_it_was_derived_from_whether_it_is_fresh_and_which_keeping_it_is`,
+  `a_kept_quotient_by_a_kept_colouring_is_stale_once_the_colouring_is_kept_again`,
+  `a_kept_quotient_is_stale_only_when_a_node_or_an_edge_changed_given_the_journal`).
+- **The notation, `glider-compact/2`.** Version 1 and lines of two more
+  kinds, which only a quotient's text has: a class line `Qk *n :L ...`
+  (n members; their labels, `%` when classed apart by colour, `!k` when
+  none has the key that classed them, `k=v` shared values, `~k:d/h`
+  differing keys, `->e` the edges leaving them) and an edge line `Ek Qa
+  -T{k=v}-> Qb *n` (n edges). A line computed in the call ends `expand
+  "<handle>"`; a kept quotient's header names it (`# glider-compact/2
+  quotient q.<name>~<keeping>`) and its lines carry no handle, the
+  handle being that, a dot and the line's name. A text says version 2
+  only when it has quotient lines; every plain and compact text is version
+  1 byte for byte as before, so a reader of version 1 still reads them all
+  and refuses a quotient's text by its header rather than misread a class
+  as a node. A decoder written from `docs/EXTENSIONS.md` alone reads both
+  versions and finds no node in a quotient's text, its classes, counts and
+  edges equal to the rows, and its handles expanding to that many members
+  (`a_quotient_written_in_the_notation_never_reads_as_nodes_and_says_what_to_ask`).
+  The text answers in slices like the rows (`text: true`, one `line`
+  column; its first row is the header and the legend, counted in the
+  slice: `a_quotient_in_text_keeps_to_its_limit_its_header_counted`).
+- **Lossy in `plan`.** `plan(quotient: "<kept name>")` adds the quotient
+  as a candidate: its text (`use_*`), the plain text of the whole graph it
+  stands for (`plain_*`), and what it leaves out in a `left_out` column
+  (`[nodes, property values, edges]`, stated only as counts), the plain
+  text weighed by `lambda` as the price of that loss. It is chosen when
+  its text plus `lambda` times the plain text is less than the compact
+  text the lossless candidates make. Decided here: what it leaves out is
+  priced at the whole plain text, since it states no node, value or edge
+  but as a count, so with `lambda` at 1 (the default) or more a quotient
+  can never be chosen, and below 1 it is chosen when `lambda` is below
+  `(compact - quotient) / plain`, in the measure asked for
+  (`plan_weighs_a_kept_quotient_as_lossy_and_chooses_it_only_when_lambda_allows_loss`).
+  Without `quotient:` a plan's rows, columns and message are as before.
+- **Bounds (D6).** Per node: an id and a class (16 bytes); per class: size,
+  first member, hash, edges, rank (48 bytes): `StateVec`s within half of
+  `algorithm_memory()`, spilling past it; classes, values, edges and rows
+  go through external sorts in a quarter of it. A quotient computed in the
+  call reads the whole graph (and a computed colouring) each slice; a kept
+  one is read in true slices. Expanding a handle in the call reads every
+  node (and computes the colouring again for a partition by computed
+  colours); a kept one's class handle reads the nodes of its first label.
+  At most 9,999 rows and the end row a call.
+- **Budgets (G2).** Every node, property, edge and sorted entry counts
+  through `step`; a stop is the budget's error and a stopped keep leaves
+  the keyspace as it was
+  (`a_quotient_stops_on_a_budget_and_a_stopped_keep_leaves_nothing`).
+- **The same answer (D7).** The rows, the text and the end rows' content
+  are the same for the same data under other ids, in memory and from a
+  file, in slices or whole
+  (`the_same_data_under_other_ids_has_the_same_quotient_row_for_row_on_both_tiers`),
+  and pinned on a fixed graph under Rust 1.74 and current stable
+  (`tests/g9_pinned.rs`).
+- **On the manufacturing graph** (`bench/KNOWLEDGE.md`): by station design
+  it recovers every design and its count exactly at 10k, 100k and 1M
+  nodes (6, 17 and 24 designs), members and edges add up, and its text is
+  3,495 / 11,921 / 26,540 tokens against 950,841 / 10,395,457 / 103,283,695
+  plain and 218,539 / 2,042,312 / 18,305,853 compact; computed in the call
+  0.08 / 0.83 / 9.7 s, a kept one read in 0 to 3 ms.
+
+## Three algorithms by name: `louvain`, `ppr`, `steiner` (*built*)
+
+*Built (G9). Shown by `tests/algo_louvain.rs`, `tests/algo_ppr.rs`,
+`tests/algo_steiner.rs` and `tests/g9_pinned.rs`; the user-facing
+description is in the README, "Algorithms", and `docs/EXTENSIONS.md`.*
+
+Built-in algorithms gained three names, each answering in slices with the
+shared end row (unlike the older ones, which return every row): a cursor
+names a key of its documented order, so a continuation carries on from it,
+and its end row says `fresh: "stale"` when the database moved between
+slices. Each computes its whole answer at every call; a slice bounds what
+is returned, not the work. None writes (`write:` is refused).
+
+- **`CALL louvain()`**: communities by modularity with levels (Blondel,
+  Guillaume, Lambiotte and Lefebvre), over the projection as an undirected
+  multigraph (`dir: "both"` by default, `type:` and `tier:` as for every
+  algorithm): an edge is an entry in each endpoint's list, a self-loop two
+  in its own, each weighing one (edge weights are not read). Every sum and
+  every gain (`k_in(C) * 2m - k_v * tot(C)`) is in integers and compared
+  exactly, so no rounding can turn a tie. Nodes move one at a time, in
+  rank order, to the neighbouring community with the largest gain, staying
+  unless a move gains strictly, ties to the community of the
+  lowest-ranked node; sweeps repeat until none moves (at most
+  `iterations:`, 50), then communities become the nodes of the next level,
+  numbered by their first member in rank order, until a level merges
+  nothing (at most `levels:`, 32). The rank is the node id, or with
+  `identity:` the identity value (first key a node has), so with every
+  node identified the communities and their numbers are the same for the
+  same data loaded in any order. Rows `id, community, levels` (and
+  `identity`), by id; `level:` picks the level `community` gives;
+  `summary: true` gives `level, communities, modularity`. The modularity is
+  computed exactly at each level and equals the definition's computed
+  from the edges a query returns, to 1e-12, on random graphs with
+  self-loops and isolated nodes; every move raises it, so it is never
+  below the singletons', and on the test graphs never below one community
+  (0). It does not promise the best partition (Louvain is a greedy local
+  search; finding the best is NP-hard), nor stability under small changes
+  (measured below).
+- **`CALL ppr(seeds: [...])`**: personalised PageRank from weighted seeds,
+  by the local push `context.retrieve` runs: one implementation
+  (`context::ppr`), and one reading of the settings (`Push::from`:
+  `alpha`, `epsilon` from `budget`, `depth`, `max_fanout`) and of the edges
+  followed (`Walk::from`: `dir`, `types`/`type`, `labels`) for both
+  callers. Seeds are ids, `[id, weight]` pairs, or ids with `weights:`;
+  each must exist and weigh above 0. Rows `id, node, mass, score, hops`:
+  `mass` is the estimate (`p + r`), `score` what `retrieve` ranks by (mass
+  over degree to the power `normalize`, 1 by default as in `retrieve`), by
+  mass then id. Shown equal to the scores `retrieve(format: "rows")`
+  returns for the same seeds and settings, under eight settings
+  (`ppr_gives_exactly_the_scores_context_retrieve_ranks_by`), and within
+  1e-6 of a power iteration of personalised PageRank written in the test,
+  linear in its seeds' weights, with a fine epsilon
+  (`ppr_with_a_fine_epsilon_is_personalised_pagerank`). What `context.rs`
+  gained for it: `Walk`, `Push`, `Mass` and `ppr` made visible to the
+  crate, `Push::from` (the settings, moved out of `retrieve`) and
+  `rank_score` (the degree-normalised score, moved out of `retrieve`'s
+  closure); `retrieve`'s behaviour is unchanged.
+- **`CALL steiner(nodes: [...])`**: a tree connecting the given nodes, by
+  Mehlhorn's construction of the Kou, Markowsky and Berman approximation,
+  every edge counting one: shortest-path regions grown round every given
+  node at once (a node reached at the same distance from several keeps the
+  least (region, parent's rank, edge)), the cheapest join between each two
+  regions that touch, a minimum spanning tree of the given nodes over the
+  joins (Kruskal, ties by region and rank), each join written out as its
+  two paths. Its edges are at most `2 (1 - 1/l)` times the fewest any
+  connecting tree has, `l` that tree's leaves: checked against the optimum
+  found by brute force on 300 small random graphs, and exact (a shortest
+  path) for two nodes
+  (`steiner_is_within_its_bound_of_the_optimum_found_by_brute_force`).
+  Given nodes not connected to one another: the tree is the group holding
+  most of them (ties to the group of the lowest-ranked), the others are
+  rows of kind `unreached`, and ids that are no node `missing`. Rows `kind,
+  id, from, to, type, given` (and `identity`): the tree's nodes, its edges,
+  then the unreached and the missing, each by id. Among parallel edges the
+  choice goes by a hash of type and properties, then id, so with
+  `identity:` the tree's nodes and its edges' ends and types are the same
+  for the same data loaded in any order. The bound is for the undirected
+  view (the default); with `dir: "out"` or `"in"` it is a tree of
+  followed edges, without the bound.
+- **Common rules.** Per-node state is `StateVec`s within the algorithm's
+  memory, spilling past it (louvain's levels above the first hold one entry
+  per pair of neighbouring communities; steiner's joins go through external
+  sorts); no recursion; both tiers give the same bytes, in memory and from
+  a file; louvain and steiner are pinned on a fixed graph under Rust 1.74
+  and current stable. Every loop counts through `meter::Count`, compiled
+  with `Free` (counting nothing) when no budget is set; a stop is the
+  budget's error and there is nothing to leave behind (they write
+  nothing).
+- **Measured** (`bench/KNOWLEDGE.md`, "Quotient, communities, PPR and
+  Steiner trees"): on the manufacturing graph louvain's first level lies
+  inside lines (purity 0.999) and its top level does not recover lines or
+  shops (NMI 0.30 and 0.24 at 1M nodes), because the shared catalogue ties
+  stations of one design across lines; moving 1% of the edges moves 27 to
+  38% of the top level's nodes; label propagation finds 1 or 2
+  communities there. `ppr` takes 0 to 2 ms at every size; `steiner` is a
+  whole-graph computation (4.5 to 6.4 s at 1M). Counting with no budget
+  set costs nothing measurable (louvain against a copy without counts,
+  pinned, interleaved, with a control).
 
 ## `vector`: vectors beside the graph (*built*)
 
@@ -2081,7 +2325,7 @@ What is true now, and what this slice decided where the plan was open:
 - A vector never stands in for a node. A search returns ids and scores;
   what the node is comes from the graph.
 
-## `embed`: vectors from structure (fastrp, propagate, pool, edges *built*)
+## `embed`: vectors from structure (fastrp, propagate, pool, edges, wl *built*)
 
 Procedures that compute a space from the graph, with no model and no
 dependency, deterministic for a seed (D7):
@@ -2092,7 +2336,7 @@ dependency, deterministic for a seed (D7):
 | `embed.propagate` (*built*, G11) | each node's vector blended with its neighbours' from an existing space, by edge type and distance: structure added to a text space, staying in that space | the nodes within reach, exactly |
 | `embed.walks` | random walks and skip-gram training (DeepWalk; node2vec with `p` and `q`; edge types as tokens for typed graphs) | walks from the changed nodes with the rest held still; a full run when drift passes a threshold |
 | `embed.ppr` | a sketch of each node's personalised PageRank | the nodes within reach |
-| `embed.wl` | a hashed count of Weisfeiler-Lehman subtrees: for a node's surroundings, a set of nodes, a community, or the whole graph | the sets touched |
+| `embed.wl` (*built*, G12) | a hashed count of Weisfeiler-Lehman subtrees: for a node's surroundings, a set of nodes, or the whole graph | the nodes within reach, exactly; the sets they are in; the graph's whole |
 | `embed.graph2vec` | a trained vector per set of nodes over those subtree counts | as `embed.walks` |
 | `embed.pool` (*built*, G11) | a vector for a set (surroundings, community, graph) from its members' vectors | the sets touched |
 | `embed.edges` (*built*, G11) | a vector per edge from its endpoints and its type | the edges touched |
@@ -2565,6 +2809,64 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   cannot export or take an image), so no two runs can be confused by
   it; a token or a nonce is an identity, never a result.
 
+- **`embed.wl` (G12).** What a neighbourhood, a set or the graph is built
+  like, comparable across databases (the code is
+  `src/ext/embed/wl.rs`; the user-facing description in
+  docs/EXTENSIONS.md).
+  - *Colours* are `structure.colors`' for the same `types:`, `dir:` and
+    `props:`: the depth-0 hash, the refinement and the edge term are
+    one code (`structure::colour0`, `refine`, `edge_term`), called by
+    both. A run computes them depth by depth into its scratch (16 bytes a
+    node a depth), not logged, gone when the run ends.
+  - *Targets and features.* A node's vector counts the nodes within
+    `depth` followed hops, each with its colours at the depths `k` with
+    `k + hops <= depth`, so it depends on the node's surroundings to
+    `depth` hops and nothing else; a set's (`by: "property"`, grouped as
+    `embed.pool` groups, through `embed.pool`'s own grouping code) and the
+    graph's (`by: "graph"`) count every member's colours at every depth.
+    A feature (depth `k`, colour `c`) adds the sign of the top bit of
+    `h = SipHash(W, k, c)` to element `lo(h) mod dims`; counts are summed
+    as integers, stored as 32-bit floats (exact below 2^24 an element), in
+    a cosine space that is not normalised.
+  - *What it means.* The inner product of two vectors is the subtree
+    kernel (the pairs of equal colours at equal depths, one from each)
+    plus a collision term: for each element, the products of different
+    features' signs and counts that land on it. It is zero when no
+    element holds two features present in the two targets, and otherwise
+    has mean zero and variance at most (|a|^2 |b|^2 + k^2) / dims
+    (Weinberger et al., 2009). Colours collide with probability under
+    n^2 / 2^129 at a depth (structure's bound); a node pair the colours
+    tell apart at `depth` has different vectors unless the hash of its
+    depth-`depth` features collides as well.
+  - *Content only.* Names and values, never ids, enter the colours and
+    the features, and integer sums do not depend on order: the same
+    content under other ids, in another load order, on the file tier or
+    in another database gives the same bits
+    (`vectors_depend_on_content_only_across_ids_orders_tiers_and_databases`).
+  - *Updates.* The journal's node and adjacency changes, widened `depth`
+    times against the followed direction, are every node whose colours or
+    vector can have changed; node targets among them are recomputed, and
+    no others (`an_update_recomputes_the_targets_a_change_can_reach_and_no_others`
+    counts them). Colours are recomputed over that set widened `depth`
+    times along the followed direction, depth `k` within `depth - k` of
+    it. A set is recomputed when a reached node is or was in it, with all
+    its members' colours (so a large set costs its size on every change
+    that reaches it); the graph's vector whenever anything changed.
+  - *Runs.* Everything the other procedures' runs guarantee holds, shown
+    by the same harnesses with `wl` added: chains of spaces updated in
+    pieces (`W`, `WB`, `WP`, `WG`, and `PW`, `OW` derived from `W`), a
+    run cut short after every piece, every single write failed, budgets
+    and stops, the end row, cursor, hold and identities
+    (`tests/embed_chains.rs`, `tests/embed_budget.rs`,
+    `tests/embed_end_row.rs`). Shared with `embed.pool`: a node that
+    stays in its group on an update now leaves its membership records as
+    they were (before, they were deleted and written again).
+  - *The kernel, checked* (`inner_products_are_the_subtree_kernel_computed_directly`):
+    colours from `structure.colors`, surroundings from a breadth-first
+    walk, features hashed as written above; at 8,192 dimensions every
+    product equals the kernel plus exactly the collision terms, and the
+    kernel itself where nothing collides; at 64 dimensions the same, and
+    at least 8/9 of the pairs within three standard deviations.
 - **Left out, as planned:** trained embeddings (`walks`, `graph2vec`),
   subtree counts (`wl`), networks trained by gradient descent, an
   approximate index, text models (the benchmark's stand-in text vector is
@@ -2930,7 +3232,7 @@ tests, and adds its section to `docs/EXTENSIONS.md` and its numbers to
 | G6 | `check` (*built*) | G1 |
 | G7 | `structure`: colours, classes (*built*) | G2 |
 | G8 | `structure`: templates, path patterns, plan, expand (*built*) | G7 |
-| G9 | `structure`: quotient; `louvain`, `ppr`, `steiner` | G2 |
+| G9 | `structure`: quotient; `louvain`, `ppr`, `steiner` (*built*) | G2 |
 | G10 | `vector`: spaces, storage, exact search, staleness (*built*) | G1, G5 |
 | G11 | `embed`: fastrp, propagate, pool, edges (*built*) | G10 |
 | G12 | `embed`: wl, for nodes, sets and graphs | G7, G10 |

@@ -53,6 +53,7 @@ mod edges;
 mod layered;
 mod pool;
 pub(crate) mod scratch;
+mod wl;
 
 use scratch::{fail_point, Scratch};
 pub use scratch::{fail_write_after, scratch_pages, writes_counted};
@@ -78,6 +79,7 @@ pub const CODE_FASTRP: &str = "embed-fastrp/1";
 pub const CODE_PROPAGATE: &str = "embed-propagate/1";
 pub const CODE_POOL: &str = "embed-pool/1";
 pub const CODE_EDGES: &str = "embed-edges/1";
+pub const CODE_WL: &str = "embed-wl/1";
 
 /// Records read from the keyspace at a time.
 const SCAN: usize = 256;
@@ -106,6 +108,11 @@ const PROCEDURES: &[Spec] = &[
         name: "edges",
         args: "(space, from, op, type_weight, seed, types, update, otherwise, limit, after)",
         doc: "A vector for each edge from its endpoints' vectors and its type",
+    },
+    Spec {
+        name: "wl",
+        args: "(space, depth, dims, by, key, prefix, types, dir, props, labels, max_members, update, otherwise, limit, after)",
+        doc: "What a node's surroundings, a set of nodes or the graph is built like: the hashed, signed count of its Weisfeiler-Lehman colours (the subtree kernel)",
     },
     Spec {
         name: "runs",
@@ -1375,6 +1382,7 @@ fn phase_name(phase: u8) -> &'static str {
         P_GRAPH => "graph",
         P_EDGES => "edges",
         P_AT => "at",
+        22 => "gather",
         _ => "?",
     }
 }
@@ -1935,6 +1943,7 @@ fn procedure_name(p: u8) -> &'static str {
         2 => "propagate",
         3 => "pool",
         4 => "edges",
+        5 => "wl",
         _ => "?",
     }
 }
@@ -2138,7 +2147,7 @@ impl Extension for Embed {
         "1.0"
     }
     fn summary(&self) -> &str {
-        "vectors from the graph's structure (FastRP, propagation, pooling, edges) into vector spaces, kept up to date from what changed"
+        "vectors from the graph's structure (FastRP, propagation, pooling, edges, Weisfeiler-Lehman counts) into vector spaces, kept up to date from what changed"
     }
     fn procedures(&self) -> &[Spec] {
         PROCEDURES
@@ -2167,6 +2176,7 @@ impl Extension for Embed {
             "propagate" => drive(g, a, &layered::propagate(g, a)?),
             "pool" => drive(g, a, &pool::pool(g, a)?),
             "edges" => drive(g, a, &edges::edges(g, a)?),
+            "wl" => drive(g, a, &wl::wl(g, a)?),
             "runs" => runs_proc(g),
             "cancel" => cancel_proc(g, a),
             _ => unreachable!("dispatch checks the procedure list"),

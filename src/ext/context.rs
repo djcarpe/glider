@@ -964,8 +964,8 @@ fn keep_scope(g: &mut Graph, a: &Args, keep: bool) -> Result<QueryResult> {
 // ------------------------------------------------------------------ retrieve
 
 /// Which edges a walk may follow.
-struct Walk {
-    dir: Dir,
+pub(crate) struct Walk {
+    pub(crate) dir: Dir,
     /// One type is a range scan; several are a filter.
     etype: Option<u32>,
     types: Option<Vec<u32>>,
@@ -973,7 +973,7 @@ struct Walk {
 }
 
 impl Walk {
-    fn from(g: &Graph, a: &Args) -> Result<Walk> {
+    pub(crate) fn from(g: &Graph, a: &Args) -> Result<Walk> {
         let dir = match a.str("dir") {
             Some(s) => Dir::parse(&s)
                 .ok_or_else(|| Error::Msg(format!("bad dir '{s}': use out, in or both")))?,
@@ -1016,7 +1016,14 @@ impl Walk {
 
     /// Neighbours along allowed edges, up to `cap` (+1, so the caller can
     /// tell it was cut). Each is (edge, other, type, outgoing).
-    fn adj(&self, g: &Graph, id: u64, dir: Dir, cap: usize, out: &mut Vec<(u64, u64, u32, bool)>) {
+    pub(crate) fn adj(
+        &self,
+        g: &Graph,
+        id: u64,
+        dir: Dir,
+        cap: usize,
+        out: &mut Vec<(u64, u64, u32, bool)>,
+    ) {
         out.clear();
         let sides: &[(Dir, bool)] = match dir {
             Dir::Out => &[(Dir::Out, true)],
@@ -1108,22 +1115,66 @@ impl Walk {
 
 /// Parameters of the local push.
 #[derive(Clone, Copy)]
-struct Push {
-    alpha: f64,
-    eps: f64,
-    depth: u32,
-    max_fanout: usize,
-    cap: usize,
+pub(crate) struct Push {
+    pub(crate) alpha: f64,
+    pub(crate) eps: f64,
+    pub(crate) depth: u32,
+    pub(crate) max_fanout: usize,
+    pub(crate) cap: usize,
+}
+
+impl Push {
+    /// The settings `retrieve` and `CALL ppr` both read, with the same
+    /// defaults: `alpha`, `epsilon` (from `budget`), `depth`, `max_fanout`.
+    pub(crate) fn from(g: &Graph, a: &Args) -> Push {
+        let budget = a.usize("budget", 1000).max(32);
+        // Residual mass below which a node is not pushed. The budget only has
+        // room for about budget/10 nodes, so finer than that is wasted work.
+        let eps = a
+            .f64("epsilon", (0.2 / budget as f64).clamp(1e-5, 1e-3))
+            .max(1e-9);
+        Push {
+            alpha: a.f64("alpha", 0.2).clamp(0.01, 0.99),
+            eps,
+            depth: a.usize("depth", 3) as u32,
+            max_fanout: a.usize("max_fanout", 500).max(1),
+            cap: (g.algorithm_memory() / 96).max(1 << 16) as usize,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
-struct Mass {
-    p: f64,
-    r: f64,
-    hops: u32,
+pub(crate) struct Mass {
+    pub(crate) p: f64,
+    pub(crate) r: f64,
+    pub(crate) hops: u32,
     queued: bool,
     /// Neighbours along allowed edges, once scanned (capped at max_fanout + 1).
-    deg: u32,
+    pub(crate) deg: u32,
+}
+
+/// A node's score as `retrieve` ranks by it: its mass (`p + r`) over its
+/// degree along allowed edges to the power `beta` (`normalize:`).
+pub(crate) fn rank_score(
+    g: &Graph,
+    w: &Walk,
+    m: &Mass,
+    id: u64,
+    beta: f64,
+    max_fanout: usize,
+    buf: &mut Vec<(u64, u64, u32, bool)>,
+) -> f64 {
+    let raw = m.p + m.r;
+    if beta == 0.0 || raw == 0.0 {
+        return raw;
+    }
+    let d = if m.deg > 0 {
+        m.deg as usize
+    } else {
+        w.adj(g, id, w.dir, max_fanout, buf);
+        buf.len()
+    };
+    raw / (d.max(1) as f64).powf(beta)
 }
 
 /// What stopped the walk from going further, for `left_out`.
@@ -1149,7 +1200,7 @@ struct Stops {
 /// only those. With `identity:` each node's neighbours are pushed to in
 /// the order of their identity, so the sums (and their rounding) are the
 /// same in a database holding the same data under other ids.
-fn ppr(
+fn ppr_scoped(
     g: &Graph,
     w: &Walk,
     seeds: &[(u64, f64)],
@@ -1236,6 +1287,17 @@ fn ppr(
         }
     }
     Ok((m, capped, stops))
+}
+
+/// The unscoped push shared with the named `ppr` procedure.
+pub(crate) fn ppr(
+    g: &Graph,
+    w: &Walk,
+    seeds: &[(u64, f64)],
+    o: &Push,
+) -> Result<(IdMap<Mass>, bool)> {
+    let (mass, capped, _) = ppr_scoped(g, w, seeds, o, &Scope::default(), None)?;
+    Ok((mass, capped))
 }
 
 /// A frontier candidate: (score, node, edge), best first; ties to the
@@ -1526,15 +1588,8 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     // given only when asked for by name.
     let facts = !see.on || a.bool("database_facts", false);
     let budget = a.usize("budget", 1000).max(32);
-    let depth = a.usize("depth", 3) as u32;
-    let alpha = a.f64("alpha", 0.2).clamp(0.01, 0.99);
-    let max_fanout = a.usize("max_fanout", 500).max(1);
-    // Residual mass below which a node is not pushed. The budget only has
-    // room for about budget/10 nodes, so finer than that is wasted work.
-    let eps = a
-        .f64("epsilon", (0.2 / budget as f64).clamp(1e-5, 1e-3))
-        .max(1e-9);
-    let cap = (g.algorithm_memory() / 96).max(1 << 16) as usize;
+    let push = Push::from(g, a);
+    let max_fanout = push.max_fanout;
     let format = a
         .str("format")
         .unwrap_or_else(|| "text".into())
@@ -1630,7 +1685,7 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     }
     let start: Vec<(u64, f64)> = seeds.iter().map(|&(id, w, _)| (id, w)).collect();
 
-    let (mass, capped, stops) = ppr(
+    let (mass, capped, stops) = ppr_scoped(
         g,
         &walk,
         &start,
@@ -1676,13 +1731,13 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let ranks: std::cell::RefCell<IdMap<f64>> = std::cell::RefCell::new(id_map());
     let score_of = |id: u64, deg_buf: &mut Vec<(u64, u64, u32, bool)>| -> f64 {
         let Some(m) = mass.get(&id) else { return 0.0 };
-        let raw = m.p + m.r;
-        if beta == 0.0 || raw == 0.0 {
-            return raw;
+        if beta == 0.0 || m.p + m.r == 0.0 {
+            return m.p + m.r;
         }
         if let Some(&s) = ranks.borrow().get(&id) {
             return s;
         }
+        let raw = m.p + m.r;
         let d = if m.deg > 0 {
             m.deg as usize
         } else {

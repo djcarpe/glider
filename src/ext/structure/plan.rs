@@ -931,10 +931,14 @@ pub fn plan(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let lam = lambda(a)?;
     let store = store_name(a, "store")?;
     let text = a.str("text").map(|t| t.to_ascii_lowercase());
+    // A kept quotient as a lossy candidate: weighed, never chosen unless
+    // lambda allows loss (docs/EXTENSIONS.md, "The graph of classes").
+    let lossy = store_name(a, "quotient")?;
     if let Some(t) = &text {
-        if !["compact", "plain", "dictionary"].contains(&t.as_str()) {
+        let quotient = lossy.is_some() && t == "quotient";
+        if !["compact", "plain", "dictionary"].contains(&t.as_str()) && !quotient {
             return Err(Error::Msg(format!(
-                "text: '{t}' is not a text this writes; use \"compact\", \"plain\" or \"dictionary\""
+                "text: '{t}' is not a text this writes; use \"compact\", \"plain\" or \"dictionary\" (or \"quotient\" with quotient:)"
             )));
         }
     }
@@ -943,6 +947,15 @@ pub fn plan(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let part: Option<HashSet<u64>> = match a.get("nodes") {
         None | Some(Value::Null) => None,
         Some(_) => Some(a.ids("nodes")?.into_iter().collect()),
+    };
+    let lossy = match lossy {
+        Some(_) if part.is_some() => {
+            return Err(Error::Msg(
+                "quotient: is a summary of the whole graph; plan it without nodes:".into(),
+            ))
+        }
+        Some(q) => Some((q.clone(), super::quotient::kept_text(g, &q)?)),
+        None => None,
     };
     // With a kept dictionary and a selection, the plan reads the selection
     // and the templates it can use, never the whole graph; `find: "graph"`
@@ -1272,6 +1285,74 @@ pub fn plan(g: &mut Graph, a: &Args) -> Result<QueryResult> {
             ],
         ));
     }
+    // The lossy candidate: its text, plus what it leaves out (the plain
+    // text of every node and edge, which it states only as counts)
+    // weighed by lambda. With lambda at 1 or more, losing a token costs
+    // at least what writing it does, so it is never chosen.
+    let mut lossy_note = String::new();
+    let mut lossy_out: Option<Value> = None;
+    if let Some((qname, (qtext, qm, qrows))) = &lossy {
+        let qc = Cost::of(qtext);
+        let weigh = |x: u64| (lam * x as f64).round() as i64;
+        let sb = pc.bytes as i64 - qc.bytes as i64 - weigh(pc.bytes);
+        let st = pc.tokens as i64 - qc.tokens as i64 - weigh(pc.tokens);
+        let lossy_cost = if tokens {
+            qc.tokens as i64 + weigh(pc.tokens)
+        } else {
+            qc.bytes as i64 + weigh(pc.bytes)
+        };
+        let chosen = lossy_cost < cc.by(tokens);
+        let kept = gr
+            .ext_get(super::NS, &super::quotient::meta_key(qname))
+            .map(|raw| {
+                crate::ext::slices::keeping_hex(crate::ext::slices::keeping(
+                    "quotient", qname, &raw,
+                ))
+            });
+        let left = Value::List(vec![
+            Value::Int(qm.nodes as i64),
+            Value::Int(qm.left_values as i64),
+            Value::Int(qm.edges as i64),
+        ]);
+        lossy_out = Some(left.clone());
+        lossy_note = format!(
+            "; the quotient '{qname}' ({qrows} lines) is lossy: it leaves out {} nodes, {} values and {} edges, stated only as counts, weighed by lambda {lam}: {}",
+            qm.nodes,
+            qm.left_values,
+            qm.edges,
+            if chosen {
+                "chosen, since lambda allows that loss"
+            } else {
+                "not chosen"
+            }
+        );
+        cand.push((
+            chosen,
+            if tokens { st } else { sb },
+            String::new(),
+            vec![
+                Value::Text("quotient".into()),
+                kept.map(Value::Text).unwrap_or(Value::Null),
+                Value::Text(qname.clone()),
+                Value::Bool(chosen),
+                int((qm.classes + qm.edge_rows) as i64),
+                Value::Null,
+                int(0),
+                int(0),
+                int(qc.bytes as i64),
+                int(qc.tokens as i64),
+                int(pc.bytes as i64),
+                int(pc.tokens as i64),
+                int(sb),
+                int(st),
+                if text.as_deref() == Some("quotient") {
+                    Value::Text(qtext.clone())
+                } else {
+                    Value::Null
+                },
+            ],
+        ));
+    }
     cand.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then_with(|| a.2.cmp(&b.2)));
     let total_cands = cand.len();
     let take = if after == 0 {
@@ -1319,7 +1400,7 @@ pub fn plan(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         drop(pl);
         touched = keep(g, name, &meta, &d, &t)?;
     }
-    let columns: Vec<String> = [
+    let mut columns: Vec<String> = [
         "kind",
         "id",
         "name",
@@ -1339,8 +1420,23 @@ pub fn plan(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     .iter()
     .map(|s| s.to_string())
     .collect();
+    // With a lossy candidate, every row says what it leaves out: [nodes,
+    // values, edges], nothing for the lossless ones.
+    if let Some(left) = &lossy_out {
+        columns.push("left_out".into());
+        for row in rows.iter_mut() {
+            let lossy_row = row[0] == Value::Text("quotient".into());
+            row.push(if lossy_row {
+                left.clone()
+            } else if row[0] == Value::Text("total".into()) {
+                Value::Null
+            } else {
+                Value::List(vec![Value::Int(0), Value::Int(0), Value::Int(0)])
+            });
+        }
+    }
     let mut msg = format!(
-        "{} as {NOTATION}: plain {} bytes, ~{} tokens; with {} {} bytes, ~{} tokens; saving {} bytes, ~{} tokens, measured by writing both{}; lambda: {lam} (no candidate here leaves anything out)",
+        "{} as {NOTATION}: plain {} bytes, ~{} tokens; with {} {} bytes, ~{} tokens; saving {} bytes, ~{} tokens, measured by writing both{}; lambda: {lam}{}",
         if a.get("nodes").is_some() { "the nodes given" } else { "the whole graph" },
         pc.bytes,
         pc.tokens,
@@ -1353,7 +1449,12 @@ pub fn plan(g: &mut Graph, a: &Args) -> Result<QueryResult> {
         cc.tokens,
         pc.bytes as i64 - cc.bytes as i64,
         pc.tokens as i64 - cc.tokens as i64,
-        if shorter { "" } else { "; nothing is chosen, so the compact text is the plain text" }
+        if shorter { "" } else { "; nothing is chosen, so the compact text is the plain text" },
+        if lossy.is_some() {
+            lossy_note.as_str()
+        } else {
+            " (no candidate here leaves anything out)"
+        }
     );
     if let Some((name, k)) = &kept {
         msg.push_str(&format!(

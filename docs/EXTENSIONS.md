@@ -116,9 +116,10 @@ functions work in any expression as `<extension>.<function>(...)`.
 > the contract; the message is not.
 
 A procedure that answers a piece at a time (`changes.since`, `check.run`,
-`structure.colors`, `classes`, `read`, `templates`, `paths`, `plan` and
-`expand`, `vector.stale` and `vector.spaces`, and `embed.fastrp`,
-`propagate`, `pool` and `edges`) gives the facts a caller needs to go on as data, in one shape for all of them. Procedures that answer one
+`structure.colors`, `classes`, `read`, `templates`, `paths`, `plan`,
+`expand` and `quotient`, `vector.stale` and `vector.spaces`, `embed.fastrp`,
+`propagate`, `pool`, `edges` and `wl`, and the algorithms `louvain`, `ppr` and
+`steiner`) gives the facts a caller needs to go on as data, in one shape for all of them. Procedures that answer one
 row an id or a bounded `top` (`vector.get`, `hashes`, `confirm`,
 `search`, `similar`) end with the same end row, always complete. This is part of the contract; the message beside the table says the
 same in words, but its wording is not, and may change.
@@ -178,7 +179,7 @@ same in words, but its wording is not, and may change.
   | reason | the question is not answered because |
   |---|---|
   | `stale` | `fresh: "require"` was asked and the kept record (or the space searched) is not known to be fresh; `kept`, `revision` and `fresh` say which keeping and how it stands, and the message is the one the error used to carry. Recompute it, or ask with `fresh: "report"` |
-  | `replaced` | what the cursor continues is gone: a keeping of the record kept again or dropped since the answer's first slice, or an `embed` run that can no longer be carried on (another call started it again or it finished, a later call of it gave another cursor, a node, an edge or a source or target space changed since its last call, its last call failed after writing beside the database or was rolled back after it returned, or its working state is not this database object's: reopened, recovered, restored or replicated). Either way ask again from the start, without `after:`; an `embed` update asked again starts from the last finished run |
+  | `replaced` | what the cursor continues is gone: a keeping of the record kept again or dropped since the answer's first slice (or, for `expand`, the kept quotient a handle names), or an `embed` run that can no longer be carried on (another call started it again or it finished, a later call of it gave another cursor, a node, an edge or a source or target space changed since its last call, its last call failed after writing beside the database or was rolled back after it returned, or its working state is not this database object's: reopened, recovered, restored or replicated). Either way ask again from the start, without `after:`; an `embed` update asked again starts from the last finished run |
   | `keep_again` | the record was kept by an earlier version that does not record what it holds, so it is answered only whole, and this answer does not fit in one slice; no cursor is handed out. Keep it again (`structure.colors(store:)` or `structure.plan(store:)`), then read it in slices |
   | `moved` | the answer's rows are in an order worked out from the graph at each call (see below), its cursor names a place in that list, and the graph is not the one its slices read: the place cannot be found again. Nothing the cursor continues is gone (unlike `replaced`: the kept record, if there is one, is the same keeping); only the graph its order is worked out from changed. Ask again from the start: in one slice (a larger `limit:`), or with every slice inside one transaction that writes nothing between them |
 
@@ -222,7 +223,8 @@ same in words, but its wording is not, and may change.
     `since(W)` with W from the source has it too: treat a restored copy as
     a new source.
   - A cursor into a kept record (`structure.read`, `classes` over a kept
-    colouring, `templates`, `plan` and `expand` given a dictionary) is
+    colouring, `templates`, `plan` and `expand` given a dictionary,
+    `quotient(name:)` and `expand` of a kept quotient's handle) is
     sealed to the keeping its first slice read. If the record is kept
     again or dropped before the next slice, the continuation is refused
     as data (`replaced`), so a reader never gets rows of two keepings as
@@ -251,7 +253,7 @@ same in words, but its wording is not, and may change.
       and is not, or the graph is not the state the cursor carries), the
       continuation is refused as data, reason `moved`, never answered with
       what is left of the list.
-    - *A run* (`embed.fastrp`, `propagate`, `pool`, `edges`). Its answer
+    - *A run* (`embed.fastrp`, `propagate`, `pool`, `edges`, `wl`). Its answer
       is not a list read from the graph but the run's own progress (what it
       wrote, and where its next call goes on), and a continuation after a
       node, an edge or a source or target space changed is refused as
@@ -259,9 +261,10 @@ same in words, but its wording is not, and may change.
       these answers is different. A root id given as `after:` to
       `templates(instances: "<id>")` is that root's place in member order,
       whether or not it is an instance now.
-  - Every other answer of `check.run`, `structure` and `vector` in slices
+  - Every other answer of `check.run`, `structure`, `vector` and the algorithms in slices
     (`check.run`; `colors`, `paths` of chains and `expand` of a template
-    computed in the call; `vector.stale` and `vector.spaces`)
+    computed in the call; a computed `quotient`; `vector.stale` and `vector.spaces`;
+    `louvain`, `ppr` and `steiner`)
     goes on when the database moves between its slices, and says so: its
     end rows give the committed revision at its first slice as `revision`,
     and `fresh` turns `"stale"` from the first slice that reads another
@@ -1090,9 +1093,10 @@ and when the compact one is not shorter nothing is chosen. Rows: first the
 difference, exactly; `text` the text asked for with `text: "compact"`,
 `"plain"` or `"dictionary"`), then each candidate (`kind` `template` or
 `pattern`, `chosen`, `uses`, `nested_in`, the cost of defining it once,
-of its uses, of the plain text they replace, and its saving). `lambda:` is
-accepted for candidates that leave something out; there are none, so it
-weighs nothing and nothing is ever left out.
+of its uses, of the plain text they replace, and its saving). `lambda:`
+weighs what a candidate leaves out; no template or pattern leaves anything
+out, and the one candidate that does, a kept quotient, is weighed only when
+given (`quotient:`, in "The graph of classes", below).
 
 **Kept dictionaries.** `store: "<name>"` keeps the chosen dictionary in the
 extension's keyspace: its definitions, its text, the revision it was made
@@ -1150,6 +1154,147 @@ and the end row a call, continued with `after:` set to the end row's `next`
 - Sibling nodes are numbered by content, not by id, so a use's id list
   folds into runs only where the two orders agree.
 - Measured on the manufacturing graph: `bench/KNOWLEDGE.md`, "Templates".
+
+### The graph of classes: a summary that says it is one
+
+A model asked what is in a plant does not need forty thousand nodes; it
+needs "33 lines, 328 stations of 6 designs, each using these kinds of
+tool". `structure.quotient` is that picture: one row per class of nodes and
+one per pair of classes and edge type, with counts. It is the one form here
+that leaves things out, so it says so in every row, counts what it leaves
+out, and gives a handle to get it back. It is never returned in place of
+members: only `quotient` returns one.
+
+```
+CALL structure.quotient()                                              classes by labels
+CALL structure.quotient(by: "property", key: "kind", labels: ["Tool"])  tools split by kind
+CALL structure.quotient(by: "colors", colors: "designs")               by a kept colouring
+CALL structure.quotient(by: "colors", depth: 4, types: [...], labels: ["Station"])
+CALL structure.quotient(by: "colors", colors: "designs", store: "plant")
+CALL structure.quotient(name: "plant", fresh: "require", after: ..., limit: 100)
+CALL structure.quotient(name: "plant", text: true)                     the text, a line a row
+CALL structure.expand(of: "q.plant~8714e9ad56e01fc8.Q6")                Q6's members, from the graph
+CALL structure.quotients()
+CALL structure.drop(quotient: "plant")
+CALL structure.plan(types: [...], quotient: "plant", lambda: 0.5)
+```
+
+**Classes.** Every node is in one class: its labels and what the
+partition says of it. `by: "labels"` (the default) says nothing more;
+`by: "property", key:` adds the key's value (absent is a value; `1` equals
+`1.0`) for the nodes of `labels:` (every node when not given); `by:
+"colors"` adds the colour, from a kept colouring (`colors:`, splitting the
+nodes it holds) or one computed in the call with the colour arguments
+(`depth:`, `types:`, `dir:`, `props:`, `labels:`). Nodes the partition
+does not split are classed by their labels alone.
+
+**Rows**, classes first, largest first, then by `id`; then edge rows, most
+edges first, then by `id`:
+
+| column | a class row | an edge row |
+|---|---|---|
+| `kind` | `class` | `edge` |
+| `name` | `Qk`, its place | `Ek`, its place |
+| `id` | 32 hex digits, a hash of its labels and partition value | of its two classes and type |
+| `labels` | every member's labels | |
+| `split`, `value` | whether the partition split it, and by what (a value, a colour) | |
+| `members` | how many | |
+| `edges` | how many leave its members | how many it stands for |
+| `from`, `to`, `type` | | the two classes' `id`s and the type |
+| `shared` | `[key, value]` for each property every member has with one value | the same of its edges |
+| `differ` | `[key, distinct values, members having it]` for every other | the same of its edges |
+| `handle` | what `expand(of:)` takes | |
+
+Summed over the rows, `members` is the number of nodes and an edge row's
+`edges` the number of edges, exactly; an edge to a node that does not
+exist (a fault `check.run` names) is in no row and the message counts it.
+The same data under other ids has the same rows. A slice bounds what is
+returned; computed in the call, every slice reads the whole graph, so keep
+a quotient (`store:`) to read it in true slices.
+
+**Handles and `expand`.** `expand(of: <handle>)` gives back exactly what a
+row stands for, from the graph as it is now: a class's members (`kind:
+"node"`, `labels`, `props`), by id, or an edge row's edges (`kind: "edge"`,
+`type`, `from`, `to`, `props`), by source then edge id, in slices. A handle
+of a quotient computed in the call is `q-<partition>-c<id>` and needs the
+same partition arguments again (another partition's is refused). A kept
+quotient's is `q.<name>~<kept>.Qk` (or `.Ek`): only for that keeping; once
+it is kept again or dropped, its handles are refused as data (reason
+`replaced`). Membership is never kept: a stale quotient's handle gives the
+members the class has now, and the end row says the quotient is stale.
+
+**Kept.** `store: "<name>"` keeps the rows, an index of what each handle
+stands for, and a record of the partition, the revision it was computed at,
+the code that wrote it (`structure-quotient/1`), the keeping of the
+colouring it was classed by and a digest of all it holds, and answers one
+row: `name, classes, edge_rows, nodes, edges, revision, kept`. `name:`
+reads it in slices, its end row saying which keeping (`kept`), the
+revision, and whether it is fresh: stale once a node or an edge changed
+(with `changes` installed; without it, once anything but this extension
+wrote), or once the colouring it was classed by is kept again;
+`fresh: "require"` refuses a stale one as data. `structure.quotients()`
+lists them (`name, revision, fresh, classes, edge_rows, nodes, edges, code,
+args, kept`).
+
+**The text, `glider-compact/2`.** (Below, the manufacturing graph at 10,000
+nodes by station design: Q6 is the 120 stations of one design without a
+deviation; its handle is `q.plant~8714e9ad56e01fc8.Q6`.) `text: true` gives the quotient as
+lines, one `line` a row, in slices like the rows; the first row is the
+header and the legend. Version 2 is version 1 and two more kinds of line,
+which only a quotient's text has, so a text says version 2 only when it
+has them, and every plain or compact text is version 1 as before.
+
+- *Header*: `# glider-compact/2 quotient`, then, for a kept quotient, a
+  space and its handle `q.<name>~<kept>`. A reader of version 1 refuses the
+  text by its header; nothing in it is a node.
+- *Class line*: `Qk *n`, then ` :L1:L2` (every member's labels, names as
+  in version 1), ` %` (classed apart by colour), ` !key` (none has the key
+  that classed them), ` key=value` for each shared value, ` ~key:d/h` for
+  each differing key (d distinct values among the h members that have it),
+  and ` ->e` (the edges leaving them). It stands for n distinct nodes,
+  never for one: `Qk` is never a node's handle.
+- *Edge line*: `Ek Qa -TYPE-> Qb *n`, with `{key=value, ...}` after the
+  type for the values every one of its edges has, then ` ~key:d/h`: n
+  edges of TYPE from members of Qa to members of Qb.
+- *Handles*: a line of a quotient computed in the call ends with
+  ` expand "<handle>"`; a kept quotient's lines end without one, and the
+  handle is the header's, a dot and the line's name. Either way
+  `CALL structure.expand(of: "<handle>")` lists what the line stands for.
+
+```
+# glider-compact/2 quotient q.plant~8714e9ad56e01fc8
+# Qk *n: a class of n distinct nodes, never one node and never one thing; ...
+Q1 *4142 :WorkInstruction ~number:4142/4142 ~revision:2/4142 ~scope:2/4142 ~text:142/4142 ~title:125/4142 ->203
+Q2 *3159 :WorkElement ~code:3159/3159 ~name:65/3159 ~seq:15/3159 ~std_time_seconds:84/3159 ->14397
+Q6 *120 :Station % ~code:120/120 ~commissioned:111/120 ~name:16/120 ~number:120/120 ~takt_seconds:65/120 ->240
+Q12 *33 :Line ~code:33/33 ~name:26/33 ~rate_per_hour:25/33 ->395
+E1 Q2 -HAS_INSTRUCTION-> Q1 *4075 ~from:1158/4075 ~to:627/916
+E2 Q2 -USES_TOOL-> Q8 *3836
+E13 Q12 -HAS_STATION-> Q6 *120
+```
+
+**Lossy, in `plan`.** `plan(quotient: "<kept name>")` weighs a kept
+quotient against the plain and compact texts of the whole graph as a lossy
+candidate: a row of `kind: "quotient"` with its text as `use_*`, the
+plain text as `plain_*`, and, in a column `left_out` that every row then
+has, what it leaves out (`[nodes, property values, edges]`, stated only as
+counts). It is chosen when its text plus `lambda` times the plain text is
+shorter than the compact text: what a quotient leaves out is everything it
+states only as a count, priced at the whole plain text. So at the default
+`lambda: 1`, and above, it is never chosen; below, when `lambda` is under
+(compact - quotient) / plain. `text: "quotient"` puts its text in its row.
+Choosing it changes nothing else: the compact text is the lossless one.
+
+### Limits of the quotient
+
+- Finding a quotient reads the whole graph; computed in the call, so does
+  every slice, and expanding its handles reads every node (with a computed
+  colouring, computing it again). Keep it, and class it by a kept
+  colouring, to read and expand it locally.
+- A class of one member is still a class; nothing is written out in full.
+- `differ` counts distinct values and who has them, not which: ask
+  `expand` for those.
+- Measured on the manufacturing graph: `bench/KNOWLEDGE.md`, "Quotient".
 
 ## `vector`: vectors beside the graph
 
@@ -1347,6 +1492,8 @@ CALL embed.pool(space: "stations", from: "text", by: "radius", radius: 4, labels
 CALL embed.pool(space: "groups", from: "text", by: "property", key: "community")
 CALL embed.pool(space: "whole", from: "text", by: "graph")
 CALL embed.edges(space: "links", from: "shape", op: "mean", types: ["USES_TOOL"])
+CALL embed.wl(space: "built", depth: 4, dims: 1024, types: [...], labels: ["Station"])   what its surroundings are built like
+CALL embed.wl(space: "kinds", by: "property", key: "kind")       one vector a set; by: "graph" for the whole graph
 CALL embed.fastrp(space: "shape", ..., update: true)           only what can have changed
 CALL embed.fastrp(space: "shape", ..., limit: 100000)          in pieces: then again with after: set to the end row's next
 CALL embed.runs()                CALL embed.cancel(space: "shape")
@@ -1402,6 +1549,24 @@ CALL vector.complete(space: "shape")                           then record the s
   vectors in `from:`: `op:` `mean` ((a+b)/2), `hadamard` (a*b) or
   `difference` (b-a), plus `type_weight:` (0.5) times a random unit
   vector of its type. An edge an endpoint of which has no vector has none.
+- `embed.wl`: what a node's surroundings, a set of nodes or the graph is
+  built like, with no seed and no model: the hashed, signed count of the
+  Weisfeiler-Lehman colours in it, the colours `structure.colors` gives
+  for the same `types:`, `dir:` (`out` by default, as there) and `props:`.
+  A node of `labels:` (all without) counts the nodes within `depth:` (3)
+  followed hops, each with its colours at the depths that, added to its
+  distance, come to at most `depth:`; `by: "property"` (`key:`, grouped
+  and keyed as `embed.pool` groups) and `by: "graph"` (key `graph`) count
+  every member's colours at depths 0 to `depth:`. The feature of colour
+  `c` at depth `k` is the SipHash `h` of the byte `W`, `k` and `c`; it
+  adds +1 (the top bit of `h` clear) or -1 to element `lo(h) mod dims`
+  (`dims:` 512). Vectors are raw counts (cosine spaces, not normalised),
+  so the inner product of two is the Weisfeiler-Lehman subtree kernel
+  (pairs of equal colours at equal depths), plus a collision term that is
+  zero on average and zero when no element holds two of their features.
+  The same content, under any ids, load order, tier or database, gives
+  the same bits. A node's surroundings above `max_members:` (100,000)
+  are refused.
 
 Each space records the procedure (`algorithm`), every setting
 (`config`, including the source space's name, model and when it was

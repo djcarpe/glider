@@ -1,7 +1,7 @@
 //! mfg-bench: the baseline over a manufacturing graph from `mfg-gen`.
 //!
 //!   mfg-bench --data DIR [--tiers memory,file] [--budgets 250,1000,4000]
-//!             [--only stats,retrieve,check,structure,templates,changes,vector,embed,context,...] [--dims 64,384,768]
+//!             [--only stats,retrieve,check,structure,templates,changes,vector,embed,context,quotient,louvain,relate,...] [--dims 64,384,768]
 //!             [--out FILE] [--label NAME] [--detail]
 //!
 //! Loads DIR/graph.jsonl into glider (in memory, and as a file in DIR), then
@@ -43,6 +43,9 @@ const MEASURES: &[(&str, Measure)] = &[
     ("vector", vector),
     ("embed", embed),
     ("context", context),
+    ("quotient", quotient),
+    ("louvain", louvain),
+    ("relate", relate),
 ];
 
 type Measure = fn(&mut Run) -> Result<(), String>;
@@ -1630,6 +1633,9 @@ const UNDER: &[&str] = &[
     "HAS_INSTRUCTION",
 ];
 
+/// Dimensions of the `embed.wl` spaces.
+const WL_DIMS: usize = 1024;
+
 /// What an `embed` call carried to its end cost.
 struct Cost {
     r: QueryResult,
@@ -1831,6 +1837,119 @@ fn embed_updates(
     Ok(())
 }
 
+/// `embed.sets`: lines and shops built alike. In the truth a line is the
+/// multiset of its stations' designs, and a shop the multiset of its
+/// lines' stations' designs (deviations aside); no two are equal at these
+/// sizes, so "built alike" is graded: the truth similarity of two is the
+/// overlap of their multisets (the sum over designs of the smaller count)
+/// over the larger size. For each line (shop): whether the nearest other
+/// line (shop) by vector is one of the most similar in the truth
+/// (`p_at_1`), and the similarity of the nearest over the best there is
+/// (`sim_ratio`, 1 when the nearest is as alike as any); by `embed.wl`
+/// (`line_w`, `shop_w`) and by the label-start projection (`shape_l`),
+/// and by chance (`chance_p_at_1`: the share of others that are most
+/// similar, averaged). Exact classes (equal colours at the target's depth)
+/// put every line and shop alone, so they say nothing here.
+fn embed_sets(run: &mut Run) -> Result<(), String> {
+    use glider::ext::vector as vx;
+    use std::collections::BTreeMap;
+    type Comp = BTreeMap<u64, u64>;
+    let mut line_comp: BTreeMap<u64, Comp> = BTreeMap::new();
+    for s in run.stations {
+        *line_comp
+            .entry(s.line)
+            .or_default()
+            .entry(s.design)
+            .or_default() += 1;
+    }
+    let has_line = run.g.strings.lookup("HAS_LINE");
+    let mut shop_comp: BTreeMap<u64, Comp> = BTreeMap::new();
+    for (&l, c) in &line_comp {
+        let mut shop = None;
+        run.g
+            .for_each_adj(l, glider::Dir::In, has_line, |a| shop = Some(a.other));
+        if let Some(sh) = shop {
+            let e = shop_comp.entry(sh).or_default();
+            for (d, n) in c {
+                *e.entry(*d).or_default() += n;
+            }
+        }
+    }
+    fn sim(a: &Comp, b: &Comp) -> f64 {
+        let size = |c: &Comp| c.values().sum::<u64>();
+        let over: u64 = a
+            .iter()
+            .map(|(d, n)| (*n).min(b.get(d).copied().unwrap_or(0)))
+            .sum();
+        over as f64 / size(a).max(size(b)).max(1) as f64
+    }
+    for (what, label, wl_space, comp) in [
+        ("line", "Line", "line_w", &line_comp),
+        ("shop", "Shop", "shop_w", &shop_comp),
+    ] {
+        if comp.len() < 2 {
+            continue;
+        }
+        let ids: Vec<u64> = comp.keys().copied().collect();
+        // Per target: the best similarity to another, and those reaching it.
+        let mut best: BTreeMap<u64, (f64, Vec<u64>)> = BTreeMap::new();
+        let mut chance = 0.0f64;
+        for &a in &ids {
+            let mut b = (-1.0f64, Vec::new());
+            for &o in &ids {
+                if o == a {
+                    continue;
+                }
+                let x = sim(&comp[&a], &comp[&o]);
+                if x > b.0 + 1e-12 {
+                    b = (x, vec![o]);
+                } else if (x - b.0).abs() <= 1e-12 {
+                    b.1.push(o);
+                }
+            }
+            chance += b.1.len() as f64 / (ids.len() - 1) as f64;
+            best.insert(a, b);
+        }
+        for space in [wl_space, "shape_l"] {
+            let s = vx::space(&run.g, space).ok_or("no space")?;
+            let (mut p1, mut ratio) = (0.0f64, 0.0f64);
+            for &id in &ids {
+                let qv: Vec<f64> = vx::get(&run.g, &s, &vx::Target::Id(id))
+                    .ok_or("a target without a vector")?
+                    .0
+                    .iter()
+                    .map(|x| *x as f64)
+                    .collect();
+                let near = nearest(&run.g, space, &qv, 1, &[label], Some(id))?;
+                let Some(n) = near.first().map(target_id) else {
+                    continue;
+                };
+                let (b, top) = &best[&id];
+                if top.contains(&n) {
+                    p1 += 1.0;
+                }
+                ratio += if *b > 0.0 {
+                    sim(&comp[&id], &comp[&n]) / b
+                } else {
+                    1.0
+                };
+            }
+            let m = ids.len() as f64;
+            run.emit(
+                "embed.sets",
+                Obj::new()
+                    .s("of", what)
+                    .s("space", space)
+                    .u("targets", ids.len() as u64)
+                    .raw("p_at_1", &format!("{:.3}", p1 / m))
+                    .raw("sim_ratio", &format!("{:.3}", ratio / m))
+                    .raw("chance_p_at_1", &format!("{:.3}", chance / m)),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `embed`: vectors computed from the graph, scored against its truth.
 ///
 /// - `embed.text`: the stand-in text vectors (`glider_bench::embed`), one
@@ -1908,6 +2027,9 @@ fn embed(run: &mut Run) -> Result<(), String> {
         ("pool", "station_pool", format!("CALL embed.pool(space: 'station_pool', from: 'text', by: 'radius', radius: 4, labels: ['Station'], types: {under}, dir: 'out')")),
         ("pool", "line_pool", format!("CALL embed.pool(space: 'line_pool', from: 'text', by: 'radius', radius: 5, labels: ['Line'], types: {under}, dir: 'out')")),
         ("edges", "uses", "CALL embed.edges(space: 'uses', from: 'shape', types: ['USES_TOOL', 'CONSUMES'])".into()),
+        ("wl", "shape_w", format!("CALL embed.wl(space: 'shape_w', depth: {}, dims: {WL_DIMS}, types: {design}, dir: 'out', labels: ['Station'])", shapes::DESIGN_DEPTH)),
+        ("wl", "line_w", format!("CALL embed.wl(space: 'line_w', depth: {}, dims: {WL_DIMS}, types: {design}, dir: 'out', labels: ['Line'], max_members: 100000000)", shapes::DESIGN_DEPTH + 1)),
+        ("wl", "shop_w", format!("CALL embed.wl(space: 'shop_w', depth: {}, dims: {WL_DIMS}, types: {design}, dir: 'out', labels: ['Shop'], max_members: 100000000)", shapes::DESIGN_DEPTH + 2)),
     ];
     let mut full_ms = std::collections::BTreeMap::new();
     for (proc_, space, call) in &calls {
@@ -2009,7 +2131,7 @@ fn embed(run: &mut Run) -> Result<(), String> {
             cr += hit as f64 / rel as f64;
         }
     }
-    for space in ["shape", "shape_l"] {
+    for space in ["shape", "shape_l", "shape_w"] {
         let t = Instant::now();
         let ks = [1usize, 5, 10, 50];
         let mut p = [0.0f64; 4];
@@ -2065,6 +2187,8 @@ fn embed(run: &mut Run) -> Result<(), String> {
             .i("ms", (t.elapsed().as_secs_f64() * 1e3) as i64);
         run.emit("embed.alike", o);
     }
+
+    embed_sets(run)?;
 
     // Found by its surroundings: the questions.
     for space in ["text", "near"] {
@@ -2248,6 +2372,9 @@ fn embed(run: &mut Run) -> Result<(), String> {
         "line_pool",
         "uses",
         "text",
+        "shape_w",
+        "line_w",
+        "shop_w",
     ] {
         run.run(&format!("CALL vector.drop(space: '{space}')"), &[])?;
     }
@@ -2722,4 +2849,538 @@ fn main() {
         text.lines().count(),
         out_path.display()
     );
+}
+
+// ------------------------------------------------------------ quotient
+
+/// Every row of an answer in slices, following its `next` (the harness's
+/// `run` drops the end row, which says where the next slice starts).
+fn all_slices(
+    run: &mut Run,
+    call: &str,
+    args: &str,
+) -> Result<(Vec<Vec<Value>>, f64, u64), String> {
+    let mut rows = Vec::new();
+    let mut after: Option<Value> = None;
+    let mut calls = 0u64;
+    let t = Instant::now();
+    loop {
+        let mut a = args.to_string();
+        if let Some(n) = &after {
+            let n = match n {
+                Value::Text(s) => format!("'{s}'"),
+                v => v.to_string(),
+            };
+            a.push_str(&format!(", after: {n}"));
+        }
+        let src = format!("CALL {call}({a})");
+        let r = query::execute(&mut run.g, &src).map_err(|e| format!("{src}: {e}"))?;
+        let (own, end) = glider::ext::slices::split(&r).ok_or("no end row")?;
+        calls += 1;
+        rows.extend(own);
+        match end.next {
+            Some(n) => after = Some(n),
+            None => break,
+        }
+    }
+    Ok((rows, t.elapsed().as_secs_f64() * 1e3, calls))
+}
+
+/// `structure.quotient` by station design (colours at the design depth,
+/// stations split, every other node by its labels): computed in the call
+/// and kept; whether each design's stations are exactly one class of
+/// exactly their number; its text in tokens against the plain and compact
+/// forms of the whole graph (and how `plan` weighs it); expanding a class
+/// and an edge row.
+fn quotient(run: &mut Run) -> Result<(), String> {
+    use glider::ext::context::tokens;
+    run.run("CREATE EXTENSION IF NOT EXISTS structure", &[])?;
+    let types = shapes::types_arg(shapes::DESIGN_TYPES);
+    let colour = format!(
+        "types: {types}, dir: 'out', labels: ['Station'], depth: {}",
+        shapes::DESIGN_DEPTH
+    );
+    let (r, ms, before, added) = measured(
+        run,
+        &format!("CALL structure.quotient(by: 'colors', {colour}, limit: 9999)"),
+    )?;
+    run.emit(
+        "structure.quotient",
+        Obj::new()
+            .s("what", "by station design, in the call, first slice")
+            .i("ms", ms as i64)
+            .u("rss_before_mb", before)
+            .u("rss_added_mb", added)
+            .u("rows", r.rows.len() as u64)
+            .s("message", r.message.as_deref().unwrap_or("")),
+    );
+    run.run(
+        &format!("CALL structure.colors({colour}, store: 'designs', limit: 1)"),
+        &[],
+    )?;
+    let (r, keep_ms, _, keep_added) = measured(
+        run,
+        "CALL structure.quotient(by: 'colors', colors: 'designs', store: 'plant')",
+    )?;
+    let (classes, edge_rows) = (num(&cell(&r, 0, "classes")), num(&cell(&r, 0, "edge_rows")));
+    let (rows, read_ms, read_calls) = all_slices(run, "structure.quotient", "name: 'plant'")?;
+    // The kept colouring, id -> colour.
+    let (col_rows, _, _) = all_slices(run, "structure.read", "name: 'designs'")?;
+    let colour_of: std::collections::HashMap<u64, String> = col_rows
+        .iter()
+        .map(|r| (num(&r[0]) as u64, r[1].to_string()))
+        .collect();
+    // Station classes by colour: members.
+    let mut station_class: std::collections::HashMap<String, (i64, String, String)> =
+        Default::default();
+    let mut station_classes = 0u64;
+    let (mut nodes, mut edges) = (0i64, 0i64);
+    for r in &rows {
+        if r[0] == Value::Text("class".into()) {
+            nodes += num(&r[6]);
+            if r[4] == Value::Bool(true) {
+                station_classes += 1;
+                station_class.insert(
+                    r[5].to_string(),
+                    (num(&r[6]), r[13].to_string(), r[2].to_string()),
+                );
+            }
+        } else {
+            edges += num(&r[7]);
+        }
+    }
+    // Each design: its stations without a deviation share one colour, and
+    // that colour's class has exactly them; no deviating station is in it.
+    let mut designs: std::collections::BTreeMap<u64, (BTreeSet<String>, i64, u64)> =
+        Default::default();
+    for s in run.stations.iter() {
+        let e = designs.entry(s.design).or_default();
+        if s.deviated {
+            e.2 += 1;
+        } else {
+            e.0.insert(colour_of.get(&s.id).cloned().unwrap_or_default());
+            e.1 += 1;
+        }
+    }
+    let deviated_colours: BTreeSet<String> = run
+        .stations
+        .iter()
+        .filter(|s| s.deviated)
+        .filter_map(|s| colour_of.get(&s.id).cloned())
+        .collect();
+    let mut exact = 0u64;
+    let mut counts = Vec::new();
+    for (d, (cols, n, dev)) in &designs {
+        let ok = cols.len() == 1
+            && station_class
+                .get(cols.iter().next().unwrap())
+                .is_some_and(|c| c.0 == *n)
+            && !deviated_colours.contains(cols.iter().next().unwrap());
+        exact += ok as u64;
+        counts.push(format!("[{d},{n},{dev},{ok}]"));
+    }
+    let graph_nodes = run.g.node_count() as i64;
+    let graph_edges = run.g.edge_count() as i64;
+    run.emit(
+        "structure.quotient",
+        Obj::new()
+            .s("what", "by station design, kept")
+            .i("keep_ms", keep_ms as i64)
+            .u("keep_rss_added_mb", keep_added)
+            .i("read_ms", read_ms as i64)
+            .u("read_slices", read_calls)
+            .i("classes", classes)
+            .i("edge_rows", edge_rows)
+            .u("station_classes", station_classes)
+            .u("designs", designs.len() as u64)
+            .u("designs_exact", exact)
+            .raw(
+                "designs_n_deviated_exact",
+                &format!("[{}]", counts.join(",")),
+            )
+            .b("nodes_add_up", nodes == graph_nodes)
+            .b("edges_add_up", edges == graph_edges),
+    );
+    // Its text, against the plain and compact forms.
+    let (lines, text_ms, _) = all_slices(run, "structure.quotient", "name: 'plant', text: true")?;
+    let mut text = String::new();
+    for l in &lines {
+        if let Value::Text(t) = &l[0] {
+            text.push_str(t);
+            text.push('\n');
+        }
+    }
+    let hier = format!("types: {}", shapes::types_arg(shapes::TEMPLATE_TYPES));
+    let (r, plan_ms, _, _) = measured(
+        run,
+        &format!("CALL structure.plan({hier}, quotient: 'plant', limit: 10000)"),
+    )?;
+    let q = (1..r.rows.len())
+        .find(|&i| cell(&r, i, "kind") == Value::Text("quotient".into()))
+        .ok_or("no quotient candidate")?;
+    let (r0, _, _, _) = measured(
+        run,
+        &format!("CALL structure.plan({hier}, quotient: 'plant', lambda: 0, limit: 10000)"),
+    )?;
+    let q0 = (1..r0.rows.len())
+        .find(|&i| cell(&r0, i, "kind") == Value::Text("quotient".into()))
+        .ok_or("no quotient candidate")?;
+    run.emit(
+        "structure.quotient",
+        Obj::new()
+            .s("what", "text against the plain and compact forms")
+            .i("text_ms", text_ms as i64)
+            .u("quotient_lines", lines.len() as u64)
+            .u("quotient_bytes", text.len() as u64)
+            .u("quotient_tokens", tokens(&text) as u64)
+            .i("plain_tokens", num(&cell(&r, 0, "plain_tokens")))
+            .i("compact_tokens", num(&cell(&r, 0, "use_tokens")))
+            .i("dictionary_tokens", num(&cell(&r, 0, "define_tokens")))
+            .i("plan_ms", plan_ms as i64)
+            .b(
+                "chosen_default_lambda",
+                cell(&r, q, "chosen") == Value::Bool(true),
+            )
+            .b(
+                "chosen_lambda_0",
+                cell(&r0, q0, "chosen") == Value::Bool(true),
+            )
+            .s("left_out", &cell(&r, q, "left_out").to_string()),
+    );
+    // Expanding the largest station class and the largest edge row.
+    let (big, big_id) = station_class
+        .values()
+        .max_by_key(|c| c.0)
+        .map(|c| (c.1.clone(), c.2.clone()))
+        .ok_or("no station class")?;
+    let (members, ms, calls) = all_slices(run, "structure.expand", &format!("of: '{big}'"))?;
+    let erow = rows
+        .iter()
+        .find(|r| r[0] == Value::Text("edge".into()) && r[8].to_string() == big_id)
+        .map(|r| (r[13].to_string(), num(&r[7])))
+        .ok_or("no edge row")?;
+    let (got, ems, ecalls) = all_slices(run, "structure.expand", &format!("of: '{}'", erow.0))?;
+    run.emit(
+        "structure.quotient",
+        Obj::new()
+            .s("what", "expand")
+            .u("class_members", members.len() as u64)
+            .i("class_ms", ms as i64)
+            .u("class_slices", calls)
+            .i("edge_row_edges", erow.1)
+            .u("edge_row_expanded", got.len() as u64)
+            .i("edge_row_ms", ems as i64)
+            .u("edge_row_slices", ecalls),
+    );
+    Ok(())
+}
+
+// ------------------------------------------------------------- louvain
+
+/// Normalised mutual information of two labellings of the same items
+/// (1: the same partition, 0: independent): 2 I(a; b) / (H(a) + H(b)).
+fn nmi(a: &[u64], b: &[u64]) -> f64 {
+    use std::collections::HashMap;
+    let n = a.len() as f64;
+    let mut ca: HashMap<u64, f64> = HashMap::new();
+    let mut cb: HashMap<u64, f64> = HashMap::new();
+    let mut cab: HashMap<(u64, u64), f64> = HashMap::new();
+    for (x, y) in a.iter().zip(b) {
+        *ca.entry(*x).or_default() += 1.0;
+        *cb.entry(*y).or_default() += 1.0;
+        *cab.entry((*x, *y)).or_default() += 1.0;
+    }
+    let h = |c: &HashMap<u64, f64>| -> f64 { c.values().map(|v| -(v / n) * (v / n).ln()).sum() };
+    let i: f64 = cab
+        .iter()
+        .map(|((x, y), v)| (v / n) * ((v / n) / ((ca[x] / n) * (cb[y] / n))).ln())
+        .sum();
+    let (ha, hb) = (h(&ca), h(&cb));
+    if ha + hb == 0.0 {
+        1.0
+    } else {
+        2.0 * i / (ha + hb)
+    }
+}
+
+/// The share of items not in the `before` group their `after` group
+/// mostly came from: 0 when nothing moved.
+fn moved(before: &[u64], after: &[u64]) -> f64 {
+    use std::collections::HashMap;
+    let mut overlap: HashMap<(u64, u64), u64> = HashMap::new();
+    for (x, y) in before.iter().zip(after) {
+        *overlap.entry((*y, *x)).or_default() += 1;
+    }
+    let mut best: HashMap<u64, u64> = HashMap::new();
+    for ((y, _), n) in overlap {
+        let b = best.entry(y).or_default();
+        *b = (*b).max(n);
+    }
+    1.0 - best.values().sum::<u64>() as f64 / before.len().max(1) as f64
+}
+
+/// Purity: the share of items whose group's most common truth is theirs.
+fn purity(found: &[u64], truth: &[u64]) -> f64 {
+    use std::collections::HashMap;
+    let mut c: HashMap<(u64, u64), u64> = HashMap::new();
+    for (f, t) in found.iter().zip(truth) {
+        *c.entry((*f, *t)).or_default() += 1;
+    }
+    let mut best: HashMap<u64, u64> = HashMap::new();
+    for ((f, _), n) in c {
+        let b = best.entry(f).or_default();
+        *b = (*b).max(n);
+    }
+    best.values().sum::<u64>() as f64 / found.len().max(1) as f64
+}
+
+/// Each node's line and shop, from the hierarchy edges.
+fn lines_and_shops(run: &mut Run) -> Result<std::collections::HashMap<u64, (u64, u64)>, String> {
+    use std::collections::HashMap;
+    let mut parent: HashMap<u64, u64> = HashMap::new();
+    for t in &shapes::DESIGN_TYPES[..8] {
+        let (r, _) = run.run(&format!("MATCH (a)-[:{t}]->(b) RETURN id(a), id(b)"), &[])?;
+        for row in &r.rows {
+            parent.insert(num(&row[1]) as u64, num(&row[0]) as u64);
+        }
+    }
+    let (lines, _) = run.run("MATCH (l:Line) RETURN id(l)", &[])?;
+    let lines: BTreeSet<u64> = lines.rows.iter().map(|r| num(&r[0]) as u64).collect();
+    let mut out = HashMap::new();
+    for &n in parent.keys() {
+        let mut x = n;
+        let mut line = None;
+        let mut hops = 0;
+        while hops < 32 {
+            if lines.contains(&x) {
+                line = Some(x);
+                break;
+            }
+            match parent.get(&x) {
+                Some(&p) => x = p,
+                None => break,
+            }
+            hops += 1;
+        }
+        if let Some(l) = line {
+            if let Some(&shop) = parent.get(&l) {
+                out.insert(n, (l, shop));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `louvain` against the generated hierarchy (how well lines and shops
+/// are recovered) and against label propagation (`communities`) for time
+/// and for stability: the same graph twice, and after one percent of the
+/// edges are moved to other ends.
+fn louvain(run: &mut Run) -> Result<(), String> {
+    use glider::algo::Adjacency;
+    use glider::graph::{Dir, Tier};
+    let truth = lines_and_shops(run)?;
+    let (r, ms, before, added) = measured(run, "CALL louvain(summary: true)")?;
+    let levels: Vec<String> = r
+        .rows
+        .iter()
+        .map(|row| {
+            format!(
+                "[{},{},{:.6}]",
+                row[0],
+                row[1],
+                row[2].as_f64().unwrap_or(0.0)
+            )
+        })
+        .collect();
+    let (_, first_slice_ms, _, _) = measured(run, "CALL louvain(limit: 9999)")?;
+    let (r_lp, lp_ms, _, lp_added) = measured(run, "CALL communities(top: 1)")?;
+    let parts = |g: &Graph| -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, f64, f64) {
+        let p = g.projection(Dir::Both, None, None, Tier::Auto);
+        let t = Instant::now();
+        let mut lv = glider::algo::louvain(&p, None, 50, 32);
+        let l_ms = t.elapsed().as_secs_f64() * 1e3;
+        let top = lv.levels.len().saturating_sub(1);
+        let n = p.len();
+        let ids: Vec<u64> = (0..n).map(|v| p.id(v)).collect();
+        let louv: Vec<u64> = (0..n).map(|v| lv.community(v, top)).collect();
+        let first: Vec<u64> = (0..n).map(|v| lv.community(v, 0)).collect();
+        let t = Instant::now();
+        let (mut lp, _) = glider::algo::label_propagation(&p, 20);
+        let p_ms = t.elapsed().as_secs_f64() * 1e3;
+        let lpv: Vec<u64> = (0..n).map(|v| lp.get(v)).collect();
+        (ids, louv, first, lpv, l_ms, p_ms)
+    };
+    let (ids, louv, first, lp, api_ms, api_lp_ms) = parts(&run.g);
+    let pick = |labels: &[u64], which: usize| -> (Vec<u64>, Vec<u64>) {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(&(l, s)) = truth.get(id) {
+                a.push(labels[i]);
+                b.push(if which == 0 { l } else { s });
+            }
+        }
+        (a, b)
+    };
+    let score = |labels: &[u64]| -> String {
+        let (a, l) = pick(labels, 0);
+        let (_, s) = pick(labels, 1);
+        let groups: BTreeSet<u64> = labels.iter().copied().collect();
+        format!(
+            "{{\"groups\":{},\"nmi_line\":{:.4},\"nmi_shop\":{:.4},\"purity_line\":{:.4},\"purity_shop\":{:.4},\"nodes_scored\":{}}}",
+            groups.len(),
+            nmi(&a, &l),
+            nmi(&a, &s),
+            purity(&a, &l),
+            purity(&a, &s),
+            a.len()
+        )
+    };
+    let lines: BTreeSet<u64> = truth.values().map(|x| x.0).collect();
+    let shops: BTreeSet<u64> = truth.values().map(|x| x.1).collect();
+    run.emit(
+        "louvain",
+        Obj::new()
+            .i("ms", ms as i64)
+            .i("first_slice_ms", first_slice_ms as i64)
+            .u("rss_before_mb", before)
+            .u("rss_added_mb", added)
+            .i("api_ms", api_ms as i64)
+            .i("communities_ms", lp_ms as i64)
+            .u("communities_rss_added_mb", lp_added)
+            .i("communities_api_ms", api_lp_ms as i64)
+            .s("communities_message", r_lp.message.as_deref().unwrap_or(""))
+            .raw("levels", &format!("[{}]", levels.join(",")))
+            .u("lines", lines.len() as u64)
+            .u("shops", shops.len() as u64)
+            .raw("louvain_top", &score(&louv))
+            .raw("louvain_level1", &score(&first))
+            .raw("label_propagation", &score(&lp)),
+    );
+    // Stability: the same graph again, then one percent of the edges moved.
+    let (_, louv2, _, lp2, _, _) = parts(&run.g);
+    let edges = run.g.edge_ids();
+    let k = (edges.len() / 100).max(1);
+    let n_ids = run.g.node_ids();
+    let mut z = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        z ^= z << 13;
+        z ^= z >> 7;
+        z ^= z << 17;
+        z
+    };
+    run.g.begin().map_err(|e| e.to_string())?;
+    for _ in 0..k {
+        let e = edges[(next() % edges.len() as u64) as usize];
+        let _ = run.g.delete_edge(e);
+        let a = n_ids[(next() % n_ids.len() as u64) as usize];
+        let b = n_ids[(next() % n_ids.len() as u64) as usize];
+        run.g
+            .add_edge(a, b, "REWIRED", vec![])
+            .map_err(|e| e.to_string())?;
+    }
+    let (ids3, louv3, _, lp3, _, _) = parts(&run.g);
+    run.g.rollback().map_err(|e| e.to_string())?;
+    // compare over the nodes both runs saw (all of them: no node changed)
+    assert_eq!(ids3, ids);
+    run.emit(
+        "louvain.stability",
+        Obj::new()
+            .u("edges_moved", k as u64)
+            .raw(
+                "same_graph",
+                &format!(
+                    "{{\"louvain_moved\":{:.4},\"label_propagation_moved\":{:.4}}}",
+                    moved(&louv, &louv2),
+                    moved(&lp, &lp2)
+                ),
+            )
+            .raw(
+                "one_percent_moved",
+                &format!(
+                    "{{\"louvain_nmi\":{:.4},\"louvain_moved\":{:.4},\"label_propagation_nmi\":{:.4},\"label_propagation_moved\":{:.4}}}",
+                    nmi(&louv, &louv3),
+                    moved(&louv, &louv3),
+                    nmi(&lp, &lp3),
+                    moved(&lp, &lp3)
+                ),
+            ),
+    );
+    Ok(())
+}
+
+// --------------------------------------------------------- ppr, steiner
+
+/// `ppr` from a few stations and `steiner` over stations of different
+/// lines and the tools they use: times and sizes.
+fn relate(run: &mut Run) -> Result<(), String> {
+    let picks: Vec<u64> = {
+        let st: Vec<u64> = run.stations.iter().map(|s| s.id).collect();
+        let step = (st.len() / 7).max(1);
+        st.iter().step_by(step).take(7).copied().collect()
+    };
+    let list = |v: &[u64]| {
+        v.iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for (what, args) in [
+        ("3 stations", format!("seeds: [{}]", list(&picks[..3]))),
+        (
+            "3 stations, weighted",
+            format!(
+                "seeds: [[{}, 3], [{}, 1], [{}, 1]]",
+                picks[0], picks[1], picks[2]
+            ),
+        ),
+        (
+            "1 station, depth 6",
+            format!("seeds: [{}], depth: 6", picks[0]),
+        ),
+    ] {
+        let (r, ms, _, added) = measured(run, &format!("CALL ppr({args}, limit: 100)"))?;
+        run.emit(
+            "ppr",
+            Obj::new()
+                .s("what", what)
+                .i("ms", ms as i64)
+                .u("rss_added_mb", added)
+                .u("rows", r.rows.len() as u64)
+                .s("message", r.message.as_deref().unwrap_or("")),
+        );
+    }
+    let tool = {
+        let (r, _) = run.run("MATCH (t:Tool) RETURN id(t) LIMIT 2", &[])?;
+        r.rows.iter().map(|x| num(&x[0]) as u64).collect::<Vec<_>>()
+    };
+    let mut seven = picks.clone();
+    seven.extend(&tool);
+    for (what, nodes) in [
+        ("2 stations", picks[..2].to_vec()),
+        ("7 stations and 2 tools", seven),
+    ] {
+        let (r, ms, _, added) = measured(
+            run,
+            &format!("CALL steiner(nodes: [{}], limit: 9999)", list(&nodes)),
+        )?;
+        let count = |k: &str| {
+            r.rows
+                .iter()
+                .filter(|x| x[0] == Value::Text(k.into()))
+                .count() as u64
+        };
+        run.emit(
+            "steiner",
+            Obj::new()
+                .s("what", what)
+                .i("ms", ms as i64)
+                .u("rss_added_mb", added)
+                .u("tree_nodes", count("node"))
+                .u("tree_edges", count("edge"))
+                .u("unreached", count("unreached"))
+                .s("message", r.message.as_deref().unwrap_or("")),
+        );
+    }
+    Ok(())
 }

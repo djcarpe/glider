@@ -1090,3 +1090,96 @@ and temporal questions; and an update after a change at a hub.
   larger sizes, and the stand-in is itself weaker than text search. That
   question is to be settled with real text embeddings by the
   application's benchmark.
+
+## Quotient, communities, PPR and Steiner trees (G9)
+
+`mfg-bench --only quotient,louvain,relate`, memory tier, seed 1, one run
+each on a shared and loaded machine (timings are indications, not
+comparisons). At 1M nodes the run needs `TMPDIR` on a disk with room: a
+memory graph's sorts spill to the system temporary directory.
+
+**The quotient by station design** (`by: "colors"`, the design colouring:
+`types:` the hierarchy and catalogue, `dir: "out"`, `labels: ["Station"]`,
+depth 4; kept as `designs`, then `quotient(colors: "designs", store:)`):
+
+| nodes | classes | edge rows | station classes | designs recovered exactly | members / edges add up | in the call | keep | read kept | text tokens | plain tokens | compact tokens |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 10,055 | 47 | 87 | 34 | 6 of 6 | yes / yes | 82 ms | 48 ms | 0 ms | 3,495 | 950,841 | 218,539 |
+| 103,004 | 162 | 317 | 149 | 17 of 17 | yes / yes | 0.83 s | 0.61 s | 0 ms | 11,921 | 10,395,457 | 2,042,312 |
+| 1,023,660 | 377 | 747 | 364 | 24 of 24 | yes / yes | 9.7 s | 6.4 s | 3 ms | 26,540 | 103,283,695 | 18,305,853 |
+
+"Recovered exactly": for every design, its stations without a deviation
+all have one colour, the class of that colour has exactly that many
+members (the truth's count), and no deviating station is in it; the
+deviating stations (3,600 of 28,795 at 1M) are in classes of their own,
+which is why there are more station classes than designs. The quotient's
+text is 0.03% of the plain text at 1M and 0.15% of the compact one: the
+picture "24 designs and these deviations, and how many of everything
+hangs off each", never the graph. `plan(quotient: "plant")` (80 s at 1M,
+most of it the plan itself) does not choose it at the default lambda, and
+does at `lambda: 0`; it leaves out 1,023,660 nodes, 5,203,619 property
+values and 2,435,930 edges, stated only as counts. Expanding the largest
+station class (6,720 members) takes 89 ms and its `HAS_SIDE` edge row
+(13,440 edges, two slices) 136 ms at 1M, reading the Station nodes only.
+
+**`louvain` against the hierarchy** (the whole graph, undirected):
+
+| nodes | levels (communities, modularity) | top: groups, NMI with lines / shops, purity lines / shops | level 1: groups, NMI, purity | `CALL louvain` | `CALL communities` |
+|---|---|---|---|---|---|
+| 10,055 | 2,994 0.380; 745 0.628; 144 0.721; 124 0.723 | 124, 0.48 / 0.38, 0.50 / 0.57 | 2,994, 0.60 / 0.46, 0.991 / 0.993 | 14 ms | 9 ms |
+| 103,004 | 37,110 0.277; 5,433 0.597; 891 0.720; 402 0.739 | 402, 0.31 / 0.25, 0.16 / 0.18 | 37,110, 0.70 / 0.61, 1.000 / 1.000 | 0.49 s | 0.12 s |
+| 1,023,660 | 363,507 0.283; 70,163 0.563; 20,519 0.679; 3,792 0.715; 3,386 0.715 | 3,386, 0.30 / 0.24, 0.14 / 0.14 | 363,507, 0.76 / 0.70, 0.999 / 0.999 | 27.6 s (5.5 s outside a statement) | 9.4 s (2.1 s) |
+
+Scored over the nodes under a line (stations and below, 977,432 at 1M):
+NMI is the normalised mutual information of the communities and the
+lines (1 the same partition, 0 independent); purity the share of nodes
+whose community's most common line is theirs. What the numbers say: the
+first level's communities lie inside lines almost without exception
+(purity 0.999) but are far smaller (a station's work elements and their
+instructions); the top level joins pieces of different lines and shops,
+because the catalogue edges (tools, parts and instructions shared by
+every station of a design) tie stations of one design together across
+lines more strongly than the hierarchy ties a line, so its communities
+are closer to "designs" than to lines (purity 0.14). Modularity rises
+from 0.28 to 0.72. Label propagation finds 1 or 2 communities on this
+graph: everything collapses through the shared catalogue, so it recovers
+nothing (NMI 0.00). `CALL louvain` costs 4 to 5 times the algorithm alone
+at 1M because the call holds its state inside the memory budget and
+spills; `communities` pays the same.
+
+**Stability.** The same graph twice: nothing moves, for either. After 1%
+of the edges are moved to random ends (24,359 at 1M, in a transaction
+rolled back after): louvain's top level has NMI 0.79 / 0.63 / 0.55 with
+the partition before (10k / 100k / 1M), and 27% / 33% / 38% of the nodes
+are outside the community their new community mostly came from. So a
+small change moves a third of the partition: louvain is deterministic, not
+stable, as `docs/DERIVED.md` says. (Label propagation's 1-2 communities
+barely move, NMI 0.00.)
+
+**`ppr` and `steiner`.** `ppr` from 3 stations (585 nodes reached at
+10k), weighted, or 1 station at depth 6 (3,248 reached): 0 to 2 ms at
+every size, the local push touching only what it reaches. `steiner`
+between 2 stations: 16 ms / 0.20 s / 4.5 s (a tree of 4 to 6 edges); 7
+stations of different lines and 2 tools: 12 ms / 0.25 s / 6.4 s (29 to
+32 edges, none unreached). Mehlhorn's construction grows its regions over
+the whole component and reads every edge once for the joins, so it is a
+whole-graph computation: linear in the graph, not in the tree.
+
+**No cost without a budget** (`LOUVAIN=1 AA=1 taskset -c 5 algobench 50000
+300000 15`: `algo::louvain` with no budget set, so its counting compiles
+away, against `bare_louvain`, the same algorithm with no count at all,
+interleaved run by run, fastest of 15, five rounds in a row; control: the
+bare copy against itself):
+
+| round | engine against bare | control |
+|---|---|---|
+| 1 | -3.7% | -1.5% |
+| 2 | -4.1% | -22.7% |
+| 3 | +3.3% | -6.5% |
+| 4 | -10.2% | +1.4% |
+| 5 | -3.4% | +0.8% |
+
+The control was flat (within 1.5%) in rounds 1, 4 and 5, and there the
+engine was 3.4 to 10.2% faster than the copy: no cost of counting shows.
+(Before, without `identity:`, level 0 still read rank arrays the copy did
+not; it now takes positions as ranks.)

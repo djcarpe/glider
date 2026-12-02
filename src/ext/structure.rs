@@ -78,6 +78,7 @@
 pub(crate) mod notation;
 mod paths;
 mod plan;
+mod quotient;
 mod templates;
 pub(crate) use templates::exact;
 
@@ -137,8 +138,8 @@ const PROCEDURES: &[Spec] = &[
     },
     Spec {
         name: "drop",
-        args: "(name, dictionary)",
-        doc: "Forget a kept colouring (name:) or a kept dictionary (dictionary:)",
+        args: "(name, dictionary, quotient)",
+        doc: "Forget a kept colouring (name:), a kept dictionary (dictionary:) or a kept quotient (quotient:)",
     },
     Spec {
         name: "templates",
@@ -147,8 +148,8 @@ const PROCEDURES: &[Spec] = &[
     },
     Spec {
         name: "expand",
-        args: "(of, root, dictionary, fresh, types, dir, labels, min_nodes, min_count, max_nodes, identity, after, limit)",
-        doc: "Exactly the nodes, edges and values of a template's instance (of: template id, root: its root) or of a chain's interior (of: 'chain:<id>'), rebuilt from the definition",
+        args: "(of, root, dictionary, fresh, types, dir, labels, min_nodes, min_count, max_nodes, identity, by, key, colors, depth, max_depth, props, after, limit)",
+        doc: "Exactly the nodes, edges and values of a template's instance (of: template id, root: its root), of a chain's interior (of: 'chain:<id>'), or what a quotient's row stands for (of: its handle: the members of a class, the edges of an edge row), from the graph",
     },
     Spec {
         name: "paths",
@@ -159,6 +160,16 @@ const PROCEDURES: &[Spec] = &[
         name: "plan",
         args: "(types, dir, labels, nodes, min_nodes, min_count, max_nodes, identity, by, lambda, store, dictionary, fresh, text, after, limit)",
         doc: "Which templates and chain patterns make the text of the graph (or of nodes:) shorter, measured by writing it both ways; store: keeps the chosen dictionary, dictionary: uses a kept one",
+    },
+    Spec {
+        name: "quotient",
+        args: "(by, key, labels, colors, depth, max_depth, types, dir, props, store, name, fresh, text, after, limit)",
+        doc: "The graph of classes, a summary that says it is one: a row per class (labels, members, values shared and differing) and per class, edge type and class (edges), each counting what it leaves out, with a handle expand gives back exactly; store: keeps it, name: reads a kept one",
+    },
+    Spec {
+        name: "quotients",
+        args: "()",
+        doc: "The kept quotients: name, revision, fresh, classes, edge_rows, nodes, edges, code, args, kept",
     },
     Spec {
         name: "dictionaries",
@@ -268,10 +279,13 @@ impl Extension for Structure {
             "classes" => classes(g, a),
             "read" => read(g, a),
             "stored" => stored(g),
-            "drop" => match store_name(a, "dictionary")? {
-                Some(d) => plan::drop_dictionary(g, &d),
-                None => drop_colouring(g, a),
+            "drop" => match (store_name(a, "dictionary")?, store_name(a, "quotient")?) {
+                (Some(d), _) => plan::drop_dictionary(g, &d),
+                (None, Some(q)) => quotient::drop_quotient(g, &q),
+                (None, None) => drop_colouring(g, a),
             },
+            "quotient" => quotient::quotient(g, a),
+            "quotients" => quotient::listing(g),
             "templates" => templates::templates(g, a),
             "expand" => expand(g, a),
             "paths" => paths::paths(g, a),
@@ -338,10 +352,11 @@ impl Extension for Structure {
                     Some(b'n') => k.len() > 9 && v.len() == 16,
                     Some(b'm') => Meta::decode(&v).is_some(),
                     Some(b'w') => k == CHAIN && v.len() == 16,
+                    Some(b'q' | b'r' | b'u') => quotient::sound(&k, &v),
                     _ => plan::sound(&k, &v),
                 };
                 if !sound {
-                    probe.found("bad_record", hex(&k), "a kept colouring's or dictionary's record that does not decode; drop it and compute it again");
+                    probe.found("bad_record", hex(&k), "a kept colouring's, dictionary's or quotient's record that does not decode; drop it and compute it again");
                 }
                 after = Some(k);
             }
@@ -636,12 +651,14 @@ const SLICED: &[&str] = &[
     "paths",
     "plan",
     "expand",
+    "quotient",
 ];
 
 /// A kept record a call reads.
 enum Record {
     Colouring(String),
     Dictionary(String),
+    Quotient(String),
 }
 
 impl Record {
@@ -649,6 +666,7 @@ impl Record {
         match self {
             Record::Colouring(name) => stale_colouring(name, revision),
             Record::Dictionary(name) => plan::stale_dictionary(name, revision),
+            Record::Quotient(name) => quotient::stale_quotient(name, revision),
         }
     }
 
@@ -656,6 +674,7 @@ impl Record {
         let (what, name, how) = match self {
             Record::Colouring(n) => ("colouring", n, "CALL structure.colors(store: '"),
             Record::Dictionary(n) => ("dictionary", n, "CALL structure.plan(store: '"),
+            Record::Quotient(n) => ("quotient", n, "CALL structure.quotient(store: '"),
         };
         format!(
             "the {what} kept as '{name}' was kept by an earlier version that does not record what it holds, so it is answered only whole, and this answer does not fit in one slice; keep it again with {how}{name}', ...), then read it in slices"
@@ -666,6 +685,7 @@ impl Record {
         let (what, name) = match self {
             Record::Colouring(n) => ("colouring", n),
             Record::Dictionary(n) => ("dictionary", n),
+            Record::Quotient(n) => ("quotient", n),
         };
         format!(
             "the {what} kept as '{name}' was kept again or dropped since this answer's first slice, so the next slice would come from another keeping; ask again from the start without after:"
@@ -709,7 +729,12 @@ fn record_of(procedure: &str, a: &Args) -> Result<Option<Record>> {
         {
             store_name(a, "colors")?.map(Record::Colouring)
         }
+        "expand" if a.str("of").is_some_and(|o| o.starts_with("q.")) => a
+            .str("of")
+            .and_then(|o| quotient::handle_name(&o))
+            .map(Record::Quotient),
         "templates" | "plan" | "expand" => store_name(a, "dictionary")?.map(Record::Dictionary),
+        "quotient" => store_name(a, "name")?.map(Record::Quotient),
         _ => None,
     })
 }
@@ -743,6 +768,19 @@ fn keeping_of(g: &Graph, r: &Record) -> Option<Keeping> {
         Record::Dictionary(name) => {
             let (raw, at) = plan::raw_meta(g, name)?;
             ("dictionary", name, raw, at, true)
+        }
+        // A quotient's record holds a digest of every row it keeps; its
+        // freshness also asks whether the colouring it was classed by is
+        // the keeping it was classed by.
+        Record::Quotient(name) => {
+            let (raw, at, fresh) = quotient::raw_meta(g, name)?;
+            return Some(Keeping {
+                kept: slices::keeping("quotient", name, &raw),
+                identifiable: true,
+                at,
+                revision: shown_at(g, at),
+                fresh,
+            });
         }
     };
     Some(Keeping {
@@ -913,9 +951,77 @@ fn count(
     Ok((all, some))
 }
 
+/// A node's colour at depth 0: its label names (sorted, distinct) and, for
+/// each key of `props` (sorted by name, with its interned id in
+/// `prop_ids`), the key and its value in the canonical encoding, or a mark
+/// for absent. None for a node that does not exist. `buf` and `names` are
+/// scratch reused between calls. Shared with `embed.wl`, whose colours are
+/// these.
+pub(crate) fn colour0<'g>(
+    g: &'g Graph,
+    id: u64,
+    props: &[String],
+    prop_ids: &[Option<u32>],
+    buf: &mut Vec<u8>,
+    names: &mut Vec<&'g str>,
+) -> Option<u128> {
+    let node = g.node_shared(id)?;
+    Some(colour0_of(g, &node, props, prop_ids, buf, names))
+}
+
+fn colour0_of<'g>(
+    g: &'g Graph,
+    node: &crate::graph::NodeRef,
+    props: &[String],
+    prop_ids: &[Option<u32>],
+    buf: &mut Vec<u8>,
+    names: &mut Vec<&'g str>,
+) -> u128 {
+    names.clear();
+    names.extend(node.labels().iter().map(|&l| g.strings.name(l)));
+    names.sort_unstable();
+    names.dedup();
+    buf.clear();
+    buf.push(b'0');
+    buf.extend_from_slice(&(names.len() as u32).to_be_bytes());
+    for l in names.iter() {
+        put_str(buf, l);
+    }
+    for (name, key) in props.iter().zip(prop_ids) {
+        put_str(buf, name);
+        let v = key.and_then(|k| node.prop(k));
+        canonical(buf, v.as_ref());
+    }
+    sip128(buf)
+}
+
+/// One followed edge's term in the sum that refines a colour: its
+/// direction's tag (from [`sides`]), the hash of its type's name (from
+/// [`followed_types`]) and the colour at the other end.
+#[inline]
+pub(crate) fn edge_term(tag: u8, type_hash: u128, other: u128) -> u128 {
+    let mut elem = [0u8; 33];
+    elem[0] = tag;
+    elem[1..17].copy_from_slice(&type_hash.to_be_bytes());
+    elem[17..].copy_from_slice(&other.to_be_bytes());
+    sip128(&elem)
+}
+
+/// The colour one depth on: the node's colour, its number of followed
+/// edges and the sum (modulo 2^128) of their [`edge_term`]s.
+#[inline]
+pub(crate) fn refine(own: u128, edges: u64, sum: u128) -> u128 {
+    let mut node = [0u8; 41];
+    node[0] = b'r';
+    node[1..17].copy_from_slice(&own.to_be_bytes());
+    node[17..25].copy_from_slice(&edges.to_be_bytes());
+    node[25..].copy_from_slice(&sum.to_be_bytes());
+    sip128(&node)
+}
+
 /// The hash of a type's name, for each interned string that is a type the
 /// colouring follows; None for the rest.
-fn followed_types(g: &Graph, types: &[String]) -> Vec<Option<u128>> {
+pub(crate) fn followed_types(g: &Graph, types: &[String]) -> Vec<Option<u128>> {
     (0..g.strings.len() as u32)
         .map(|t| {
             let name = g.strings.name(t);
@@ -930,7 +1036,7 @@ fn followed_types(g: &Graph, types: &[String]) -> Vec<Option<u128>> {
         .collect()
 }
 
-fn sides(dir: Dir) -> &'static [(u8, Dir)] {
+pub(crate) fn sides(dir: Dir) -> &'static [(u8, Dir)] {
     match dir {
         Dir::Out => &[(b'>', Dir::Out)],
         Dir::In => &[(b'<', Dir::In)],
@@ -966,23 +1072,9 @@ fn compute(g: &Graph, ca: &ColorArgs) -> Result<Colouring> {
         let Some(node) = g.node_shared(id) else {
             return true;
         };
-        names.clear();
-        names.extend(node.labels().iter().map(|&l| g.strings.name(l)));
-        names.sort_unstable();
-        names.dedup();
-        buf.clear();
-        buf.push(b'0');
-        buf.extend_from_slice(&(names.len() as u32).to_be_bytes());
-        for l in &names {
-            put_str(&mut buf, l);
-        }
-        for (name, key) in ca.props.iter().zip(&prop_ids) {
-            put_str(&mut buf, name);
-            let v = key.and_then(|k| node.prop(k));
-            canonical(&mut buf, v.as_ref());
-        }
+        let c0 = colour0_of(g, &node, &ca.props, &prop_ids, &mut buf, &mut names);
         ids.set(len, id);
-        cur.set(len, split(sip128(&buf)));
+        cur.set(len, split(c0));
         let picked = ca.labels.is_empty() || node.labels().iter().any(|l| label_ids.contains(l));
         sel.set(len, picked);
         len += 1;
@@ -996,8 +1088,6 @@ fn compute(g: &Graph, ca: &ColorArgs) -> Result<Colouring> {
     let mut counts = vec![count(g, len, &mut cur, &mut sel)?];
     let mut depth = 0u32;
     let mut stable = None;
-    let mut elem = [0u8; 33];
-    let mut node = [0u8; 41];
     loop {
         match ca.depth {
             Depth::Fixed(d) if depth >= d => break,
@@ -1021,21 +1111,14 @@ fn compute(g: &Graph, ca: &ColorArgs) -> Result<Colouring> {
                     let Some(p) = index_of(&mut ids, len, a.other) else {
                         return true;
                     };
-                    elem[0] = tag;
-                    elem[1..17].copy_from_slice(&th.to_be_bytes());
-                    elem[17..].copy_from_slice(&colour_bytes(cur.get(p)));
-                    sum = sum.wrapping_add(sip128(&elem));
+                    sum = sum.wrapping_add(edge_term(tag, *th, join(cur.get(p))));
                     edges += 1;
                     true
                 });
             }
             tally.flush();
             step(1)?;
-            node[0] = b'r';
-            node[1..17].copy_from_slice(&colour_bytes(cur.get(v)));
-            node[17..25].copy_from_slice(&edges.to_be_bytes());
-            node[25..].copy_from_slice(&sum.to_be_bytes());
-            next.set(v, split(sip128(&node)));
+            next.set(v, split(refine(join(cur.get(v)), edges, sum)));
         }
         let c = count(g, len, &mut next, &mut sel)?;
         let unchanged = c.0 == counts[counts.len() - 1].0;
@@ -1656,8 +1739,14 @@ fn drop_colouring(g: &mut Graph, a: &Args) -> Result<QueryResult> {
 
 fn expand(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let of = a.str("of").ok_or_else(|| {
-        Error::Msg("expand needs of: a template id (with root:) or 'chain:<id>'".into())
+        Error::Msg(
+            "expand needs of: a template id (with root:), 'chain:<id>' or a quotient's handle"
+                .into(),
+        )
     })?;
+    if of.starts_with("q.") || of.starts_with("q-") {
+        return quotient::expand(g, a, &of);
+    }
     if let Some(head) = of.strip_prefix("chain:") {
         let head: u64 = head.trim().trim_start_matches('n').parse().map_err(|_| {
             Error::Msg(format!(
