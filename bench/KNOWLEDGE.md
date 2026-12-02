@@ -692,6 +692,148 @@ uniquely), decoded with the decoder written from the documented notation
 (1,023,660 nodes and 2,435,930 edges; the 1M check is run on demand with
 `GLIDER_NOTATION_SIZES=n1000000-s1`, 267 s).
 
+## Context: scope, weighted and vector seeds, identity (G15)
+
+`mfg-bench --only context` (label `g15-context`), memory and file tier at
+10k and 100k, memory at 1M; every recall below is identical on both tiers.
+The measure tags every node with `_plant` (its plant's code down the
+hierarchy and, for a work order, through its line; `all` for the shared
+catalogue), a key that is never shown or indexed, so today's call reads the
+graph it read in the baseline (and its numbers are the baseline's). A
+**supplied text space** `text` holds one vector per `WorkInstruction`:
+TF-IDF over the words of its title and text, hashed into 128 dimensions
+with a sign, cosine; a lexical stand-in, computed by the harness, for the
+vectors a text model would supply (no model runs here, and a real one may
+do better or worse). Modes: `seeds` (the question's anchors) and `query`
+(its words), as today; `+ scope` (`scope_key: "_plant", scope_values:
+[the anchors' plant, "all"]`, plant P01 for an anchor in the catalogue);
+`+ vector` (`vector_space: "text"`, `vector_of:` an instruction anchor,
+otherwise `vector:` the words' vector, 5 nearest); `+ both`. Recall is
+expected ids among the cards; in brackets, under a scope, recall of the
+expected ids the scope lets be seen (an aggregate's stations of one design
+lie in every plant). 40 questions, 8 of each kind.
+
+All kinds:
+
+| dataset | budget | seeds | + scope | + vector | + both | query | + scope | + vector | + both |
+|---|---|---|---|---|---|---|---|---|---|
+| n10000-s1 | 250 | 0.10 | 0.10 (0.12) | 0.17 | 0.17 (0.19) | 0.04 | 0.05 (0.07) | 0.04 | 0.05 (0.07) |
+| n10000-s1 | 1000 | 0.21 | 0.21 (0.23) | 0.38 | 0.38 (0.41) | 0.28 | 0.31 (0.33) | 0.32 | 0.35 (0.37) |
+| n10000-s1 | 4000 | 0.24 | 0.35 (0.39) | 0.40 | 0.47 (0.52) | 0.37 | 0.43 (0.46) | 0.39 | 0.44 (0.47) |
+| n100000-s1 | 250 | 0.15 | 0.15 (0.19) | 0.21 | 0.21 (0.26) | 0.04 | 0.04 (0.07) | 0.03 | 0.04 (0.07) |
+| n100000-s1 | 1000 | 0.21 | 0.21 (0.26) | 0.35 | 0.36 (0.42) | 0.28 | 0.27 (0.32) | 0.29 | 0.29 (0.34) |
+| n100000-s1 | 4000 | 0.22 | 0.22 (0.30) | 0.35 | 0.36 (0.45) | 0.31 | 0.31 (0.36) | 0.33 | 0.34 (0.39) |
+| n1000000-s1 | 250 | 0.12 | 0.12 (0.17) | 0.14 | 0.15 (0.20) | 0.01 | 0.02 (0.04) | 0.01 | 0.02 (0.04) |
+| n1000000-s1 | 1000 | 0.20 | 0.20 (0.26) | 0.25 | 0.33 (0.42) | 0.19 | 0.24 (0.30) | 0.20 | 0.27 (0.34) |
+| n1000000-s1 | 4000 | 0.20 | 0.21 (0.29) | 0.25 | 0.33 (0.43) | 0.19 | 0.29 (0.37) | 0.20 | 0.32 (0.40) |
+
+Similarity ("which instructions are about the same thing as this one"):
+
+| dataset | budget | seeds | + scope | + vector | + both | query | + scope | + vector | + both |
+|---|---|---|---|---|---|---|---|---|---|
+| n10000-s1 | 250 | 0.00 | 0.00 (0.00) | 0.31 | 0.31 (0.31) | 0.20 | 0.22 (0.22) | 0.20 | 0.22 (0.22) |
+| n10000-s1 | 1000 | 0.04 | 0.04 (0.04) | 0.90 | 0.90 (0.90) | 0.38 | 0.40 (0.40) | 0.60 | 0.60 (0.60) |
+| n10000-s1 | 4000 | 0.17 | 0.33 (0.33) | 0.94 | 0.94 (0.94) | 0.56 | 0.62 (0.62) | 0.64 | 0.68 (0.68) |
+| n100000-s1 | 250 | 0.00 | 0.00 (0.00) | 0.31 | 0.31 (0.31) | 0.21 | 0.21 (0.21) | 0.15 | 0.21 (0.21) |
+| n100000-s1 | 1000 | 0.05 | 0.05 (0.05) | 0.76 | 0.79 (0.79) | 0.39 | 0.33 (0.33) | 0.47 | 0.45 (0.45) |
+| n100000-s1 | 4000 | 0.10 | 0.10 (0.10) | 0.76 | 0.79 (0.79) | 0.44 | 0.33 (0.33) | 0.52 | 0.45 (0.45) |
+| n1000000-s1 | 250 | 0.00 | 0.00 (0.00) | 0.08 | 0.12 (0.12) | 0.04 | 0.10 (0.10) | 0.04 | 0.10 (0.10) |
+| n1000000-s1 | 1000 | 0.00 | 0.00 (0.00) | 0.23 | 0.65 (0.65) | 0.07 | 0.18 (0.18) | 0.15 | 0.32 (0.32) |
+| n1000000-s1 | 4000 | 0.00 | 0.07 (0.07) | 0.23 | 0.65 (0.65) | 0.07 | 0.18 (0.18) | 0.15 | 0.32 (0.32) |
+
+Lookup (a station's tools, four hops down):
+
+| dataset | budget | seeds | + scope | + vector | + both | query | + scope | + vector | + both |
+|---|---|---|---|---|---|---|---|---|---|
+| n10000-s1 | 250 | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) |
+| n10000-s1 | 1000 | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.00 | 0.12 (0.12) | 0.00 | 0.12 (0.12) |
+| n10000-s1 | 4000 | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.27 | 0.38 (0.38) | 0.27 | 0.38 (0.38) |
+| n100000-s1 | 250 | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) |
+| n100000-s1 | 1000 | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) |
+| n100000-s1 | 4000 | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.11 | 0.21 (0.21) | 0.11 | 0.21 (0.21) |
+| n1000000-s1 | 250 | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) |
+| n1000000-s1 | 1000 | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.00 | 0.01 (0.01) | 0.00 | 0.01 (0.01) |
+| n1000000-s1 | 4000 | 0.00 | 0.00 (0.00) | 0.00 | 0.00 (0.00) | 0.00 | 0.28 (0.28) | 0.00 | 0.28 (0.28) |
+
+Temporal as today in every mode (the scope lifts the words' 0.88 to 1.00 at
+1M); multihop 0 everywhere except
+0.38 / 0.12 with a scope at 10k and 4,000 tokens; aggregate as today
+(0.00-0.04), the scope's bracket showing that most of the answer is in
+other plants.
+
+What the numbers say:
+
+- **Vector seeds help where the question is about likeness**: similarity
+  from the anchor goes from 0.04 / 0.05 / 0.00 (10k / 100k / 1M at 1,000
+  tokens) to 0.90 / 0.76 / 0.23, and from the words 0.38 / 0.39 / 0.07 to
+  0.60 / 0.47 / 0.15. They do nothing for lookup, multihop, aggregate and
+  temporal questions, whose answers are reached by structure, not by
+  likeness of text (and whose words rarely carry an instruction's
+  vocabulary).
+- **A scope helps where other plants fill the budget**: at 1M,
+  similarity from the anchor with vector seeds goes from 0.23 to 0.65 with
+  the scope (the nearest local instructions of other plants no longer take
+  the places among the nearest), lookup from the words at 4,000 tokens from
+  0.00 to 0.28, all kinds from the words 0.19 to 0.29. Where today's answer
+  already sat inside one plant it changes nothing (seeds at 250-1,000
+  tokens). It is not always better: from the words at 100k, similarity
+  falls from 0.39 to 0.33, since the search's statistics are now those of
+  one plant and the catalogue, and it ranks other instructions first.
+- **Both** give the best "all kinds" numbers at 1M (0.33 from the anchors,
+  0.32 from the words at 4,000 tokens, against 0.20 and 0.19 today), and
+  the multihop and aggregate gaps stay where they were: they are the
+  compact form's and structure's to close (G16).
+
+Cost of a call, ms p50 over the 40 questions (one run, pinned to one core
+of a machine loaded at 15-30; indicative):
+
+| dataset | budget | seeds | + scope | + vector | + both | query | + scope | + vector | + both |
+|---|---|---|---|---|---|---|---|---|---|
+| n10000-s1 | 250 | 0.8 | 3.9 | 1.5 | 3.4 | 3.1 | 13.7 | 3.2 | 15.5 |
+| n10000-s1 | 1000 | 1.7 | 4.1 | 2.2 | 4.2 | 5.2 | 17.5 | 5.5 | 18.6 |
+| n10000-s1 | 4000 | 3.3 | 6.4 | 3.7 | 10.8 | 8.1 | 17.6 | 9.9 | 18.2 |
+| n100000-s1 | 250 | 1.1 | 41.2 | 3.9 | 16.4 | 27.1 | 374.6 | 29.4 | 345.9 |
+| n100000-s1 | 1000 | 2.7 | 17.2 | 4.6 | 43.6 | 49.7 | 166.6 | 33.3 | 276.9 |
+| n100000-s1 | 4000 | 5.7 | 32.9 | 45.4 | 85.2 | 50.4 | 300.4 | 52.0 | 460.2 |
+| n1000000-s1 | 250 | 0.6 | 47.6 | 0.7 | 110.0 | 50.1 | 777.1 | 77.8 | 892.3 |
+| n1000000-s1 | 1000 | 0.9 | 50.3 | 1.2 | 89.6 | 48.2 | 930.7 | 155.5 | 1266.2 |
+| n1000000-s1 | 4000 | 2.0 | 180.6 | 2.2 | 252.7 | 49.8 | 1137.8 | 83.5 | 1224.5 |
+
+A scope costs a node read per adjacency entry the walk looks at, and a hub
+whose neighbours are mostly hidden is read until `max_fanout` visible ones
+are found or its list ends (a catalogue tool at 1M). With the text index it
+costs a pass over the scope's nodes for the statistics (every node, since
+this scope is by value only: 0.8-1.1 s at 1M, 0.2-0.4 s at 100k, against
+50 ms). A scope that names labels reads only their members; keeping the
+statistics of a scope between calls is not built. Vector seeds cost the
+exact scan of the space (454,546 vectors of 128 dimensions at 1M: 0.1-0.3 s
+for a question that searches).
+
+**Today's call, base against head** (`ctx-cost`: the same binary built
+from the branch point and from this slice; every question, both forms,
+three budgets, a sweep of 240 calls, five or seven sweeps a process, the
+builds alternated base, head, head, base; pinned with `taskset -c 6`;
+minimum sweep in ms). Every run of both builds gave the same digest of all
+answers. The machine was loaded at 12-30, and the control (base against
+itself in adjacent runs) moved up to 40%, so no difference below that is
+claimed:
+
+| dataset | form | base, min of each run | head, min of each run |
+|---|---|---|---|
+| 10k | both | 1219, 871, 1110, 1021, 1856, 1108 | 897, 1150, 991, 2325, 1051, 880 |
+| 100k | both (first head build) | 2520, 2442, 2372, 2022, 1842, 1824 | 3317, 2494, 2106, 2238, 2038, 2116 |
+| 100k | query only | 2224, 2198, 2097, 1990, 1724, 1661 | 1748, 2039, 2724, 1695, 1785, 1612 |
+| 100k | seeds only (first head build) | 430, 564, 480, 500, 461, 516 | 746, 506, 700, 679, 595, 819 |
+| 100k | seeds only (head) | 686, 834, 497, 530, 541, 630, 740, 506 | 598, 811, 485, 491, 609, 579, 739, 594 |
+| 1M | both (first head build) | 7302, 6768 | 3966, 5628 |
+
+The first head build checked "may this neighbour be seen" on every
+adjacency entry even without a scope, and the seeds-only sweep, which is
+almost all walk, came out about a third slower (medians 490 against 690)
+while adjacent runs of one build differed by up to 17%; the unscoped walk is now the branch
+point's code again (`Walk::adj`), and the same comparison gives medians of
+585 and 595. The text search without a scope is the branch point's code
+too.
 ## Embeddings: `embed`
 
 `mfg-bench --only embed`, release build, one run each on a shared, busy

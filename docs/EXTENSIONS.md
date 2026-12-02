@@ -492,6 +492,53 @@ in the model's context, which are linked to but not described again;
 `format: "json"` (budgeted as JSON) or `"rows"` (one row per node with its
 score and hop count).
 
+### A scope, weighted and vector seeds, identity, and the answer as data
+
+```
+CALL context.retrieve(query: "torque the hub nuts", budget: 1500,
+     scope_key: "_plant", scope_values: ["P01", "all"],       -- what may be seen
+     seeds: [412, 9], weights: [3, 1],                          -- where to start, and how much
+     vector_space: "text", vector_of: 412, vector_top: 5,       -- and from the nearest vectors
+     identity: "code")                                          -- names that hold across databases
+```
+
+| option | what it does |
+|---|---|
+| `scope_labels: [...]` | Only nodes with one of these labels may be seen. |
+| `scope_key: k, scope_values: [...]` | Only nodes whose value of `k` is exactly one of these (same type, same value: `1` is not `1.0`; a list value matches nothing). With `scope_labels:`, both must hold. |
+| `weights: [...]` | One positive number per seed, in order; only ratios count (each is divided by the largest). Zero, negative, infinite and NaN are refused, and so is a seed given twice with two weights. |
+| `vector_space: s` | Seeds also from an exact search of node space `s`, with the query `vector: [...]`, or `vector_of: n` (n's vector, in `vector_from:` or the same space; n itself is not a result), the `vector_top:` (5) nearest. Their weights are their scores (cosine, dot; 0 or less is not a seed) or 1 / (1 + distance) (l2), scaled to weigh together `vector_weight:` (1) times the other seeds. `fresh: "require"` refuses, as data, a space not known to be fresh. |
+| `identity: k` or `[k1, k2]` | Nodes are written `@k="value"` (`n<id>` when another node the walk reached has the value, or a node has none), and every order follows content, so two databases holding the same data under other ids give the same bytes. Handles are accepted back in `seeds:`, `seen:` and `vector_of:`. `scan:` is refused with it. |
+| `data: true` | The new shape below without any other new option. |
+
+Everything outside a scope is not there for the call: not walked, counted,
+scored, searched, ranked or mentioned, an edge to it is not followed, the
+text search's statistics are those of what may be seen, and a seed naming
+it is an id that does not exist. The answer is the one the same call gives
+on a copy of the graph without the hidden nodes (tested), but for
+`revision`. How long a call takes is not covered: timing can depend on
+what is hidden. A misspelt option is refused in a call that uses any of
+these, and one whose name begins with `scope` always is.
+
+A call that uses any of these answers with what a caller acts on as data,
+in the same statement (a call that uses none answers exactly as before):
+
+| column | |
+|---|---|
+| `context`, `nodes`, `edges`, `tokens` | as before (`context`, `tokens` for JSON); the text never counts more than `budget` tokens |
+| `budget` | the budget asked for |
+| `revision` | the committed revision the answer read |
+| `reached` | nodes the walk reached |
+| `seeds` | JSON: each seed's `ref`, `from` (`given`, `query`, `vector`), `weight` and whether it is `shown` |
+| `left_out` | JSON: `nodes` reached and not shown, `edges` at shown nodes not shown, `at_least` (a lower bound), `why` (`budget`, `fanout`, `depth`, `memory`, `omission_line`) |
+| `expand` | JSON: every shown node with edges left out (`ref`, and per type its count), including what the `# more:` line had no room for; pass a `ref` back as a seed to expand it |
+| `space` | the vector space searched, or null |
+| `slice` | the end row (see "Answers in slices"): complete; `kept`, `revision`, `fresh` of the space when one was searched, otherwise `revision` the committed revision |
+
+With `format: "rows"`, each node row adds `seed`, `left`, and `revision`,
+`reached`, `left_out`, `space`. A refusal under `fresh: "require"` is the
+cannot-answer shape: only the `slice` column, reason `stale`.
+
 ### Using it from an agent
 
 Give the model the schema card once and three tools:
@@ -524,7 +571,13 @@ under 300 MB.
   word, one per symbol), not a tokenizer. It errs high on symbols.
 - The text index is lexical (lowercased words, plural `s` dropped, no other
   stemming, a short English stopword list). Semantic search over embeddings
-  is not part of it; pass the ids from your own vector search as `seeds:`.
+  is not part of it; store the embeddings in a `vector` space and pass
+  `vector_space:` (exact search, no approximate index).
+- A scope costs a read of each neighbour the walk looks at and, with the
+  text index, a pass over the scope's nodes for the statistics; with
+  `identity:` a shown hub has all its neighbours read, the index reads every
+  posting of the query's words, and a handle passed back is found by a scan
+  of what may be seen.
 - The text index follows node writes only; edge properties are not indexed.
 - A database made by `Graph::bulk_load` has nothing installed: install the
   extension and run `CALL context.index()` after it. `migrate`, imports

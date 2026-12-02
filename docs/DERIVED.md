@@ -2571,20 +2571,198 @@ measured by `mfg-bench --only embed`; the user-facing description is in
   in `bench/src/embed.rs`, not in the engine).
 - **On the manufacturing graph**: see `bench/KNOWLEDGE.md`, "Embeddings".
 
-## `context`: what changes
+## `context`: what changes (scope, weighted and vector seeds, identity *built*, G15)
 
 `context.retrieve` is where the rest is put to use for a language model.
 
-- **A scope.** The caller can say which nodes may be seen at all, by label
-  and by property value. Nodes outside it are not visited, not counted, not
-  scored and not mentioned, and the token budget is spent only on what may be
-  seen. A caller that must not see something cannot learn of it from a count
-  or an omission line.
-- **Weighted seeds and vector seeds.** Seeds can carry weights, and can come
-  from a `vector.search` in the same call, beside or instead of the text
-  search.
-- **Identity.** With `identity:`, references in the output and the order of
-  everything in it follow that property instead of node ids (D7).
+*Scope, weighted and vector seeds, identity and the answer as data are
+built (G15). Shown by `tests/context_scope.rs`, `tests/context_seeds.rs`,
+`tests/context_identity.rs`, `tests/context_budget.rs` and
+`tests/context_pinned.rs` (with `bench/wasm/context-check.mjs`); measured by
+`mfg-bench --only context` (`bench/KNOWLEDGE.md`, "Context"); the
+user-facing description is in `docs/EXTENSIONS.md`. The compact form,
+expansion of templates and the version are G16.*
+
+What is true now:
+
+- **Nothing changes for a caller who asks for nothing new.** A call that
+  passes none of the options below answers byte for byte as before, in every
+  column and the message, on both tiers, on Rust 1.74 and in the wasm32
+  build: about a thousand statements over a generated graph (every option
+  `retrieve` had, `search`, `paths`, `schema`, the functions, errors
+  included, without the text index, with it and after dropping it) are
+  digested in `tests/context_pinned.rs` and `bench/wasm/context-check.mjs`,
+  and the digest was taken on the code before this slice. Decided: one
+  exception, an option whose name begins with `scope`. Before, any unknown
+  option was ignored; a misspelt scope (`scope_lables:`) ignored would show
+  the caller what it meant to hide, so such a call is now checked and
+  refused like any call of the new shape.
+- **The new shape.** A call that passes any option G15 added (`scope_*`,
+  `weights`, `vector_*`, `identity`, or `data: true` alone) has every option
+  checked against the list `retrieve` knows (a misspelt one is an error that
+  names it) and answers with what a caller acts on as data, in the same
+  statement as the text (D4, "What a caller acts on is data"). Text and JSON
+  forms: their columns, then `budget`, `revision` (the committed revision
+  read), `reached` (nodes the walk reached), `seeds` (each seed's handle,
+  where it came from, `given`, `query` or `vector`, the weight it started
+  with and whether it is shown), `left_out` (nodes reached and not shown,
+  edges at shown nodes not shown, whether that count is a lower bound, and
+  why: `budget`, `fanout`, `depth`, `memory`, `omission_line`), `expand`
+  (every shown node with edges left out, by type with counts: everything
+  the omission line says and what it had no room for; each handle is
+  accepted back as a seed), `space` (the vector space searched, or null),
+  and the end row (`src/ext/slices.rs`; the answer is whole: `complete`,
+  `kept`, `revision` and `fresh` the space's as `vector.search` gives them
+  when one was searched, otherwise `revision` the committed revision read).
+  Rows: per node `seed` and `left`, and `revision`, `reached`, `left_out`,
+  `space` on each row. A read never writes: no revision moves, no keyspace
+  changes.
+- **A scope** is an allow-list: `scope_labels:` (a node needs one of them)
+  and `scope_key:` with `scope_values:` (its value of that key must be one
+  of them), both when both are given. Matching is exact: the same type and
+  the same value bit for bit (`1` is not `1.0`, a list value matches
+  nothing); the engine's own comparison equates an integer with a float,
+  which past 2^53 is not exact, and is not used. Everything else is not
+  there for the call: the walk does not push to it, a node's degree and its
+  omissions do not count it, an edge to it is not followed (two visible
+  nodes joined only through a hidden one are not joined), a seed or a
+  `seen:` entry naming it is an id that does not exist, the text search does
+  not scan, count or rank it, and its statistics (the number of documents,
+  their lengths, each word's document frequency, the index's cap on
+  postings read) are those of what may be seen, so a hidden node moves no
+  score; a vector search does not score it, so it never takes a place among
+  the nearest. The proof is a comparison with an independent reference
+  (`a_scoped_call_answers_as_the_call_on_a_copy_without_what_is_hidden`, and
+  its file-tier twin): for random graphs, scopes (labels, values of three
+  types, both), seeds (some outside the scope, some missing), queries with
+  and without the text index, vector seeds, weights, identity, every form
+  and budgets from 32 to 1,200 tokens, the scoped call gives exactly what
+  the same call without a scope gives on a copy of the graph from which the
+  test deleted every node it worked out to be hidden (same ids), every
+  column but `revision` (the copy has been written to), the end row, the
+  message and the errors. What the scope costs: one read of a neighbour's
+  node (labels and one property) for each adjacency entry the walk looks
+  at, and, with the text index, a pass over the scope's nodes (its labels'
+  members, or every node when it has none) for the statistics, plus every
+  posting of the query's words. Timing is out of scope: how long a call
+  takes can depend on what is hidden.
+- **Weighted seeds.** `weights:`, one positive finite number a seed, in
+  order. Decided: zero (a seed that starts with nothing), negative,
+  infinite and not-a-number weights are refused, with an error that names
+  the seed and says to leave out a seed that should not count; so are a
+  list of another length and a seed given twice with two weights (given
+  twice with one weight it is that seed once, as an unweighted repeat always
+  was). Weights are relative: each is divided by the largest, so equal
+  weights are each exactly 1, what an unweighted seed weighs, and the
+  answer is byte for byte the unweighted one
+  (`equal_weights_give_exactly_what_unweighted_seeds_give`, every column);
+  with no walk, a seed's score is its share
+  (`importance_starts_in_proportion_to_the_weights`). Seeds are admitted
+  in the order given, as before: the weight sets where importance starts,
+  not which seed a tight budget shows first.
+- **Seeds from a vector search** in the same call: `vector_space:`, and the
+  query as `vector:` (numbers) or `vector_of:` (a node; its vector in
+  `vector_from:` or the same space is the query), the `vector_top:` (5)
+  nearest, beside or instead of `seeds:` and `query:`. Only node spaces.
+  The search is `vector.search`'s, exact, ties to the lower id, the node
+  searched from left out (as `vector.similar` leaves it out), with what may
+  not be seen left out before ranking. Weights from scores: for `cosine`
+  and `dot` the score (a hit scoring 0 or less is not near and is not a
+  seed), for `l2` 1 / (1 + distance); with other seeds, the vector seeds
+  are scaled to weigh together `vector_weight:` (1) times what the others
+  weigh together. Two spaces are compared only when `vector.similar` would
+  compare them (`incomparable`), so vectors of different models or shapes
+  are never mixed. The space stands as for `vector.search` (the code is
+  shared: `vector::standing`): its `kept`, `revision` and `fresh` are in
+  the end row, and with `fresh: "require"` a space (or the vector searched
+  from) not fresh is refused as data, reason `stale`, the cannot-answer
+  shape. Under a scope, a count (asked for by `require` on a space not
+  recorded current) counts only the vectors and label members that may be
+  seen, so a hidden node's stale vector neither refuses the call nor shows
+  in it (`a_hidden_nodes_stale_vector_does_not_refuse_a_scoped_call`, which
+  failed when the count was the whole space's); the record that a space is
+  current is the whole space's, true of every part. Decided: that record,
+  like `revision`, describes the database, not the scope (`undetermined`
+  says something was written since it, as the revision moving does), and
+  a copy with nodes deleted has lost it, so the comparison with such a copy
+  holds for spaces not recorded current. Shown by `vector_seeds_are_the_nearest_with_their_scores_as_weights`
+  (against `vector.search` and `vector.similar`, every metric, with ties),
+  `vector_seeds_weigh_together_what_they_are_told_against_the_others` and
+  `fresh_require_refuses_as_data_and_spaces_that_differ_are_never_mixed`.
+- **Identity.** With `identity:` (a key, or a list: the first a node has
+  wins), handles follow the compact notation's rule (`structure`'s `Names`):
+  `@key=value` when no other node of the text's scope has that value,
+  otherwise or without a value `n<id>` with the property kept on the card.
+  Decided: the scope is every node the walk reached, which holds every node
+  the text writes, so that handles can be fixed before the text is chosen
+  (their length is part of its cost); a handle is unique among them, not in
+  the graph. A handle passed back (`seeds:`, `seen:`, `vector_of:`) names
+  every node that may be seen with that value, found by a scan of what may
+  be seen; one that names two is refused. Order follows content: cards
+  list labels by name and properties by key rank and name (the store keeps
+  them in the order names were first seen); each node's neighbours are
+  pushed to, scanned and admitted in the order of their identity, and ties
+  in every ranking go to the lower identity (then the edge's content: its
+  other end, type, direction and properties), so the walk's sums round the
+  same way; JSON names nodes by handle and edges by their ends; a rows
+  answer gives `id` only for a node written by id. Three things change
+  with it so that nothing depends on ids: a node with more than
+  `max_fanout` neighbours has all of them read when it is shown (its counts
+  are then exact, never "at least"); the text index reads every posting of
+  the query's words, not the first 50,000 by id; and `scan:` (the first
+  nodes by id) is refused. The proof
+  (`the_same_data_under_other_ids_gives_the_same_bytes_for_the_same_call`):
+  random data loaded twice in different orders (every node has another id,
+  labels, keys and types are first seen in another order, each node's
+  properties are given in another order), on the memory and the file tier,
+  with and without the text index and vector seeds, 750 random calls naming
+  nodes by handle: byte-identical output but for `revision` (and the end
+  row's `kept`, which names a space's definition by the position it was
+  made at), which name a state of one database. Where nodes share a value
+  or have none, ties between them go to the lower id: identity cannot be
+  more exact than the property.
+- **Budgets.** Every loop the slice added counts through the meter (`step`,
+  or the adjacency walk's tally): the scope's scans, the handles' scan,
+  the postings a scoped search reads, the vector scan (`vector`'s own
+  count), the identity's handles (a step a node reached); the identity's
+  ordering reads one node for each adjacency entry the walk has counted. A stop
+  is the budget's error and, the call being a read, leaves nothing; inside
+  a block it leaves the block open and unspent
+  (`a_stopped_call_is_an_error_and_leaves_nothing_behind`). In the new
+  shape the text (and the JSON) never counts more than `budget:` by
+  `context.tokens`: when the answer as chosen is over (the first seed is
+  always admitted, the header's reserve is an estimate), the omission
+  line's last parts are taken off, then the nodes admitted last with their
+  edges, so it stays connected. An answer that kept its budget is not
+  touched: its text is the old shape's, byte for byte
+  (`the_text_never_counts_more_than_its_budget_and_kept_budgets_change_nothing`,
+  1,600 random calls; the old shape overran in some of them, which the old
+  shape still does, since property 7 keeps its bytes).
+- **What it costs a caller who asks for nothing new**: nothing measured.
+  The unscoped walk (`Walk::adj`) and the unscoped text search
+  (`text::search`) are the branch point's code; the scoped forms are beside
+  them. A first version checked "may this neighbour be seen" on every
+  adjacency entry without a scope, and the cost measurement caught it: a
+  sweep of today's seeds-only calls at 100k nodes about a third slower
+  (medians 490 and 690 ms, adjacent runs of one build within 17%); since,
+  585 and 595 ms (`bench/KNOWLEDGE.md`, "Context", where the runs, the
+  control and the load are). Every run of both builds gave the same digest
+  of every answer.
+- **What the features cost, and what they buy** (`bench/KNOWLEDGE.md`,
+  "Context", the manufacturing graph at 10k, 100k and 1M nodes): vector
+  seeds from a supplied text space lift "which instructions are about the
+  same thing" from the anchor from 0.04 / 0.05 / 0.00 to 0.90 / 0.76 / 0.23
+  at 1,000 tokens, and with a scope to 0.65 at 1M; they do nothing for
+  lookups, multi-hop questions, aggregates or effective dates. A scope
+  helps where other plants filled the budget (all kinds from the words at
+  1M and 4,000 tokens: 0.19 to 0.29) and can hurt where its statistics
+  rank the search otherwise (similarity from the words at 100k: 0.39 to
+  0.33). A scope by value with the text index costs a pass over every node
+  a call (0.8-1.1 s at 1M against 50 ms); keeping a scope's statistics
+  between calls is not built.
+
+Left for G16, as planned:
+
 - **A compact form.** `format: "compact"` writes the selected subgraph with a
   dictionary of templates and path patterns from `structure`, each defined
   once and used by reference, when and only when `structure.plan` says it is
@@ -2666,7 +2844,7 @@ tests, and adds its section to `docs/EXTENSIONS.md` and its numbers to
 | G12 | `embed`: wl, for nodes, sets and graphs | G7, G10 |
 | G13 | `embed`: walks, ppr, graph2vec | G10 |
 | G14 | the embedding comparison, written up | G11, G12, G13 |
-| G15 | `context`: scope, weighted and vector seeds, identity | G2, G10 |
+| G15 | `context`: scope, weighted and vector seeds, identity (*built*) | G2, G10 |
 | G16 | `context`: compact form, dictionaries, expansion, version | G8, G15 |
 | G17 | an approximate vector index, if G14 calls for one | G14 |
 | G18 | committed watermarks; one shape, as data, for answers in slices (*built*) | G5, G6, G8 |

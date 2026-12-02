@@ -1384,11 +1384,28 @@ fn has_vector(g: &Graph, s: &Space, id: u64) -> bool {
 /// none. Reads every vector's metadata and journal entry, and every member
 /// of its labels.
 pub fn tally(g: &Graph, s: &Space, judge: &Judge) -> Result<Tally> {
+    tally_where(g, s, judge, None)
+}
+
+/// [`tally`] of the vectors and label members of the nodes `keep` lets
+/// through (node and edge spaces: by id), for a reader that may see only
+/// those (`context.retrieve`'s scope).
+pub fn tally_where(
+    g: &Graph,
+    s: &Space,
+    judge: &Judge,
+    keep: Option<&dyn Fn(u64) -> bool>,
+) -> Result<Tally> {
     let mut t = Tally {
         held: held(g, s).is_some(),
         ..Tally::default()
     };
     each_record(g, b'm', s, None, &mut |tb, v| {
+        if let (Some(k), Ok(b)) = (keep, <[u8; 8]>::try_from(tb)) {
+            if !k(u64::from_be_bytes(b)) {
+                return Ok(true);
+            }
+        }
         let rev = Meta::decode(v).map_or(u64::MAX, |m| m.revision);
         match judge.judge(g, tb, rev).0 {
             Fresh::Fresh => t.fresh += 1,
@@ -1398,6 +1415,9 @@ pub fn tally(g: &Graph, s: &Space, judge: &Judge) -> Result<Tally> {
         Ok(true)
     })?;
     each_member(g, s, None, &mut |_, id| {
+        if keep.is_some_and(|k| !k(id)) {
+            return Ok(true);
+        }
         if !has_vector(g, s, id) {
             t.missing += 1;
         }
@@ -1857,6 +1877,64 @@ fn search_where(
         .map(|c| (Target::from_bytes(s.of, &c.target).unwrap(), c.score))
         .collect();
     Ok(Found { rows, scored })
+}
+
+/// Every stored vector of a node or edge space, in id order, with its
+/// score for a query from [`prepare`], for a caller that ranks them itself
+/// (`context.retrieve`'s vector seeds, which leave out what its caller may
+/// not see before ranking): `f(id, score)`, stopping when it returns
+/// false. One step a vector, as [`search`] counts; a vector of the wrong
+/// length or a score that is not finite is refused as [`search`] refuses
+/// it. A key space has no ids and is refused.
+pub fn each_score(
+    g: &Graph,
+    s: &Space,
+    q: &[f64],
+    f: &mut dyn FnMut(u64, f64) -> Result<bool>,
+) -> Result<()> {
+    if s.of == Of::Key {
+        return Err(Error::Msg(format!(
+            "space '{}' is about keys, which name no node; use a node space",
+            s.name
+        )));
+    }
+    let want = s.dims * 4;
+    let mut err = None;
+    g.ext_scan(NS, &rec_key(b'v', s.sid, &[]), &mut |k, v| {
+        let t = &k[5..];
+        let mut step_and_score = || -> Result<bool> {
+            step(1)?;
+            let id = match <[u8; 8]>::try_from(t) {
+                Ok(b) if v.len() == want => u64::from_be_bytes(b),
+                _ => {
+                    return Err(Error::Msg(format!(
+                        "space '{}' holds a vector of the wrong length for {}; CALL check.run(checks: ['derived']) names such records, and putting it again repairs it",
+                        s.name,
+                        Target::from_bytes(s.of, t).map_or_else(|| "a bad key".into(), |t| t.show(s.of))
+                    )))
+                }
+            };
+            let sc = score(s.metric, s.normalized, q, v);
+            if !sc.is_finite() {
+                return Err(Error::Msg(format!(
+                    "a score in space '{}' is not finite, which means a stored value is out of range; CALL check.run(checks: ['derived']) names it",
+                    s.name
+                )));
+            }
+            f(id, sc)
+        };
+        match step_and_score() {
+            Ok(go) => go,
+            Err(e) => {
+                err = Some(e);
+                false
+            }
+        }
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 // -------------------------------------------------------------- procedures
@@ -2567,6 +2645,126 @@ impl NodeScope {
     }
 }
 
+/// How a space stands for a read of it (D4), as the end row says it: which
+/// keeping of it (its definition record), the revision it is recorded
+/// complete at, and whether it is fresh, from the record at a constant
+/// cost or, where the vectors are counted (`counts`, or `require` on a
+/// space not recorded current), from the count. With `require`, a space
+/// (or a vector searched `from`) that is not fresh is refused: `refusal`
+/// says why, and the end row is to be given with reason `stale`. With
+/// `keep`, a count counts only the vectors and label members of the nodes
+/// it lets through; the record is the whole space's (a space recorded
+/// current is current in every part).
+pub struct Standing {
+    pub end: End,
+    pub refusal: Option<String>,
+    current: Current,
+    note: String,
+}
+
+pub fn standing(
+    g: &Graph,
+    s: &Space,
+    require: bool,
+    counts: bool,
+    from: Option<&(Fresh, String)>,
+    keep: Option<&dyn Fn(u64) -> bool>,
+) -> Result<Standing> {
+    let judge = Judge::new(g, s);
+    let cur = current(g, s)?;
+    let kept = g
+        .ext_get(NS, &def_key(&s.name))
+        .map(|raw| slices::keeping_hex(slices::keeping("space", &s.name, &raw)));
+    let about = |fresh: slices::Freshness| End {
+        kept: kept.clone(),
+        revision: cur.since().map(|p| shown_at(g, p)),
+        fresh: Some(fresh),
+        ..End::complete()
+    };
+    // A space a writer holds is part written: stale, from the record.
+    let holder = held(g, s);
+    let mut standing = match (&holder, &cur) {
+        (Some(_), _) => slices::Freshness::Stale,
+        (None, Current::Yes { .. }) => slices::Freshness::Fresh,
+        _ => slices::Freshness::Unknown,
+    };
+    let refused = |end: End, why: String, cur: Current| {
+        Ok(Standing {
+            end,
+            refusal: Some(why),
+            current: cur,
+            note: String::new(),
+        })
+    };
+    if require {
+        if let Some(h) = &holder {
+            return refused(
+                about(standing),
+                format!(
+                    "space '{}' is being written by {h}, which has not finished; with fresh: \"require\" that is an error. Carry the run on to its end first",
+                    s.name
+                ),
+                cur.clone(),
+            );
+        }
+        if let Some((f, why)) = from {
+            if *f != Fresh::Fresh {
+                return refused(
+                    about(standing),
+                    format!(
+                        "the vector searched from is {}: {why}; with fresh: \"require\" put it again first",
+                        f.name()
+                    ),
+                    cur.clone(),
+                );
+            }
+        }
+    }
+    // The exact counts: asked for, or needed because the space is not
+    // known to be current and freshness is required. A question never
+    // writes: a clean count is reported, not recorded.
+    let known = matches!(cur, Current::Yes { .. });
+    let mut tally_note = String::new();
+    if require && known {
+        tally_note = "; fresh required: established from the record, without a count".into();
+    }
+    if counts || (require && !known) {
+        let t = tally_where(g, s, &judge, keep)?;
+        standing = if t.clean() {
+            slices::Freshness::Fresh
+        } else if t.stale > 0 || t.missing > 0 || t.held {
+            slices::Freshness::Stale
+        } else {
+            slices::Freshness::Unknown
+        };
+        if require && !t.clean() {
+            return refused(
+                about(standing),
+                format!(
+                    "space '{}' is not fresh ({}); with fresh: \"require\" that is an error. CALL vector.stale(space: '{}') lists them: put them again",
+                    s.name,
+                    t.say(),
+                    s.name
+                ),
+                cur.clone(),
+            );
+        }
+        tally_note = format!("; counted: {}", t.say());
+        if require && !known {
+            tally_note.push_str(&format!(
+                "; fresh required and counted, since the space is not recorded complete: CALL vector.complete(space: '{}') records it, so that later searches need not count",
+                s.name
+            ));
+        }
+    }
+    Ok(Standing {
+        end: about(standing),
+        refusal: None,
+        current: cur,
+        note: tally_note,
+    })
+}
+
 /// Search, then say how the searched space stands (D4): each row's state,
 /// and the space's counts in the message; with `fresh: "require"` anything
 /// but clean is an error.
@@ -2582,97 +2780,18 @@ fn search_result(
     let probes = probes_arg(args)?;
     let counts = args.bool("counts", false);
     let judge = Judge::new(g, s);
-    let cur = current(g, s)?;
     let require = matches!(fresh, Freshness::Require);
-    // What the end row says about the space searched (D4): which keeping
-    // of it (its definition record), the revision it is recorded complete
-    // at, and whether it is fresh: from the record at a constant cost,
-    // or, where the vectors were counted, from the count.
-    let kept = g
-        .ext_get(NS, &def_key(&s.name))
-        .map(|raw| slices::keeping_hex(slices::keeping("space", &s.name, &raw)));
-    let about = |fresh: slices::Freshness| End {
-        kept: kept.clone(),
-        revision: cur.since().map(|p| shown_at(g, p)),
-        fresh: Some(fresh),
-        ..End::complete()
-    };
-    let refuse = |end: End, why: String| {
-        Ok(slices::cannot(
+    let stand = standing(g, s, require, counts, from.as_ref(), None)?;
+    if let Some(why) = stand.refusal {
+        return Ok(slices::cannot(
             &End {
                 reason: Some(slices::Reason::Stale),
-                ..end
+                ..stand.end
             },
             Some(why),
-        ))
-    };
-    // A space a writer holds is part written: stale, from the record.
-    let holder = held(g, s);
-    let mut standing = match (&holder, &cur) {
-        (Some(_), _) => slices::Freshness::Stale,
-        (None, Current::Yes { .. }) => slices::Freshness::Fresh,
-        _ => slices::Freshness::Unknown,
-    };
-    if require {
-        if let Some(h) = &holder {
-            return refuse(
-                about(standing),
-                format!(
-                    "space '{}' is being written by {h}, which has not finished; with fresh: \"require\" that is an error. Carry the run on to its end first",
-                    s.name
-                ),
-            );
-        }
+        ));
     }
-    if require {
-        if let Some((f, why)) = &from {
-            if *f != Fresh::Fresh {
-                return refuse(
-                    about(standing),
-                    format!(
-                        "the vector searched from is {}: {why}; with fresh: \"require\" put it again first",
-                        f.name()
-                    ),
-                );
-            }
-        }
-    }
-    // The exact counts: asked for, or needed because the space is not
-    // known to be current and freshness is required. A question never
-    // writes: a clean count is reported, not recorded.
-    let known = matches!(cur, Current::Yes { .. });
-    let mut tally_note = String::new();
-    if require && known {
-        tally_note = "; fresh required: established from the record, without a count".into();
-    }
-    if counts || (require && !known) {
-        let t = tally(g, s, &judge)?;
-        standing = if t.clean() {
-            slices::Freshness::Fresh
-        } else if t.stale > 0 || t.missing > 0 || t.held {
-            slices::Freshness::Stale
-        } else {
-            slices::Freshness::Unknown
-        };
-        if require && !t.clean() {
-            return refuse(
-                about(standing),
-                format!(
-                    "space '{}' is not fresh ({}); with fresh: \"require\" that is an error. CALL vector.stale(space: '{}') lists them: put them again",
-                    s.name,
-                    t.say(),
-                    s.name
-                ),
-            );
-        }
-        tally_note = format!("; counted: {}", t.say());
-        if require && !known {
-            tally_note.push_str(&format!(
-                "; fresh required and counted, since the space is not recorded complete: CALL vector.complete(space: '{}') records it, so that later searches need not count",
-                s.name
-            ));
-        }
-    }
+    let (cur, tally_note) = (stand.current, stand.note);
     let scope = NodeScope::from_args(g, s, args)?;
     let allowed = |target: &Target| scope.as_ref().map_or(true, |scope| scope.allows(g, target));
     let (found, method) = match probes {
@@ -2727,7 +2846,7 @@ fn search_result(
         from_note,
         g.revision()
     ));
-    slices::finish(&mut r, &about(standing));
+    slices::finish(&mut r, &stand.end);
     Ok(r)
 }
 
