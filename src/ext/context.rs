@@ -1685,14 +1685,7 @@ fn retrieve(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     }
     let start: Vec<(u64, f64)> = seeds.iter().map(|&(id, w, _)| (id, w)).collect();
 
-    let (mass, capped, stops) = ppr_scoped(
-        g,
-        &walk,
-        &start,
-        &push,
-        &see,
-        ident.as_ref(),
-    )?;
+    let (mass, capped, stops) = ppr_scoped(g, &walk, &start, &push, &see, ident.as_ref())?;
     let ident = ident.as_ref();
     // How a node is written: `n12`, or by identity.
     let handles: std::cell::RefCell<IdMap<(String, Option<String>)>> =
