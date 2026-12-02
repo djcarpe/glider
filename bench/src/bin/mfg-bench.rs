@@ -1836,27 +1836,6 @@ fn embed_updates(
     Ok(())
 }
 
-/// `embed`: vectors computed from the graph, scored against its truth.
-///
-/// - `embed.text`: the stand-in text vectors (`glider_bench::embed`), one
-///   per node with text, put into space `text`;
-/// - `embed.run`: each procedure's full run (and `fastrp` in slices of
-///   100,000 records): ms, calls, memory added, log bytes, vectors, bytes;
-/// - `embed.alike`: stations' nearest stations under `fastrp`, from the
-///   node start and from the labels start, scored against the designs
-///   (precision at k, recall at k, R-precision), beside depth-4 colours;
-/// - `embed.found`: the questions' stand-in vectors searched in `text` and
-///   in `near` (`propagate` over every edge type): recall and precision of
-///   the expected ids among the first k that are not anchors;
-/// - `embed.pool`: a local instruction's text under a station (a line)
-///   searched among the pooled station (line) vectors and, for comparison,
-///   among stations (lines) in `text`;
-/// - `embed.update`, in two rounds: `catalogue` (100 instruction texts,
-///   standard ones among them, and 100 `USES_TOOL` edges change) and
-///   `local` (100 local instruction texts and 100 `DEPENDS_ON` edges
-///   between work elements), each space brought up to date: ms against
-///   the full run's, nodes within reach, recomputed, written, and (to
-///   150,000 nodes) whether it is byte for byte a full run's.
 /// `embed.sets`: lines and shops built alike. In the truth a line is the
 /// multiset of its stations' designs, and a shop the multiset of its
 /// lines' stations' designs (deviations aside); no two are equal at these
@@ -1970,6 +1949,27 @@ fn embed_sets(run: &mut Run) -> Result<(), String> {
     Ok(())
 }
 
+/// `embed`: vectors computed from the graph, scored against its truth.
+///
+/// - `embed.text`: the stand-in text vectors (`glider_bench::embed`), one
+///   per node with text, put into space `text`;
+/// - `embed.run`: each procedure's full run (and `fastrp` in slices of
+///   100,000 records): ms, calls, memory added, log bytes, vectors, bytes;
+/// - `embed.alike`: stations' nearest stations under `fastrp`, from the
+///   node start and from the labels start, scored against the designs
+///   (precision at k, recall at k, R-precision), beside depth-4 colours;
+/// - `embed.found`: the questions' stand-in vectors searched in `text` and
+///   in `near` (`propagate` over every edge type): recall and precision of
+///   the expected ids among the first k that are not anchors;
+/// - `embed.pool`: a local instruction's text under a station (a line)
+///   searched among the pooled station (line) vectors and, for comparison,
+///   among stations (lines) in `text`;
+/// - `embed.update`, in two rounds: `catalogue` (100 instruction texts,
+///   standard ones among them, and 100 `USES_TOOL` edges change) and
+///   `local` (100 local instruction texts and 100 `DEPENDS_ON` edges
+///   between work elements), each space brought up to date: ms against
+///   the full run's, nodes within reach, recomputed, written, and (to
+///   150,000 nodes) whether it is byte for byte a full run's.
 fn embed(run: &mut Run) -> Result<(), String> {
     use glider::ext::vector as vx;
     use glider_bench::embed::{self as ev, Bow};
