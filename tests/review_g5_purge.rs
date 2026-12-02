@@ -55,7 +55,10 @@ fn through_the_restart(b: &mut Graph, during: &mut dyn FnMut(&mut Graph, usize))
             let answer = changes::since(b, r, &[], None, usize::MAX);
             let ch = changes::changed(b, r, Kind::Node, &[id]);
             if purging {
-                assert!(answer.is_err() && ch.is_none(), "step {steps}: answered for {r} while purging");
+                assert!(
+                    answer.is_err() && ch.is_none(),
+                    "step {steps}: answered for {r} while purging"
+                );
                 continue;
             }
             if let Ok((list, _)) = &answer {
@@ -71,11 +74,17 @@ fn through_the_restart(b: &mut Graph, during: &mut dyn FnMut(&mut Graph, usize))
             }
             if let Some(v) = ch {
                 let should = changed_nodes.iter().any(|&(at, n)| n == id && at > r);
-                assert_eq!(v[0], should, "step {steps}: changed({r}, node {id}) wrong (state {st:?})");
+                assert_eq!(
+                    v[0], should,
+                    "step {steps}: changed({r}, node {id}) wrong (state {st:?})"
+                );
             }
         }
         if !purging && steps > 2 && changes::answers(b, b.revision()) && steps > 40 {
-            eprintln!("restart over after {steps} writes: {:?} floor {}", st.mode, st.floor);
+            eprintln!(
+                "restart over after {steps} writes: {:?} floor {}",
+                st.mode, st.floor
+            );
             return;
         }
         assert!(steps < 500, "the restart never ends");
@@ -156,6 +165,13 @@ fn a_cap_call_does_not_end_a_restart_whose_floor_is_not_past_the_database() {
     q(&mut b, "CALL changes.cap(entries: 1000)");
     let st = changes::state_of(&b).unwrap();
     let ans = changes::changed(&b, r, Kind::Node, &[x]);
-    eprintln!("after cap: {:?} floor {} at {}; changed({r}, node {x}) = {ans:?}", st.mode, st.floor, st.at);
-    assert_ne!(ans, Some(vec![false]), "node {x} changed after {r} and the journal says it did not");
+    eprintln!(
+        "after cap: {:?} floor {} at {}; changed({r}, node {x}) = {ans:?}",
+        st.mode, st.floor, st.at
+    );
+    assert_ne!(
+        ans,
+        Some(vec![false]),
+        "node {x} changed after {r} and the journal says it did not"
+    );
 }

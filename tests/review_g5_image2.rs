@@ -14,7 +14,11 @@ fn q(g: &mut Graph, s: &str) -> query::QueryResult {
 
 fn temp(name: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
-    p.push(format!("glider-review-g5b-{}-{}.db", name, std::process::id()));
+    p.push(format!(
+        "glider-review-g5b-{}-{}.db",
+        name,
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&p);
     let mut w = p.as_os_str().to_os_string();
     w.push("-wal");
@@ -49,14 +53,26 @@ fn check_copy(what: &str, bytes: &[u8], source_revs: &[u64]) {
         true
     });
     let kept: Vec<u64> = query::execute(&mut c, "CALL structure.stored()")
-        .map(|r| r.rows.iter().filter_map(|r| r[1].as_i64()).map(|v| v as u64).collect())
+        .map(|r| {
+            r.rows
+                .iter()
+                .filter_map(|r| r[1].as_i64())
+                .map(|v| v as u64)
+                .collect()
+        })
         .unwrap_or_default();
     eprintln!(
         "{what}: copy at {rev}; state at {} floor {} mode {:?}; newest entry {hi}; colourings at {kept:?}",
         st.at, st.floor, st.mode
     );
-    assert!(st.at <= rev && st.floor <= rev && hi <= rev, "{what}: the image holds positions past its revision");
-    assert!(kept.iter().all(|k| *k <= rev), "{what}: a colouring past the copy's revision");
+    assert!(
+        st.at <= rev && st.floor <= rev && hi <= rev,
+        "{what}: the image holds positions past its revision"
+    );
+    assert!(
+        kept.iter().all(|k| *k <= rev),
+        "{what}: a colouring past the copy's revision"
+    );
     let fresh_before: Vec<bool> = query::execute(&mut c, "CALL structure.stored()")
         .map(|r| r.rows.iter().map(|r| r[2] == Value::Bool(true)).collect())
         .unwrap_or_default();
@@ -79,7 +95,11 @@ fn check_copy(what: &str, bytes: &[u8], source_revs: &[u64]) {
                     list.iter().any(|e| e.kind == Kind::Node && e.id == n),
                     "{what}: since({r}) at {now} omits node {n}"
                 );
-                assert_eq!(changes::changed(&c, r, Kind::Node, &[n]), Some(vec![true]), "{what}");
+                assert_eq!(
+                    changes::changed(&c, r, Kind::Node, &[n]),
+                    Some(vec![true]),
+                    "{what}"
+                );
             }
             Err(_) => {
                 refused += 1;
@@ -91,7 +111,10 @@ fn check_copy(what: &str, bytes: &[u8], source_revs: &[u64]) {
         .map(|r| r.rows.iter().map(|r| r[2] == Value::Bool(true)).collect())
         .unwrap_or_default();
     eprintln!("{what}: {answered} answered, {refused} refused; colourings fresh {fresh_before:?} -> {fresh_after:?}");
-    assert!(fresh_after.iter().all(|f| !f), "{what}: a colouring fresh after a change");
+    assert!(
+        fresh_after.iter().all(|f| !f),
+        "{what}: a colouring fresh after a change"
+    );
 }
 
 fn build(g: &mut Graph, revs: &mut Vec<u64>, n: usize) {
@@ -142,7 +165,12 @@ fn memory_snapshots_at_awkward_moments_hold_nothing_past_their_revision() {
     g.set_max_memory(used);
     let mut spent = false;
     for _ in 0..10_000 {
-        if g.add_node(&["Big".into()], vec![("p".into(), Value::Text("x".repeat(4000)))]).is_err() {
+        if g.add_node(
+            &["Big".into()],
+            vec![("p".into(), Value::Text("x".repeat(4000)))],
+        )
+        .is_err()
+        {
             spent = true;
             break;
         }
@@ -212,7 +240,11 @@ fn file_images_at_awkward_moments_hold_nothing_past_their_revision() {
             .ok()
             .is_some_and(|c| changes::state_of(&c).is_some())
         {
-            check_copy(&format!("file ckpt={checkpoint}: after sweeps"), &bytes, &revs);
+            check_copy(
+                &format!("file ckpt={checkpoint}: after sweeps"),
+                &bytes,
+                &revs,
+            );
         }
         drop(f);
         let _ = std::fs::remove_file(&path);
@@ -237,7 +269,10 @@ fn a_file_image_with_evicted_pages_holds_nothing_past_its_revision() {
     build(&mut f, &mut revs, 50);
     f.checkpoint().unwrap();
     for i in 0..3000 {
-        q(&mut f, &format!("CREATE (:E {{i: {i}, pad: '{}'}})", "y".repeat(200)));
+        q(
+            &mut f,
+            &format!("CREATE (:E {{i: {i}, pad: '{}'}})", "y".repeat(200)),
+        );
         revs.push(f.revision());
     }
     q(&mut f, "CALL structure.colors(depth: 2, store: 'late')");
@@ -262,7 +297,10 @@ fn a_colouring_kept_last_before_an_image_goes_stale_on_the_copy() {
     assert!(fresh(&mut g));
     let mut c = Graph::from_bytes(&mem_image(&g)).unwrap();
     assert!(fresh(&mut c), "fresh on the copy before any change");
-    q(&mut c, "MATCH (a:W {i: 1}), (b:W {i: 2}) CREATE (a)-[:H]->(b)");
+    q(
+        &mut c,
+        "MATCH (a:W {i: 1}), (b:W {i: 2}) CREATE (a)-[:H]->(b)",
+    );
     assert!(!fresh(&mut c), "stale after an edge on the copy");
 
     let path = temp("colour-last");

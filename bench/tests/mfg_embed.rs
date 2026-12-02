@@ -121,6 +121,39 @@ fn from_the_labels_start_a_stations_nearest_stations_share_its_design() {
 }
 
 #[test]
+fn by_their_colour_counts_a_stations_nearest_station_shares_its_design() {
+    let (mut g, stations) = gen(2, 3_000);
+    for s in ["CREATE EXTENSION vector", "CREATE EXTENSION embed"] {
+        q(&mut g, s);
+    }
+    q(
+        &mut g,
+        &format!(
+            "CALL embed.wl(space: 'built', depth: 4, dims: 1024, types: {}, dir: 'out', labels: ['Station'])",
+            shapes::types_arg(DESIGN_TYPES)
+        ),
+    );
+    let design: BTreeMap<u64, u64> = stations.iter().map(|s| (s.id, s.design)).collect();
+    let (mut hits, mut n) = (0, 0);
+    for s in &stations {
+        let r = q(
+            &mut g,
+            &format!(
+                "CALL vector.similar(space: 'built', id: {}, top: 1, labels: ['Station'])",
+                s.id
+            ),
+        );
+        let near = r.rows[0][0].as_i64().unwrap() as u64;
+        n += 1;
+        if design[&near] == s.design {
+            hits += 1;
+        }
+    }
+    eprintln!("{hits} of {n} stations' nearest station by wl shares its design");
+    assert!(hits * 100 >= n * 98, "{hits} of {n}");
+}
+
+#[test]
 fn every_space_brought_up_to_date_after_changes_is_a_full_runs_bytes() {
     let (mut g, _) = gen(2, 3_000);
     for s in [
@@ -154,6 +187,8 @@ fn every_space_brought_up_to_date_after_changes_is_a_full_runs_bytes() {
         "CALL embed.propagate(space: '{}', from: 'text', hops: 2)".to_string(),
         "CALL embed.pool(space: '{}', from: 'text', by: 'radius', radius: 3, labels: ['Station'], dir: 'out')".to_string(),
         "CALL embed.edges(space: '{}', from: 'text', types: ['USES_TOOL'])".to_string(),
+        format!("CALL embed.wl(space: '{{}}', depth: 4, dims: 256, types: {design}, dir: 'out', labels: ['Station'])"),
+        format!("CALL embed.wl(space: '{{}}', depth: 2, dims: 64, types: {design}, by: 'property', key: 'scope')"),
     ];
     for (i, c) in calls.iter().enumerate() {
         q(&mut g, &c.replace("{}", &format!("s{i}")));

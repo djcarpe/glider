@@ -95,7 +95,9 @@ fn world() -> Graph {
     g
 }
 
-const CALLS: [&str; 4] = [
+const CALLS: [&str; 6] = [
+    "CALL embed.wl(space: 'S', depth: 2, dims: 16)",
+    "CALL embed.wl(space: 'S', depth: 1, dims: 16, by: 'property', key: 'k')",
     "CALL embed.fastrp(space: 'S', dims: 4, iterations: 2, seed: 3)",
     "CALL embed.propagate(space: 'S', from: 'src', hops: 2)",
     "CALL embed.pool(space: 'S', from: 'src', by: 'property', key: 'k')",
