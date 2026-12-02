@@ -290,11 +290,17 @@ Details and the full API: `ts/README.md`.
 | `levels` | topological levels of a DAG: the nodes of one level do not depend on each other |
 | `reduce` | transitive reduction of a DAG: the edges a longer path already implies |
 | `mst` | Kruskal minimum spanning forest |
+| `louvain` | communities by modularity, with levels; exact integer arithmetic, deterministic, the same for the same data in any load order with `identity:`; answers in slices |
+| `ppr` | personalised PageRank from weighted `seeds:`, by the local push `context.retrieve` uses (the same scores); answers in slices |
+| `steiner` | a tree connecting `nodes:` (Mehlhorn's 2-approximation, edges counted one each), naming the ones it cannot connect; answers in slices |
 
 Common arguments: `dir: "out"|"in"|"both"`, `type: "KNOWS"` to restrict to one
 edge type, `weight: "cost"` to read weights from an edge property, `top: 10`,
 and `write: "score"` to **store the result back as a node property**, which lets
 you compute once and then query against the scores.
+`louvain`, `ppr` and `steiner` answer in slices instead, like the extension
+procedures (`limit:`, then `after:` set to the end row's `next`;
+`docs/EXTENSIONS.md`, "Answers in slices"), and do not write.
 
 ```
 CALL pagerank(write: "rank")

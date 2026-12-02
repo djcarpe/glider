@@ -11,6 +11,11 @@
 //! budget too large to be reached, so the meter is counting but never stops.
 //! `ONLY=<name>` runs only the statements whose name starts with it.
 //!
+//! With `LOUVAIN=1` it races `algo::louvain` (no budget set, so its
+//! counting compiles away) against `bare_louvain` below, the same
+//! algorithm with no counting at all, and with `AA=1` the bare copy
+//! against itself as the control.
+//!
 //! With `CORE=1` it instead times the algorithms themselves on one
 //! in-memory projection, the engine's against a copy of the code as it was
 //! before it counted steps (below), interleaved run by run in one process
@@ -60,6 +65,10 @@ fn main() {
 
     if std::env::var("CORE").map(|v| v == "1").unwrap_or(false) {
         core(&g, runs);
+        return;
+    }
+    if std::env::var("LOUVAIN").map(|v| v == "1").unwrap_or(false) {
+        louvain(&g, runs);
         return;
     }
     let limits = QueryLimits {
@@ -358,4 +367,241 @@ fn old_components<A: Adjacency + ?Sized>(a: &A) -> u64 {
         count += 1;
     }
     count
+}
+
+// ------------------------------------------------------------- louvain
+
+fn louvain(g: &Graph, runs: usize) {
+    let p = g.projection(Dir::Both, None, None, glider::graph::Tier::Mem);
+    let report = |name: &str, (a, b): (f64, f64)| {
+        println!(
+            "{name:<14} bare {a:>8.1} ms  engine {b:>8.1} ms  ({:+.2}%)",
+            (b / a - 1.0) * 100.0
+        )
+    };
+    let engine = || {
+        let lv = algo::louvain(&p, None, 50, 32);
+        lv.levels.last().map(|x| x.1).unwrap_or(0.0)
+    };
+    report(
+        "louvain",
+        race(runs, &mut || bare_louvain(&p), &mut || engine()),
+    );
+    if std::env::var("AA").is_ok() {
+        report(
+            "louvain A/A",
+            race(runs, &mut || bare_louvain(&p), &mut || bare_louvain(&p)),
+        );
+    }
+}
+
+/// `algo::louvain` as written, without a single count: the reference
+/// that counting with no budget set is measured against. Returns the top
+/// level's modularity.
+fn bare_louvain<A: Adjacency + ?Sized>(a: &A) -> f64 {
+    // A level as (k, entries of each node as (target, weight)) in flat
+    // StateVecs; level 0 is the view itself.
+    struct Agg {
+        n: usize,
+        k: StateVec<u64>,
+        off: StateVec<u64>,
+        adj: StateVec<u64>,
+        w: StateVec<u64>,
+    }
+    enum L<'a, A: ?Sized> {
+        Base(&'a A),
+        Agg(Box<Agg>),
+    }
+    impl<A: Adjacency + ?Sized> L<'_, A> {
+        fn n(&self) -> usize {
+            match self {
+                L::Base(a) => a.len(),
+                L::Agg(g) => g.n,
+            }
+        }
+        fn k(&mut self, v: usize) -> u64 {
+            match self {
+                L::Base(a) => a.degree(v) as u64,
+                L::Agg(g) => g.k.get(v),
+            }
+        }
+        fn each(&mut self, v: usize, f: &mut dyn FnMut(usize, u64)) {
+            match self {
+                L::Base(a) => a.each(v, &mut |t, _, _| f(t, 1)),
+                L::Agg(g) => {
+                    let (lo, hi) = (g.off.get(v), g.off.get(v + 1));
+                    for i in lo..hi {
+                        f(g.adj.get(i as usize) as usize, g.w.get(i as usize));
+                    }
+                }
+            }
+        }
+        fn entries(&mut self, v: usize) -> u64 {
+            match self {
+                L::Base(a) => a.degree(v) as u64,
+                L::Agg(g) => g.off.get(v + 1) - g.off.get(v),
+            }
+        }
+    }
+    const NONE: u64 = u64::MAX;
+    let mut g: L<'_, A> = L::Base(a);
+    let mut below = usize::MAX;
+    let mut q_top = 0.0;
+    for level in 0..32 {
+        let n = g.n();
+        if level > 0 && n >= below {
+            break;
+        }
+        below = n;
+        let mut k = StateVec::new(n, 0u64);
+        let mut comm = StateVec::new(n, 0u64);
+        let mut tot = StateVec::new(n, 0u64);
+        let mut m2 = 0u64;
+        for v in 0..n {
+            let kv = g.k(v);
+            k.set(v, kv);
+            comm.set(v, v as u64);
+            tot.set(v, kv);
+            m2 += kv;
+        }
+        let mut nw = StateVec::new(n, 0u64);
+        let mut touched: Vec<u64> = Vec::new();
+        let big = m2 as i128;
+        for _ in 0..50 {
+            let mut moved = false;
+            for v in 0..n {
+                let kv = k.get(v);
+                if kv == 0 {
+                    continue;
+                }
+                let cv = comm.get(v);
+                touched.clear();
+                g.each(v, &mut |t, w| {
+                    if t == v {
+                        return;
+                    }
+                    let c = comm.get(t);
+                    let x = nw.get(c as usize);
+                    if x == 0 {
+                        touched.push(c);
+                    }
+                    nw.set(c as usize, x + w);
+                });
+                let t_cv = tot.get(cv as usize) - kv;
+                tot.set(cv as usize, t_cv);
+                let gain = |win: u64, tt: u64| win as i128 * big - kv as i128 * tt as i128;
+                let mut best = cv;
+                let mut best_gain = gain(nw.get(cv as usize), t_cv);
+                for &c in &touched {
+                    if c == cv {
+                        continue;
+                    }
+                    let gc = gain(nw.get(c as usize), tot.get(c as usize));
+                    if gc > best_gain || (gc == best_gain && best != cv && c < best) {
+                        best = c;
+                        best_gain = gc;
+                    }
+                }
+                let tb = tot.get(best as usize);
+                tot.set(best as usize, tb + kv);
+                if best != cv {
+                    comm.set(v, best);
+                    moved = true;
+                }
+                for &c in &touched {
+                    nw.set(c as usize, 0);
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        let mut label = StateVec::new(n, NONE);
+        let mut map = StateVec::new(n, 0u64);
+        let mut count = 0u64;
+        for v in 0..n {
+            let c = comm.get(v) as usize;
+            let mut l = label.get(c);
+            if l == NONE {
+                l = count;
+                label.set(c, l);
+                count += 1;
+            }
+            map.set(v, l);
+        }
+        let n2 = count as usize;
+        if level > 0 && n2 == n {
+            break;
+        }
+        let mut start = StateVec::new(n2 + 1, 0u64);
+        for v in 0..n {
+            let c = map.get(v) as usize;
+            let s = start.get(c + 1);
+            start.set(c + 1, s + 1);
+        }
+        for c in 0..n2 {
+            let s = start.get(c) + start.get(c + 1);
+            start.set(c + 1, s);
+        }
+        let mut fill = StateVec::new(n2, 0u64);
+        let mut members = StateVec::new(n, 0u64);
+        for v in 0..n {
+            let c = map.get(v) as usize;
+            let f = fill.get(c);
+            members.set((start.get(c) + f) as usize, v as u64);
+            fill.set(c, f + 1);
+        }
+        let mut total = 0u64;
+        for v in 0..n {
+            total += g.entries(v);
+        }
+        let mut agg = Agg {
+            n: n2,
+            k: StateVec::new(n2, 0u64),
+            off: StateVec::new(n2 + 1, 0u64),
+            adj: StateVec::new(total as usize, 0u64),
+            w: StateVec::new(total as usize, 0u64),
+        };
+        let mut nw2 = StateVec::new(n2, 0u64);
+        let mut used = 0u64;
+        let mut q = 0.0f64;
+        let m2f = m2 as f64;
+        for c in 0..n2 {
+            let mut kc = 0u64;
+            touched.clear();
+            for i in start.get(c)..start.get(c + 1) {
+                let v = members.get(i as usize) as usize;
+                kc += k.get(v);
+                g.each(v, &mut |t, w| {
+                    let d = map.get(t);
+                    let x = nw2.get(d as usize);
+                    if x == 0 {
+                        touched.push(d);
+                    }
+                    nw2.set(d as usize, x + w);
+                });
+            }
+            touched.sort_unstable();
+            let mut inside = 0u64;
+            for &d in &touched {
+                let x = nw2.get(d as usize);
+                if d as usize == c {
+                    inside = x;
+                }
+                agg.adj.set(used as usize, d);
+                agg.w.set(used as usize, x);
+                used += 1;
+                nw2.set(d as usize, 0);
+            }
+            agg.off.set(c + 1, used);
+            agg.k.set(c, kc);
+            if m2 > 0 {
+                let share = kc as f64 / m2f;
+                q += inside as f64 / m2f - share * share;
+            }
+        }
+        q_top = q;
+        g = L::Agg(Box::new(agg));
+    }
+    q_top
 }

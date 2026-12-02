@@ -78,6 +78,7 @@
 mod notation;
 mod paths;
 mod plan;
+mod quotient;
 mod templates;
 
 pub use notation::NOTATION;
@@ -136,8 +137,8 @@ const PROCEDURES: &[Spec] = &[
     },
     Spec {
         name: "drop",
-        args: "(name, dictionary)",
-        doc: "Forget a kept colouring (name:) or a kept dictionary (dictionary:)",
+        args: "(name, dictionary, quotient)",
+        doc: "Forget a kept colouring (name:), a kept dictionary (dictionary:) or a kept quotient (quotient:)",
     },
     Spec {
         name: "templates",
@@ -146,8 +147,8 @@ const PROCEDURES: &[Spec] = &[
     },
     Spec {
         name: "expand",
-        args: "(of, root, dictionary, fresh, types, dir, labels, min_nodes, min_count, max_nodes, identity, after, limit)",
-        doc: "Exactly the nodes, edges and values of a template's instance (of: template id, root: its root) or of a chain's interior (of: 'chain:<id>'), rebuilt from the definition",
+        args: "(of, root, dictionary, fresh, types, dir, labels, min_nodes, min_count, max_nodes, identity, by, key, colors, depth, max_depth, props, after, limit)",
+        doc: "Exactly the nodes, edges and values of a template's instance (of: template id, root: its root), of a chain's interior (of: 'chain:<id>'), or what a quotient's row stands for (of: its handle: the members of a class, the edges of an edge row), from the graph",
     },
     Spec {
         name: "paths",
@@ -158,6 +159,16 @@ const PROCEDURES: &[Spec] = &[
         name: "plan",
         args: "(types, dir, labels, nodes, min_nodes, min_count, max_nodes, identity, by, lambda, store, dictionary, fresh, text, after, limit)",
         doc: "Which templates and chain patterns make the text of the graph (or of nodes:) shorter, measured by writing it both ways; store: keeps the chosen dictionary, dictionary: uses a kept one",
+    },
+    Spec {
+        name: "quotient",
+        args: "(by, key, labels, colors, depth, max_depth, types, dir, props, store, name, fresh, text, after, limit)",
+        doc: "The graph of classes, a summary that says it is one: a row per class (labels, members, values shared and differing) and per class, edge type and class (edges), each counting what it leaves out, with a handle expand gives back exactly; store: keeps it, name: reads a kept one",
+    },
+    Spec {
+        name: "quotients",
+        args: "()",
+        doc: "The kept quotients: name, revision, fresh, classes, edge_rows, nodes, edges, code, args, kept",
     },
     Spec {
         name: "dictionaries",
@@ -267,10 +278,13 @@ impl Extension for Structure {
             "classes" => classes(g, a),
             "read" => read(g, a),
             "stored" => stored(g),
-            "drop" => match store_name(a, "dictionary")? {
-                Some(d) => plan::drop_dictionary(g, &d),
-                None => drop_colouring(g, a),
+            "drop" => match (store_name(a, "dictionary")?, store_name(a, "quotient")?) {
+                (Some(d), _) => plan::drop_dictionary(g, &d),
+                (None, Some(q)) => quotient::drop_quotient(g, &q),
+                (None, None) => drop_colouring(g, a),
             },
+            "quotient" => quotient::quotient(g, a),
+            "quotients" => quotient::listing(g),
             "templates" => templates::templates(g, a),
             "expand" => expand(g, a),
             "paths" => paths::paths(g, a),
@@ -337,10 +351,11 @@ impl Extension for Structure {
                     Some(b'n') => k.len() > 9 && v.len() == 16,
                     Some(b'm') => Meta::decode(&v).is_some(),
                     Some(b'w') => k == CHAIN && v.len() == 16,
+                    Some(b'q' | b'r' | b'u') => quotient::sound(&k, &v),
                     _ => plan::sound(&k, &v),
                 };
                 if !sound {
-                    probe.found("bad_record", hex(&k), "a kept colouring's or dictionary's record that does not decode; drop it and compute it again");
+                    probe.found("bad_record", hex(&k), "a kept colouring's, dictionary's or quotient's record that does not decode; drop it and compute it again");
                 }
                 after = Some(k);
             }
@@ -635,12 +650,14 @@ const SLICED: &[&str] = &[
     "paths",
     "plan",
     "expand",
+    "quotient",
 ];
 
 /// A kept record a call reads.
 enum Record {
     Colouring(String),
     Dictionary(String),
+    Quotient(String),
 }
 
 impl Record {
@@ -648,6 +665,7 @@ impl Record {
         match self {
             Record::Colouring(name) => stale_colouring(name, revision),
             Record::Dictionary(name) => plan::stale_dictionary(name, revision),
+            Record::Quotient(name) => quotient::stale_quotient(name, revision),
         }
     }
 
@@ -655,6 +673,7 @@ impl Record {
         let (what, name, how) = match self {
             Record::Colouring(n) => ("colouring", n, "CALL structure.colors(store: '"),
             Record::Dictionary(n) => ("dictionary", n, "CALL structure.plan(store: '"),
+            Record::Quotient(n) => ("quotient", n, "CALL structure.quotient(store: '"),
         };
         format!(
             "the {what} kept as '{name}' was kept by an earlier version that does not record what it holds, so it is answered only whole, and this answer does not fit in one slice; keep it again with {how}{name}', ...), then read it in slices"
@@ -665,6 +684,7 @@ impl Record {
         let (what, name) = match self {
             Record::Colouring(n) => ("colouring", n),
             Record::Dictionary(n) => ("dictionary", n),
+            Record::Quotient(n) => ("quotient", n),
         };
         format!(
             "the {what} kept as '{name}' was kept again or dropped since this answer's first slice, so the next slice would come from another keeping; ask again from the start without after:"
@@ -708,7 +728,12 @@ fn record_of(procedure: &str, a: &Args) -> Result<Option<Record>> {
         {
             store_name(a, "colors")?.map(Record::Colouring)
         }
+        "expand" if a.str("of").is_some_and(|o| o.starts_with("q.")) => a
+            .str("of")
+            .and_then(|o| quotient::handle_name(&o))
+            .map(Record::Quotient),
         "templates" | "plan" | "expand" => store_name(a, "dictionary")?.map(Record::Dictionary),
+        "quotient" => store_name(a, "name")?.map(Record::Quotient),
         _ => None,
     })
 }
@@ -742,6 +767,19 @@ fn keeping_of(g: &Graph, r: &Record) -> Option<Keeping> {
         Record::Dictionary(name) => {
             let (raw, at) = plan::raw_meta(g, name)?;
             ("dictionary", name, raw, at, true)
+        }
+        // A quotient's record holds a digest of every row it keeps; its
+        // freshness also asks whether the colouring it was classed by is
+        // the keeping it was classed by.
+        Record::Quotient(name) => {
+            let (raw, at, fresh) = quotient::raw_meta(g, name)?;
+            return Some(Keeping {
+                kept: slices::keeping("quotient", name, &raw),
+                identifiable: true,
+                at,
+                revision: shown_at(g, at),
+                fresh,
+            });
         }
     };
     Some(Keeping {
@@ -1655,8 +1693,14 @@ fn drop_colouring(g: &mut Graph, a: &Args) -> Result<QueryResult> {
 
 fn expand(g: &mut Graph, a: &Args) -> Result<QueryResult> {
     let of = a.str("of").ok_or_else(|| {
-        Error::Msg("expand needs of: a template id (with root:) or 'chain:<id>'".into())
+        Error::Msg(
+            "expand needs of: a template id (with root:), 'chain:<id>' or a quotient's handle"
+                .into(),
+        )
     })?;
+    if of.starts_with("q.") || of.starts_with("q-") {
+        return quotient::expand(g, a, &of);
+    }
     if let Some(head) = of.strip_prefix("chain:") {
         let head: u64 = head.trim().trim_start_matches('n').parse().map_err(|_| {
             Error::Msg(format!(
