@@ -2702,9 +2702,12 @@ What is true now:
   query as `vector:` (numbers) or `vector_of:` (a node; its vector in
   `vector_from:` or the same space is the query), the `vector_top:` (5)
   nearest, beside or instead of `seeds:` and `query:`. Only node spaces.
-  The search is `vector.search`'s, exact, ties to the lower id, the node
+  The default search is `vector.search`'s, exact, ties to the lower id, the node
   searched from left out (as `vector.similar` leaves it out), with what may
-  not be seen left out before ranking. Weights from scores: for `cosine`
+  not be seen left out before ranking. `vector_probes:` opts into the native
+  angular index for cosine spaces, after `CALL vector.index`; it searches
+  approximately and reranks its eligible shortlist by exact scores. The
+  exact path remains the default. Weights from scores: for `cosine`
   and `dot` the score (a hit scoring 0 or less is not near and is not a
   seed), for `l2` 1 / (1 + distance); with other seeds, the vector seeds
   are scaled to weigh together `vector_weight:` (1) times what the others

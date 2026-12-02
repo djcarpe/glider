@@ -65,7 +65,7 @@ pub struct Context;
 const PROCEDURES: &[Spec] = &[
     Spec {
         name: "retrieve",
-        args: "(query, seeds, weights, budget, depth, types, dir, labels, props, exclude, seen, format, alpha, normalize, max_chars, max_fanout, epsilon, top, label, keys, scan, scope_labels, scope_key, scope_values, vector_space, vector, vector_of, vector_from, vector_top, vector_weight, fresh, identity, data)",
+        args: "(query, seeds, weights, budget, depth, types, dir, labels, props, exclude, seen, format, alpha, normalize, max_chars, max_fanout, epsilon, top, label, keys, scan, scope_labels, scope_key, scope_values, vector_space, vector, vector_of, vector_from, vector_top, vector_probes, vector_weight, fresh, identity, data)",
         doc: "A connected, relevance-ranked subgraph around the seeds (given, the best search hits for query, the nearest in a vector space) that fits budget tokens, within what a scope lets be seen",
     },
     Spec {

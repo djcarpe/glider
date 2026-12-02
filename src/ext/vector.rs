@@ -1691,6 +1691,7 @@ pub fn score(metric: Metric, normalized: bool, q: &[f64], s: &[u8]) -> f64 {
 struct Cand {
     score: f64,
     target: Vec<u8>,
+    rank: Vec<u8>,
 }
 
 impl PartialEq for Cand {
@@ -1708,6 +1709,7 @@ impl Ord for Cand {
     fn cmp(&self, o: &Self) -> Ordering {
         o.score
             .total_cmp(&self.score)
+            .then_with(|| self.rank.cmp(&o.rank))
             .then_with(|| self.target.cmp(&o.target))
     }
 }
@@ -1726,6 +1728,10 @@ struct Best {
 
 impl Best {
     fn competitive(&self, score: f64, target: &[u8]) -> bool {
+        self.competitive_ranked(score, target, target)
+    }
+
+    fn competitive_ranked(&self, score: f64, target: &[u8], rank: &[u8]) -> bool {
         if !score.is_finite() {
             // The caller must still check admission before reporting bad data.
             return true;
@@ -1739,17 +1745,22 @@ impl Best {
         let worst = self.heap.peek().unwrap();
         score
             .total_cmp(&worst.score)
+            .then_with(|| worst.rank.as_slice().cmp(rank))
             .then_with(|| worst.target.as_slice().cmp(target))
             .is_gt()
     }
 
     fn offer(&mut self, score: f64, target: &[u8]) {
+        self.offer_ranked(score, target, target)
+    }
+
+    fn offer_ranked(&mut self, score: f64, target: &[u8], rank: &[u8]) {
         self.scored += 1;
         if !score.is_finite() {
             self.nonfinite = true;
             return;
         }
-        if !self.competitive(score, target) {
+        if !self.competitive_ranked(score, target, rank) {
             return;
         }
         if self.heap.len() == self.top {
@@ -1758,6 +1769,7 @@ impl Best {
         self.heap.push(Cand {
             score,
             target: target.to_vec(),
+            rank: rank.to_vec(),
         });
     }
 }

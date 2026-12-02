@@ -327,6 +327,128 @@ fn vector_seeds_are_the_nearest_with_their_scores_as_weights() {
 }
 
 #[test]
+fn indexed_vector_seeds_filter_visibility_before_ranking_and_keep_identity_ties() {
+    let mut g = Graph::memory();
+    ok(&mut g, "CREATE EXTENSION context");
+    ok(&mut g, "CREATE EXTENSION vector");
+    ok(
+        &mut g,
+        "CALL vector.create(space: 'v', dims: 2, metric: 'cosine')",
+    );
+    let mut ids = Vec::new();
+    for i in 0..60 {
+        let label = if i < 30 { "Hidden" } else { "Visible" };
+        let id = g
+            .add_node(
+                &[label.into()],
+                vec![
+                    ("code".into(), Value::Text(format!("c{:02}", 59 - i))),
+                    (
+                        "group".into(),
+                        Value::Text(if i % 2 == 0 { "eligible" } else { "other" }.into()),
+                    ),
+                ],
+            )
+            .unwrap();
+        ids.push(id);
+    }
+    let all = ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let vectors = vec!["[1, 0]"; ids.len()].join(", ");
+    ok(
+        &mut g,
+        &format!("CALL vector.put(space: 'v', ids: [{all}], vectors: [{vectors}])"),
+    );
+    ok(&mut g, "CALL vector.index(space: 'v')");
+    let base = "vector_space: 'v', vector: [1, 0], vector_top: 2, scope_labels: ['Visible'], identity: 'code', depth: 0, budget: 100";
+    let exact = ok(&mut g, &format!("CALL context.retrieve({base})"));
+    let indexed = ok(
+        &mut g,
+        &format!("CALL context.retrieve({base}, vector_probes: 1)"),
+    );
+    assert_eq!(vector_seeds(&indexed), vector_seeds(&exact));
+    assert_eq!(
+        vector_seeds(&indexed)
+            .iter()
+            .map(|x| x.0.as_str())
+            .collect::<Vec<_>>(),
+        vec!["@code=\"c00\"", "@code=\"c01\""]
+    );
+    let scoped = format!("{base}, scope_key: 'group', scope_values: ['eligible']");
+    let exact = ok(&mut g, &format!("CALL context.retrieve({scoped})"));
+    let indexed = ok(
+        &mut g,
+        &format!("CALL context.retrieve({scoped}, vector_probes: 1)"),
+    );
+    assert_eq!(vector_seeds(&indexed), vector_seeds(&exact));
+    assert_eq!(
+        vector_seeds(&indexed)
+            .iter()
+            .map(|x| x.0.as_str())
+            .collect::<Vec<_>>(),
+        vec!["@code=\"c01\"", "@code=\"c03\""]
+    );
+    // The query node is excluded before the shortlist is filled.
+    let from = ok(&mut g, &format!("CALL context.retrieve(vector_space: 'v', vector_of: {}, vector_top: 1, vector_probes: 1, scope_labels: ['Visible'], depth: 0)", ids[30]));
+    assert_eq!(vector_seeds(&from)[0].0, format!("n{}", ids[31]));
+}
+
+#[test]
+fn indexed_vector_seeds_require_an_applicable_index_and_default_stays_exact() {
+    let mut g = Graph::memory();
+    ok(&mut g, "CREATE EXTENSION context");
+    ok(&mut g, "CREATE EXTENSION vector");
+    ok(
+        &mut g,
+        "CALL vector.create(space: 'cos', dims: 2, metric: 'cosine')",
+    );
+    ok(
+        &mut g,
+        "CALL vector.create(space: 'dot', dims: 2, metric: 'dot')",
+    );
+    let id = g.add_node(&["Doc".into()], vec![]).unwrap();
+    for space in ["cos", "dot"] {
+        ok(
+            &mut g,
+            &format!("CALL vector.put(space: '{space}', ids: [{id}], vectors: [[1, 0]])"),
+        );
+    }
+    let plain = ok(
+        &mut g,
+        "CALL context.retrieve(vector_space: 'cos', vector: [1, 0])",
+    );
+    assert_eq!(vector_seeds(&plain)[0].0, format!("n{id}"));
+    let e = fails(
+        &mut g,
+        "CALL context.retrieve(vector_space: 'cos', vector: [1, 0], vector_probes: 1)",
+    );
+    assert!(e.contains("vector.index"), "{e}");
+    let e = fails(
+        &mut g,
+        "CALL context.retrieve(vector_space: 'dot', vector: [1, 0], vector_probes: 1)",
+    );
+    assert!(e.contains("cosine"), "{e}");
+    for bad in ["0", "65537", "1.5", "'1'"] {
+        let e = fails(
+            &mut g,
+            &format!(
+                "CALL context.retrieve(vector_space: 'cos', vector: [1, 0], vector_probes: {bad})"
+            ),
+        );
+        assert!(e.contains("vector_probes"), "{e}");
+    }
+    ok(&mut g, "CALL vector.index(space: 'cos')");
+    let exact = ok(
+        &mut g,
+        "CALL context.retrieve(vector_space: 'cos', vector: [1, 0])",
+    );
+    assert_eq!(vector_seeds(&exact), vector_seeds(&plain));
+}
+
+#[test]
 fn vector_seeds_weigh_together_what_they_are_told_against_the_others() {
     let mut r = Rng(5);
     let (mut g, d) = graph(41, 30);

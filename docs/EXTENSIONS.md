@@ -508,6 +508,7 @@ CALL context.retrieve(query: "torque the hub nuts", budget: 1500,
 | `scope_key: k, scope_values: [...]` | Only nodes whose value of `k` is exactly one of these (same type, same value: `1` is not `1.0`; a list value matches nothing). With `scope_labels:`, both must hold. |
 | `weights: [...]` | One positive number per seed, in order; only ratios count (each is divided by the largest). Zero, negative, infinite and NaN are refused, and so is a seed given twice with two weights. |
 | `vector_space: s` | Seeds also from an exact search of node space `s`, with the query `vector: [...]`, or `vector_of: n` (n's vector, in `vector_from:` or the same space; n itself is not a result), the `vector_top:` (5) nearest. Their weights are their scores (cosine, dot; 0 or less is not a seed) or 1 / (1 + distance) (l2), scaled to weigh together `vector_weight:` (1) times the other seeds. `fresh: "require"` refuses, as data, a space not known to be fresh. |
+| `vector_probes: n` | Optionally search a built cosine angular index approximately, probing 1–65,536 buckets. Requires `CALL vector.index(space: s)` first; an unindexed or non-cosine space is refused. Candidates outside the scope and `vector_of:` itself never enter the ranked shortlist. At most `min(2 × vector_top + 16, 10000)` shortlisted candidates are reranked with exact stored-vector scores; ties use the lower id or, with `identity:`, the lower identity. The index may omit nearer vectors outside its probed buckets or shortlist, so `vector_top:` (1–9,999) is a result bound, not a recall guarantee. Without this option, vector seeds use the exact scan. |
 | `identity: k` or `[k1, k2]` | Nodes are written `@k="value"`, never by id, and every order follows content, so two databases holding the same data under other ids give the same bytes. Each handle written names its node alone among what may be seen and is accepted back in `seeds:`, `seen:` and `vector_of:`; when a value is shared (or missing) the call is refused naming it. Checked by index lookups when every label a visible node can carry has an index on the key, by a pass over what may be seen otherwise. `scan:` is refused with it. |
 | `database_facts: true` | Under a scope, also the database's facts: the committed revision and what a vector space's record says. They move with writes the scope hides, so they are withheld otherwise; what this returns is for the application, never for the reader the scope protects. |
 | `data: true` | The new shape below without any other new option. |
@@ -582,7 +583,7 @@ under 300 MB.
 - The text index is lexical (lowercased words, plural `s` dropped, no other
   stemming, a short English stopword list). Semantic search over embeddings
   is not part of it; store the embeddings in a `vector` space and pass
-  `vector_space:` (exact search, no approximate index).
+  `vector_space:` (exact by default, or approximate with `vector_probes:`).
 - A scope costs a read of each neighbour the walk looks at and, with the
   text index, a pass over the scope's nodes for the statistics unless they
   are kept (`CALL context.keep_scope(...)`, then one lookup); with

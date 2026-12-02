@@ -55,6 +55,7 @@ pub(super) const OPTIONS: &[&str] = &[
     "vector_of",
     "vector_from",
     "vector_top",
+    "vector_probes",
     "vector_weight",
     "fresh",
     "identity",
@@ -75,6 +76,7 @@ const NEW: &[&str] = &[
     "vector_of",
     "vector_from",
     "vector_top",
+    "vector_probes",
     "vector_weight",
     "identity",
     "data",
@@ -106,7 +108,7 @@ pub(super) fn check_options(a: &Args) -> Result<()> {
             let hint = if k.starts_with("scope") {
                 "; a scope is scope_labels:, scope_key: and scope_values:"
             } else if k.starts_with("vector") {
-                "; vector seeds are vector_space:, vector: or vector_of:, vector_from:, vector_top: and vector_weight:"
+                "; vector seeds are vector_space:, vector: or vector_of:, vector_from:, vector_top:, vector_probes: and vector_weight:"
             } else {
                 ""
             };

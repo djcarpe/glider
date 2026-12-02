@@ -387,6 +387,15 @@ pub(super) fn search(
             "vector_top: how many nearest nodes become seeds, from 1 to 9999".into(),
         ));
     }
+    let probes = match a.get("vector_probes") {
+        None | Some(Value::Null) => None,
+        Some(Value::Int(n)) if (1..=65536).contains(n) => Some(*n as usize),
+        _ => {
+            return Err(Error::Msg(
+                "vector_probes: give an integer from 1 to 65536".into(),
+            ))
+        }
+    };
     let given = a.get("vector").is_some_and(|v| *v != Value::Null);
     let of = names(a, "vector_of")?;
     let (q, from_node, from_state) = match (given, of.as_slice()) {
@@ -487,32 +496,66 @@ pub(super) fn search(
             None => Rc::from(&id.to_be_bytes()[..]),
         }
     };
-    let mut heap: BinaryHeap<Best> = BinaryHeap::new();
-    vector::each_score(g, &into, &q, &mut |id, score| {
-        if Some(id) == from_node || !see.sees(g, id) {
-            return Ok(true);
+    let hits = if let Some(probes) = probes {
+        if into.metric != Metric::Cosine {
+            return Err(Error::Msg(
+                "vector_probes: indexed seeds require a cosine space".into(),
+            ));
         }
-        if heap.len() == top {
-            let worst = heap.peek().unwrap();
-            match score.total_cmp(&worst.score) {
-                Ordering::Less => return Ok(true),
-                Ordering::Equal if key(id) >= worst.key => return Ok(true),
-                _ => {}
+        let opts = vector::Search {
+            top,
+            exclude: from_node.map(Target::Id),
+            ..Default::default()
+        };
+        let allowed = |target: &Target| match target {
+            Target::Id(id) => see.sees(g, *id),
+            _ => false,
+        };
+        let found = if let Some(ident) = ident {
+            let mut rank = |target: &Target| match target {
+                Target::Id(id) => ident.key(g, *id).to_vec(),
+                _ => Vec::new(),
+            };
+            vector::ann::search_ranked(g, &into, &q, &opts, probes, allowed, Some(&mut rank))?
+        } else {
+            vector::ann::search(g, &into, &q, &opts, probes, allowed)?
+        };
+        found
+            .rows
+            .into_iter()
+            .filter_map(|(target, score)| match target {
+                Target::Id(id) => Some((id, weight_of(into.metric, score))),
+                _ => None,
+            })
+            .collect()
+    } else {
+        let mut heap: BinaryHeap<Best> = BinaryHeap::new();
+        vector::each_score(g, &into, &q, &mut |id, score| {
+            if Some(id) == from_node || !see.sees(g, id) {
+                return Ok(true);
             }
-            heap.pop();
-        }
-        heap.push(Best {
-            score,
-            key: key(id),
-            id,
-        });
-        Ok(true)
-    })?;
-    let mut hits: Vec<(u64, f64)> = heap
-        .into_sorted_vec()
-        .into_iter()
-        .map(|b| (b.id, weight_of(into.metric, b.score)))
-        .collect();
+            if heap.len() == top {
+                let worst = heap.peek().unwrap();
+                match score.total_cmp(&worst.score) {
+                    Ordering::Less => return Ok(true),
+                    Ordering::Equal if key(id) >= worst.key => return Ok(true),
+                    _ => {}
+                }
+                heap.pop();
+            }
+            heap.push(Best {
+                score,
+                key: key(id),
+                id,
+            });
+            Ok(true)
+        })?;
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|b| (b.id, weight_of(into.metric, b.score)))
+            .collect()
+    };
+    let mut hits: Vec<(u64, f64)> = hits;
     hits.retain(|(_, w)| *w > 0.0);
     Ok(Some(Found::Seeds(hits, into.name.clone(), end)))
 }
