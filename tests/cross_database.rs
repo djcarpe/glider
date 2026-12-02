@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 /// The "other" database a procedure writes to, as an audit-log extension
 /// would hold one.
 static OTHER: Mutex<Option<Graph>> = Mutex::new(None);
+// The two tests that use OTHER must hold it across the nested CALL and cleanup.
+static OTHER_TEST: Mutex<()> = Mutex::new(());
 
 struct Cross;
 impl Extension for Cross {
@@ -170,6 +172,7 @@ fn dir(name: &str) -> PathBuf {
 // b's write is committed when that statement ends, durably.
 #[test]
 fn a_statement_on_another_database_is_committed_there() {
+    let _guard = OTHER_TEST.lock().unwrap();
     ext::register(Arc::new(Cross));
     let d = dir("ok");
     let bpath = d.join("b.glider");
@@ -209,6 +212,7 @@ fn a_statement_on_another_database_is_committed_there() {
 // b's half-statement is rolled back on b, and a is not blamed.
 #[test]
 fn a_failure_on_another_database_is_that_databases_alone() {
+    let _guard = OTHER_TEST.lock().unwrap();
     ext::register(Arc::new(Cross));
     let mut a = Graph::memory();
     nodes(&mut a, 10);
