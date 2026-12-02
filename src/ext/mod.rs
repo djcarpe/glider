@@ -486,7 +486,14 @@ impl Args {
         fn one(v: &Value) -> Option<u64> {
             match v {
                 Value::Int(i) if *i >= 0 => Some(*i as u64),
-                Value::Float(f) if *f >= 0.0 && f.fract() == 0.0 => Some(*f as u64),
+                Value::Float(f)
+                    if f.is_finite()
+                        && *f >= 0.0
+                        && *f < 18_446_744_073_709_551_616.0
+                        && f.fract() == 0.0 =>
+                {
+                    Some(*f as u64)
+                }
                 Value::Text(s) => {
                     let s = s.trim();
                     s.strip_prefix('n').unwrap_or(s).parse().ok()

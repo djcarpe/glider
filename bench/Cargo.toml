@@ -69,3 +69,7 @@ path = "src/bin/algobench.rs"
 [[bin]]
 name = "kept-cost"
 path = "src/bin/kept-cost.rs"
+
+[[bin]]
+name = "ctx-cost"
+path = "src/bin/ctx-cost.rs"

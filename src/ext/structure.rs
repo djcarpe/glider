@@ -75,11 +75,12 @@
 //! Every loop over nodes or edges passes through [`step`], which counts it
 //! against the statement budget.
 
-mod notation;
+pub(crate) mod notation;
 mod paths;
 mod plan;
 mod quotient;
 mod templates;
+pub(crate) use templates::exact;
 
 pub use notation::NOTATION;
 pub use plan::{CODE as TEMPLATES_CODE, LEGEND};

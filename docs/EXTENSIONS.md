@@ -495,6 +495,64 @@ in the model's context, which are linked to but not described again;
 `format: "json"` (budgeted as JSON) or `"rows"` (one row per node with its
 score and hop count).
 
+### A scope, weighted and vector seeds, identity, and the answer as data
+
+```
+CALL context.retrieve(query: "torque the hub nuts", budget: 1500,
+     scope_key: "_plant", scope_values: ["P01", "all"],       -- what may be seen
+     seeds: [412, 9], weights: [3, 1],                          -- where to start, and how much
+     vector_space: "text", vector_of: 412, vector_top: 5,       -- and from the nearest vectors
+     identity: "code")                                          -- names that hold across databases
+```
+
+| option | what it does |
+|---|---|
+| `scope_labels: [...]` | Only nodes with one of these labels may be seen. |
+| `scope_key: k, scope_values: [...]` | Only nodes whose value of `k` is exactly one of these (same type, same value: `1` is not `1.0`; a list value matches nothing). With `scope_labels:`, both must hold. |
+| `weights: [...]` | One positive number per seed, in order; only ratios count (each is divided by the largest). Zero, negative, infinite and NaN are refused, and so is a seed given twice with two weights. |
+| `vector_space: s` | Seeds also from an exact search of node space `s`, with the query `vector: [...]`, or `vector_of: n` (n's vector, in `vector_from:` or the same space; n itself is not a result), the `vector_top:` (5) nearest. Their weights are their scores (cosine, dot; 0 or less is not a seed) or 1 / (1 + distance) (l2), scaled to weigh together `vector_weight:` (1) times the other seeds. `fresh: "require"` refuses, as data, a space not known to be fresh. |
+| `vector_probes: n` | Optionally search a built cosine angular index approximately, probing 1–65,536 buckets. Requires `CALL vector.index(space: s)` first; an unindexed or non-cosine space is refused. Candidates outside the scope and `vector_of:` itself never enter the ranked shortlist. At most `min(2 × vector_top + 16, 10000)` shortlisted candidates are reranked with exact stored-vector scores; ties use the lower id or, with `identity:`, the lower identity. The index may omit nearer vectors outside its probed buckets or shortlist, so `vector_top:` (1–9,999) is a result bound, not a recall guarantee. Without this option, vector seeds use the exact scan. |
+| `identity: k` or `[k1, k2]` | Nodes are written `@k="value"`, never by id, and every order follows content, so two databases holding the same data under other ids give the same bytes. Each handle written names its node alone among what may be seen and is accepted back in `seeds:`, `seen:` and `vector_of:`; when a value is shared (or missing) the call is refused naming it. Checked by index lookups when every label a visible node can carry has an index on the key, by a pass over what may be seen otherwise. `scan:` is refused with it. |
+| `database_facts: true` | Under a scope, also the database's facts: the committed revision and what a vector space's record says. They move with writes the scope hides, so they are withheld otherwise; what this returns is for the application, never for the reader the scope protects. |
+| `data: true` | The new shape below without any other new option. |
+
+Everything outside a scope is not there for the call: not walked, counted,
+scored, searched, ranked or mentioned, an edge to it is not followed, the
+text search's statistics are those of what may be seen, and a seed naming
+it is an id that does not exist. The answer is the one the same call gives
+on a copy of the graph without the hidden nodes (tested), but for
+`revision`. How long a call takes is not covered: timing can depend on
+what is hidden. A misspelt option is refused in a call that uses any of
+these, and one whose name begins with `scope` always is.
+
+A call that uses any of these answers with what a caller acts on as data,
+in the same statement (a call that uses none answers exactly as before):
+
+| column | |
+|---|---|
+| `context`, `nodes`, `edges`, `tokens` | as before (`context`, `tokens` for JSON); the text never counts more than `budget` tokens |
+| `budget` | the budget asked for |
+| `revision` | the committed revision the answer read; null under a scope unless `database_facts: true` |
+| `reached` | nodes the walk reached |
+| `seeds` | JSON: each seed's `ref`, `from` (`given`, `query`, `vector`), `weight` and whether it is `shown` |
+| `left_out` | JSON: `nodes` reached and not shown, `edges` at shown nodes not shown, `at_least` (a lower bound), `why` (`budget`, `fanout`, `depth`, `memory`, `omission_line`) |
+| `expand` | JSON: every shown node with edges left out (`ref`, and per type its count), including what the `# more:` line had no room for; pass a `ref` back as a seed to expand it |
+| `space` | the vector space searched, or null |
+| `statistics` | under a scope with words through the text index: `kept` (the scope's kept statistics were read) or `counted` (a pass over the scope); null otherwise |
+| `slice` | the end row (see "Answers in slices"); `retrieve` answers whole, in one slice: `complete`; `kept`, `revision`, `fresh` of the space when one was searched, otherwise `revision` the committed revision. Under a scope `revision` is null and `fresh` is `unknown` unless established for what may be seen (`fresh: "require"`) or asked for (`database_facts: true`) |
+
+A scope's text statistics can be kept: `CALL context.keep_scope(scope_key:
+"_plant", scope_values: ["P01", "all"])` counts them once and every write
+keeps them current; `context.scopes()` lists them, `context.drop_scope(...)`
+drops one, and building or dropping the index removes them. A scoped call
+with words then reads one record instead of the scope, and says
+`statistics: "kept"`; without one it counts, says `counted`, and answers
+the same. A maintenance job keeps the scopes the application serves.
+
+With `format: "rows"`, each node row adds `seed`, `left`, and `revision`,
+`reached`, `left_out`, `space`. A refusal under `fresh: "require"` is the
+cannot-answer shape: only the `slice` column, reason `stale`.
+
 ### Using it from an agent
 
 Give the model the schema card once and three tools:
@@ -527,7 +585,15 @@ under 300 MB.
   word, one per symbol), not a tokenizer. It errs high on symbols.
 - The text index is lexical (lowercased words, plural `s` dropped, no other
   stemming, a short English stopword list). Semantic search over embeddings
-  is not part of it; pass the ids from your own vector search as `seeds:`.
+  is not part of it; store the embeddings in a `vector` space and pass
+  `vector_space:` (exact by default, or approximate with `vector_probes:`).
+- A scope costs a read of each neighbour the walk looks at and, with the
+  text index, a pass over the scope's nodes for the statistics unless they
+  are kept (`CALL context.keep_scope(...)`, then one lookup); with
+  `identity:` a shown hub has all its neighbours read, the index reads every
+  posting of the query's words, and each handle is checked by index lookups
+  (`CREATE INDEX ON :L(key)` for every label a visible node can carry), or
+  a pass over what may be seen without them.
 - The text index follows node writes only; edge properties are not indexed.
 - A database made by `Graph::bulk_load` has nothing installed: install the
   extension and run `CALL context.index()` after it. `migrate`, imports

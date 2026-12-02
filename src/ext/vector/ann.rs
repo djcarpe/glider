@@ -178,6 +178,20 @@ pub fn search(
     probes: usize,
     mut allowed: impl FnMut(&Target) -> bool,
 ) -> Result<Found> {
+    search_ranked(g, s, q, opts, probes, &mut allowed, None)
+}
+
+/// Context can order equal scores by stable identity. The rank key is
+/// evaluated only for admitted targets, before either shortlist is ranked.
+pub(crate) fn search_ranked(
+    g: &Graph,
+    s: &Space,
+    q: &[f64],
+    opts: &Search,
+    probes: usize,
+    mut allowed: impl FnMut(&Target) -> bool,
+    mut rank: Option<&mut dyn FnMut(&Target) -> Vec<u8>>,
+) -> Result<Found> {
     if !(1..=65536).contains(&probes) || q.len() != s.dims || !q.iter().all(|x| x.is_finite()) {
         return Err(Error::Msg(
             "indexed search requires a prepared query and 1..65536 probes".into(),
@@ -225,7 +239,7 @@ pub fn search(
                 // The threshold contains only admitted targets. A worse row
                 // cannot change the shortlist, whatever its access scope.
                 // Every row that can enter still needs the live checks below.
-                if !best.competitive(score, raw) {
+                if rank.is_none() && !best.competitive(score, raw) {
                     return Ok(());
                 }
                 if !opts.labels.is_empty() {
@@ -237,7 +251,12 @@ pub fn search(
                     }
                 }
                 if allowed(&t) {
-                    best.offer(score, raw);
+                    if let Some(rank) = rank.as_mut() {
+                        let key = rank(&t);
+                        best.offer_ranked(score, raw, &key);
+                    } else {
+                        best.offer(score, raw);
+                    }
                 }
                 Ok(())
             })();
@@ -261,7 +280,11 @@ pub fn search(
         if packed.len() != s.dims * 4 {
             return Err(Error::Msg("bad vector length in angular index".into()));
         }
-        exact.offer(score(s.metric, s.normalized, q, &packed), &candidate.target);
+        exact.offer_ranked(
+            score(s.metric, s.normalized, q, &packed),
+            &candidate.target,
+            &candidate.rank,
+        );
     }
     if exact.nonfinite || best.nonfinite {
         return Err(Error::Msg("nonfinite indexed score".into()));

@@ -1,7 +1,7 @@
 //! mfg-bench: the baseline over a manufacturing graph from `mfg-gen`.
 //!
 //!   mfg-bench --data DIR [--tiers memory,file] [--budgets 250,1000,4000]
-//!             [--only stats,retrieve,check,structure,templates,changes,vector,embed,quotient,louvain,relate,...] [--dims 64,384,768]
+//!             [--only stats,retrieve,check,structure,templates,changes,vector,embed,context,quotient,louvain,relate,...] [--dims 64,384,768]
 //!             [--out FILE] [--label NAME] [--detail]
 //!
 //! Loads DIR/graph.jsonl into glider (in memory, and as a file in DIR), then
@@ -42,6 +42,7 @@ const MEASURES: &[(&str, Measure)] = &[
     ("changes", changes),
     ("vector", vector),
     ("embed", embed),
+    ("context", context),
     ("quotient", quotient),
     ("louvain", louvain),
     ("relate", relate),
@@ -2380,6 +2381,382 @@ fn embed(run: &mut Run) -> Result<(), String> {
     run.run("CALL structure.drop(name: 'embedcmp')", &[])?;
     if run.tier == "file" {
         run.g.checkpoint().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- context (G15)
+
+/// Words of a text for the supplied text space: lowercase alphanumeric
+/// runs of three characters or more.
+fn space_words(s: &str, mut f: impl FnMut(&str)) {
+    let mut w = String::new();
+    for c in s.chars().chain(std::iter::once(' ')) {
+        if c.is_alphanumeric() {
+            w.extend(c.to_lowercase());
+        } else {
+            if w.len() >= 3 {
+                f(&w);
+            }
+            w.clear();
+        }
+    }
+}
+
+fn fnv64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// The supplied text space's vector of a text: TF-IDF over its words,
+/// hashed (FNV-1a) into `dims` with a sign from the hash, at unit length.
+/// A lexical stand-in for a text model an application would run; None
+/// when the text has no word the space knows.
+fn embed_text(
+    text: &str,
+    idf: &std::collections::HashMap<String, f64>,
+    dims: usize,
+) -> Option<Vec<f64>> {
+    let mut tf: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    space_words(text, |w| *tf.entry(w.to_string()).or_default() += 1.0);
+    let mut v = vec![0.0f64; dims];
+    for (w, n) in tf {
+        let Some(&i) = idf.get(&w) else { continue };
+        let h = fnv64(&w);
+        let sign = if h >> 63 == 1 { -1.0 } else { 1.0 };
+        v[(h % dims as u64) as usize] += sign * n * i;
+    }
+    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if norm == 0.0 {
+        return None;
+    }
+    Some(v.iter().map(|x| x / norm).collect())
+}
+
+/// The plant each node belongs to (its code, `P01`), down the hierarchy
+/// from each plant and, for a work order, through its line; `all` for the
+/// catalogue every plant shares (the enterprise, suppliers, models, tools,
+/// parts and standard instructions). Written as `_plant`, a key that is
+/// never shown and never indexed, so that today's call reads the graph it
+/// read before.
+fn tag_plants(g: &mut Graph) -> Result<std::collections::HashMap<u64, String>, String> {
+    use glider::graph::Dir;
+    let mut plant: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    let down: Vec<u32> = [
+        "HAS_SHOP",
+        "HAS_LINE",
+        "HAS_STATION",
+        "HAS_SIDE",
+        "HAS_LOCATION",
+        "HAS_ELEMENT",
+        "HAS_INSTRUCTION",
+    ]
+    .iter()
+    .filter_map(|t| g.strings.lookup(t))
+    .collect();
+    for p in g.nodes_with_label("Plant") {
+        let code = match g.node_prop(p, "code") {
+            Some(Value::Text(c)) => c,
+            _ => continue,
+        };
+        let mut stack = vec![p];
+        while let Some(u) = stack.pop() {
+            if plant.insert(u, code.clone()).is_some() {
+                continue;
+            }
+            g.for_each_adj(u, Dir::Out, None, |a| {
+                if down.contains(&a.etype) {
+                    stack.push(a.other);
+                }
+            });
+        }
+    }
+    let on_line = g.strings.lookup("ON_LINE");
+    for o in g.nodes_with_label("WorkOrder") {
+        let mut line = None;
+        g.for_each_adj(o, Dir::Out, on_line, |a| line = Some(a.other));
+        if let Some(c) = line.and_then(|l| plant.get(&l).cloned()) {
+            plant.insert(o, c);
+        }
+    }
+    let mut ids: Vec<u64> = Vec::new();
+    g.scan_nodes(None, 0, usize::MAX, &mut |id| {
+        ids.push(id);
+        true
+    });
+    for chunk in ids.chunks(10_000) {
+        g.begin().map_err(|e| e.to_string())?;
+        for &id in chunk {
+            let v = plant.get(&id).cloned().unwrap_or_else(|| "all".into());
+            g.set_node_prop(id, "_plant", Value::Text(v))
+                .map_err(|e| e.to_string())?;
+        }
+        g.commit().map_err(|e| e.to_string())?;
+    }
+    Ok(plant)
+}
+
+/// `context.retrieve` with what G15 added, against today's call, on the
+/// same graph: recall and precision by kind of question at each budget for
+/// the anchors (`seeds`) and the words (`query`), each as today, with a
+/// scope (the plant of the question's anchors, and the catalogue), with
+/// seeds from a supplied text space (a `WorkInstruction` anchor's vector,
+/// otherwise the vector of the words), and with both. Under a scope,
+/// `recall_visible` counts only the expected nodes the scope lets be seen.
+fn context(run: &mut Run) -> Result<(), String> {
+    if run.g.extension_version("context").is_none() {
+        run.run("CREATE EXTENSION context", &[])?;
+    }
+    if glider::ext::text::config(&run.g).is_none() {
+        run.run("CALL context.index()", &[])?;
+    }
+    let t = Instant::now();
+    let plant = tag_plants(&mut run.g)?;
+    let tag_ms = t.elapsed().as_secs_f64() * 1e3;
+    // The supplied text space over the instructions' titles and texts.
+    let dims = 128usize;
+    let t = Instant::now();
+    let wis = run.g.nodes_with_label("WorkInstruction");
+    let text_of = |g: &Graph, id: u64| -> String {
+        let mut s = String::new();
+        for k in ["title", "text"] {
+            if let Some(Value::Text(t)) = g.node_prop(id, k) {
+                s.push_str(&t);
+                s.push(' ');
+            }
+        }
+        s
+    };
+    let mut df: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for &id in &wis {
+        let mut seen = BTreeSet::new();
+        space_words(&text_of(&run.g, id), |w| {
+            if seen.insert(w.to_string()) {
+                *df.entry(w.to_string()).or_default() += 1;
+            }
+        });
+    }
+    let n = wis.len().max(1) as f64;
+    let idf: std::collections::HashMap<String, f64> = df
+        .into_iter()
+        .map(|(w, d)| (w, (n / d as f64).ln() + 1.0))
+        .collect();
+    if run.g.extension_version("vector").is_none() {
+        run.run("CREATE EXTENSION vector", &[])?;
+    }
+    if glider::ext::vector::space(&run.g, "text").is_some() {
+        run.run("CALL vector.drop(space: 'text')", &[])?;
+    }
+    run.run(
+        &format!("CALL vector.create(space: 'text', dims: {dims}, metric: 'cosine', labels: ['WorkInstruction'], model: 'hashed tf-idf', model_version: '1')"),
+        &[],
+    )?;
+    let space = glider::ext::vector::space(&run.g, "text").unwrap();
+    let mut has_vector: BTreeSet<u64> = BTreeSet::new();
+    for chunk in wis.chunks(5_000) {
+        let items: Vec<glider::ext::vector::Item> = chunk
+            .iter()
+            .filter_map(|&id| {
+                embed_text(&text_of(&run.g, id), &idf, dims).map(|v| {
+                    has_vector.insert(id);
+                    glider::ext::vector::Item {
+                        target: glider::ext::vector::Target::Id(id),
+                        vector: v,
+                        hash: None,
+                    }
+                })
+            })
+            .collect();
+        run.g.begin().map_err(|e| e.to_string())?;
+        glider::ext::vector::put(&mut run.g, &space, &items).map_err(|e| e.to_string())?;
+        run.g.commit().map_err(|e| e.to_string())?;
+    }
+    let space_ms = t.elapsed().as_secs_f64() * 1e3;
+    run.emit(
+        "context.setup",
+        Obj::new()
+            .raw("tag_ms", &format!("{tag_ms:.0}"))
+            .u("instructions", wis.len() as u64)
+            .u("vectors", has_vector.len() as u64)
+            .u("dims", dims as u64)
+            .raw("space_ms", &format!("{space_ms:.0}")),
+    );
+    let mut kinds: Vec<String> = run.questions.iter().map(|q| q.kind.clone()).collect();
+    kinds.sort();
+    kinds.dedup();
+    let questions = run.questions;
+    let visible = |plant_code: &str, id: u64| -> bool {
+        match plant.get(&id) {
+            Some(p) => p == plant_code,
+            None => true,
+        }
+    };
+    let modes = [
+        "seeds",
+        "query",
+        "seeds+scope",
+        "query+scope",
+        "seeds+vector",
+        "query+vector",
+        "seeds+vector+scope",
+        "query+vector+scope",
+    ];
+    for mode in modes {
+        let scoped = mode.contains("scope");
+        let vectored = mode.contains("vector");
+        for budget in run.budgets.clone() {
+            #[derive(Default)]
+            struct T {
+                n: usize,
+                recall: f64,
+                recall_visible: f64,
+                visible_n: usize,
+                precision: f64,
+                tokens: f64,
+                shown: f64,
+                ms: Vec<f64>,
+            }
+            let mut tallies: Vec<(String, T)> = kinds
+                .iter()
+                .map(|k| (k.clone(), T::default()))
+                .chain(std::iter::once(("all".to_string(), T::default())))
+                .collect();
+            for q in questions {
+                if q.expected.is_empty() {
+                    continue;
+                }
+                let code = q
+                    .anchors
+                    .iter()
+                    .find_map(|a| plant.get(a).cloned())
+                    .unwrap_or_else(|| "P01".into());
+                let mut args = vec![format!("budget: {budget}")];
+                let mut params: Vec<(String, Value)> = Vec::new();
+                if mode.starts_with("seeds") {
+                    args.push("seeds: $s".into());
+                    params.push((
+                        "s".into(),
+                        Value::List(q.anchors.iter().map(|&a| Value::Int(a as i64)).collect()),
+                    ));
+                } else {
+                    args.push("query: $q".into());
+                    params.push(("q".into(), Value::Text(q.query.clone())));
+                }
+                if scoped {
+                    args.push("scope_key: '_plant', scope_values: [$p, 'all']".into());
+                    params.push(("p".into(), Value::Text(code.clone())));
+                }
+                if vectored {
+                    let from = q.anchors.iter().find(|a| has_vector.contains(a)).copied();
+                    match (mode.starts_with("seeds"), from) {
+                        (true, Some(a)) => {
+                            args.push("vector_space: 'text', vector_of: $a".into());
+                            params.push(("a".into(), Value::Int(a as i64)));
+                        }
+                        _ => {
+                            if let Some(v) = embed_text(&q.query, &idf, dims) {
+                                args.push("vector_space: 'text', vector: $v".into());
+                                params.push((
+                                    "v".into(),
+                                    Value::List(v.into_iter().map(Value::Float).collect()),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if !scoped && !vectored {
+                    args.push("data: true".into());
+                }
+                let src = format!("CALL context.retrieve({})", args.join(", "));
+                let (r, ms) = match run.run(&src, &params) {
+                    Ok(x) => x,
+                    // a scope can leave nothing to start from: nothing shown
+                    Err(e) if e.contains("nothing") || e.contains("needs seeds") => (
+                        glider::query::QueryResult::table(
+                            vec!["context".into(), "tokens".into()],
+                            vec![vec![Value::Text(String::new()), Value::Int(0)]],
+                        ),
+                        0.0,
+                    ),
+                    Err(e) => return Err(e),
+                };
+                let at = |name: &str| r.columns.iter().position(|c| c == name);
+                let row = r.rows.first();
+                let text = match row.and_then(|row| row.first()) {
+                    Some(Value::Text(t)) => t.clone(),
+                    _ => String::new(),
+                };
+                let tokens = at("tokens")
+                    .and_then(|i| row.and_then(|row| row.get(i)))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as f64;
+                let shown = card_ids(&text);
+                let anchors: BTreeSet<u64> = q.anchors.iter().copied().collect();
+                let hit = q.expected.iter().filter(|i| shown.contains(i)).count();
+                let expected_visible: Vec<u64> = q
+                    .expected
+                    .iter()
+                    .copied()
+                    .filter(|&i| visible(&code, i))
+                    .collect();
+                let hit_visible = expected_visible
+                    .iter()
+                    .filter(|i| shown.contains(i))
+                    .count();
+                let others = shown.iter().filter(|i| !anchors.contains(i)).count();
+                let others_hit = q
+                    .expected
+                    .iter()
+                    .filter(|i| shown.contains(i) && !anchors.contains(i))
+                    .count();
+                for (k, t) in tallies.iter_mut() {
+                    if k == &q.kind || k == "all" {
+                        t.n += 1;
+                        t.recall += hit as f64 / q.expected.len() as f64;
+                        if !expected_visible.is_empty() {
+                            t.visible_n += 1;
+                            t.recall_visible += hit_visible as f64 / expected_visible.len() as f64;
+                        }
+                        t.precision += if others == 0 {
+                            0.0
+                        } else {
+                            others_hit as f64 / others as f64
+                        };
+                        t.tokens += tokens;
+                        t.shown += shown.len() as f64;
+                        t.ms.push(ms);
+                    }
+                }
+            }
+            for (k, mut t) in tallies {
+                if t.n == 0 {
+                    continue;
+                }
+                let n = t.n as f64;
+                run.emit(
+                    "context",
+                    Obj::new()
+                        .s("mode", mode)
+                        .u("budget", budget as u64)
+                        .s("kind", &k)
+                        .u("questions", t.n as u64)
+                        .raw("recall", &format!("{:.3}", t.recall / n))
+                        .raw(
+                            "recall_visible",
+                            &format!("{:.3}", t.recall_visible / (t.visible_n.max(1)) as f64),
+                        )
+                        .raw("precision", &format!("{:.3}", t.precision / n))
+                        .raw("tokens", &format!("{:.0}", t.tokens / n))
+                        .raw("shown", &format!("{:.1}", t.shown / n))
+                        .raw("ms_p50", &format!("{:.3}", pct(&mut t.ms, 0.5)))
+                        .raw("ms_max", &format!("{:.3}", pct(&mut t.ms, 1.0))),
+                );
+            }
+        }
     }
     Ok(())
 }

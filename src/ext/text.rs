@@ -175,6 +175,13 @@ pub fn on_node_write(
 ) -> Result<()> {
     let old = before.and_then(|(l, p)| doc_terms(c, l, p));
     let new = after.and_then(|(l, p)| doc_terms(c, l, p));
+    keep_scopes_on_write(
+        g,
+        before,
+        after,
+        old.as_ref().map(|d| d.1),
+        new.as_ref().map(|d| d.1),
+    )?;
     if old == new {
         return Ok(());
     }
@@ -226,7 +233,7 @@ pub struct Built {
 }
 
 fn clear_data(g: &mut Graph) -> Result<()> {
-    for prefix in [&b"p"[..], b"f", b"l", b"s"] {
+    for prefix in [&b"p"[..], b"f", b"l", b"s", SCOPE, SCOPE_NAME] {
         loop {
             let mut batch = Vec::new();
             g.ext_scan(NS, prefix, &mut |k, _| {
@@ -349,6 +356,130 @@ pub fn drop_index(g: &mut Graph) -> Result<()> {
     g.ext_write(NS, Vec::new(), vec![CONFIG.to_vec()])
 }
 
+// ------------------------------------------------------- kept scope statistics
+
+/// The prefix of kept statistics for a scope (`context.keep_scope`):
+/// `q` and the scope's canonical form -> its documents and their total
+/// length, kept current by every node write, as the index's own `s` is.
+const SCOPE: &[u8] = b"q";
+/// `r` and the canonical form -> the scope as the caller gave it, JSON.
+const SCOPE_NAME: &[u8] = b"r";
+
+fn scope_key(canonical: &[u8]) -> Vec<u8> {
+    let mut k = SCOPE.to_vec();
+    k.extend_from_slice(canonical);
+    k
+}
+
+/// The kept statistics of a scope: (documents, total length), None when
+/// none are kept for it. One lookup; a record present is current, since
+/// every write keeps it so in its own transaction and building or dropping
+/// the index removes it.
+pub fn scope_stats(g: &Graph, canonical: &[u8]) -> Option<(u64, u64)> {
+    let b = g.ext_get(NS, &scope_key(canonical))?;
+    let mut r = Reader::new(&b);
+    Some((r.varint().ok()?, r.varint().ok()?))
+}
+
+pub fn keep_scope(
+    g: &mut Graph,
+    canonical: &[u8],
+    shown: &str,
+    docs: u64,
+    total: u64,
+) -> Result<()> {
+    let mut name = SCOPE_NAME.to_vec();
+    name.extend_from_slice(canonical);
+    g.ext_write(
+        NS,
+        vec![
+            (scope_key(canonical), stats_val(docs, total)),
+            (name, shown.as_bytes().to_vec()),
+        ],
+        Vec::new(),
+    )
+}
+
+/// The scope as `keep_scope` was given it.
+pub fn scope_shown(g: &Graph, canonical: &[u8]) -> String {
+    let mut name = SCOPE_NAME.to_vec();
+    name.extend_from_slice(canonical);
+    g.ext_get(NS, &name)
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default()
+}
+
+pub fn drop_scope(g: &mut Graph, canonical: &[u8]) -> Result<bool> {
+    let k = scope_key(canonical);
+    if g.ext_get(NS, &k).is_none() {
+        return Ok(false);
+    }
+    let mut name = SCOPE_NAME.to_vec();
+    name.extend_from_slice(canonical);
+    g.ext_write(NS, Vec::new(), vec![k, name])?;
+    Ok(true)
+}
+
+/// Every kept scope: (canonical form, documents, total length).
+pub fn scopes(g: &Graph) -> Vec<(Vec<u8>, u64, u64)> {
+    let mut out = Vec::new();
+    g.ext_scan(NS, SCOPE, &mut |k, v| {
+        let mut r = Reader::new(v);
+        if let (Ok(d), Ok(t)) = (r.varint(), r.varint()) {
+            out.push((k[SCOPE.len()..].to_vec(), d, t));
+        }
+        true
+    });
+    out
+}
+
+/// After a node write, each kept scope's statistics: take off what the
+/// node counted before if it could be seen then, add what it counts now if
+/// it can be seen now. A database with no kept scope pays one seek.
+fn keep_scopes_on_write(
+    g: &mut Graph,
+    before: Option<NodeView<'_>>,
+    after: Option<NodeView<'_>>,
+    old_len: Option<u32>,
+    new_len: Option<u32>,
+) -> Result<()> {
+    let kept = scopes(g);
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let mut puts = Vec::new();
+    for (canonical, docs, total) in kept {
+        let Some(scope) = super::context::scope::image(&canonical) else {
+            continue;
+        };
+        let was = match (before, old_len) {
+            (Some((l, p)), Some(n)) if scope.sees(l, p) => Some(n as u64),
+            _ => None,
+        };
+        let now = match (after, new_len) {
+            (Some((l, p)), Some(n)) if scope.sees(l, p) => Some(n as u64),
+            _ => None,
+        };
+        if was == now {
+            continue;
+        }
+        let (mut d, mut t) = (docs, total);
+        if let Some(n) = was {
+            d = d.saturating_sub(1);
+            t = t.saturating_sub(n);
+        }
+        if let Some(n) = now {
+            d += 1;
+            t += n;
+        }
+        puts.push((scope_key(&canonical), stats_val(d, t)));
+    }
+    if puts.is_empty() {
+        return Ok(());
+    }
+    g.ext_write(NS, puts, Vec::new())
+}
+
 /// BM25 through the index: (node, score) best first, the postings read,
 /// and how many documents matched any term.
 pub fn search(
@@ -423,6 +554,170 @@ pub fn search(
         })
         .collect();
     out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.truncate(top);
+    (out, read, matched)
+}
+
+/// The length the index records for a node's text, when it covers it.
+pub fn doc_len(g: &Graph, id: u64) -> Option<u64> {
+    g.ext_get(NS, &len_key(id)).map(|b| varint(&b))
+}
+
+/// What a search may see, for `context.retrieve(scope_...)`: only the
+/// postings of nodes `sees` lets through count, and the statistics are
+/// those of the visible documents alone (`docs`, their number and total
+/// length, which the caller counts), so that the scores are those an
+/// index over a graph holding only the visible nodes gives.
+pub struct Within<'a> {
+    pub sees: &'a dyn Fn(u64) -> bool,
+    pub docs: (u64, u64),
+}
+
+/// How [`search_with`] reads and ranks.
+pub struct Order<'a> {
+    /// Ties to the node this puts first.
+    pub cmp: &'a dyn Fn(u64, u64) -> std::cmp::Ordering,
+    /// Read every posting of a term, not the first [`MAX_POSTINGS`] by
+    /// id, so that which are read does not depend on ids
+    /// (`retrieve(identity:)`).
+    pub every: bool,
+}
+
+/// [`search`], within what may be seen, with ties to the node `cmp` puts
+/// first.
+pub fn search_with(
+    g: &Graph,
+    q: &str,
+    top: usize,
+    label: Option<u32>,
+    within: Option<&Within<'_>>,
+    order_by: &Order<'_>,
+) -> (Vec<(u64, f64)>, usize, usize) {
+    let cmp = order_by.cmp;
+    let cap = if order_by.every {
+        usize::MAX
+    } else {
+        MAX_POSTINGS
+    };
+    let qt = query_terms(q);
+    let (docs, total) = match within {
+        Some(w) => w.docs,
+        None => stats(g),
+    };
+    let n = docs.max(1) as f64;
+    let avg = (total as f64 / n).max(1.0);
+    let (k1, b) = (1.2, 0.75);
+    let prefix_of = |t: &str| {
+        let mut prefix = vec![b'p'];
+        prefix.extend_from_slice(t.as_bytes());
+        prefix.push(0);
+        prefix
+    };
+    // Within a scope a term's document frequency is its visible postings,
+    // all of them counted; the first MAX_POSTINGS of them are kept, as an
+    // index without the hidden nodes would read them.
+    let mut kept: Vec<Vec<(u64, u32)>> = Vec::new();
+    let mut read = 0usize;
+    let mut terms: Vec<(String, u64)> = match within {
+        None => qt
+            .into_iter()
+            .filter_map(|t| {
+                let df = g.ext_get(NS, &df_key(&t)).map(|b| varint(&b))?;
+                Some((t, df))
+            })
+            .collect(),
+        Some(w) => {
+            let mut out = Vec::new();
+            for t in qt {
+                if g.ext_get(NS, &df_key(&t)).is_none() {
+                    continue;
+                }
+                let mut df = 0u64;
+                let mut list = Vec::new();
+                g.ext_scan(NS, &prefix_of(&t), &mut |k, v| {
+                    // a posting is a node looked at; a stop is returned by the caller
+                    if crate::meter::spent(1) {
+                        return false;
+                    }
+                    read += 1;
+                    let node = u64::from_be_bytes(k[k.len() - 8..].try_into().unwrap());
+                    if !(w.sees)(node) {
+                        return true;
+                    }
+                    df += 1;
+                    if list.len() < cap {
+                        list.push((node, varint(v) as u32));
+                    }
+                    true
+                });
+                if df > 0 {
+                    out.push((t, df));
+                    kept.push(list);
+                }
+            }
+            out
+        }
+    };
+    let mut order: Vec<usize> = (0..terms.len()).collect();
+    order.sort_by_key(|&i| terms[i].1);
+    terms = order.iter().map(|&i| terms[i].clone()).collect();
+    let mut acc = id_map::<(f64, Vec<(f64, u32)>)>();
+    for (slot, (t, df)) in terms.iter().enumerate() {
+        let idf = (1.0 + (n - *df as f64 + 0.5) / (*df as f64 + 0.5)).ln();
+        let mut add = |node: u64, f: u32| {
+            let e = acc.entry(node).or_insert((0.0, Vec::new()));
+            // Without length normalisation for now; exact below.
+            e.0 += idf * f as f64 * (k1 + 1.0) / (f as f64 + k1);
+            e.1.push((idf, f));
+        };
+        if within.is_some() {
+            for &(node, f) in &kept[order[slot]] {
+                add(node, f);
+            }
+            continue;
+        }
+        let mut count = 0usize;
+        g.ext_scan(NS, &prefix_of(t), &mut |k, v| {
+            let node = u64::from_be_bytes(k[k.len() - 8..].try_into().unwrap());
+            add(node, varint(v) as u32);
+            count += 1;
+            // a posting is a node looked at; a stop is returned by the caller
+            count < cap && !crate::meter::spent(1)
+        });
+        read += count;
+    }
+    let matched = acc.len();
+    // (node, partial score, (idf, tf) per matched term)
+    type Scored = (u64, f64, Vec<(f64, u32)>);
+    let mut cands: Vec<Scored> = acc.into_iter().map(|(id, (s, tf))| (id, s, tf)).collect();
+    cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| cmp(a.0, b.0)));
+    cands.truncate((top * 16).max(256));
+    let phrase = q.trim().to_lowercase();
+    let mut out: Vec<(u64, f64)> = cands
+        .into_iter()
+        .filter(|(id, _, _)| label.map_or(true, |l| g.has_label(*id, l)))
+        .map(|(id, _, tf)| {
+            let len = g
+                .ext_get(NS, &len_key(id))
+                .map(|b| varint(&b))
+                .unwrap_or(avg as u64) as f64;
+            let mut s: f64 = tf
+                .iter()
+                .map(|&(idf, f)| {
+                    idf * f as f64 * (k1 + 1.0) / (f as f64 + k1 * (1.0 - b + b * len / avg))
+                })
+                .sum();
+            for key in ["name", "title"] {
+                if let Some(Value::Text(v)) = g.node_prop(id, key) {
+                    if v.trim().to_lowercase() == phrase {
+                        s += 10.0;
+                    }
+                }
+            }
+            (id, s)
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| cmp(a.0, b.0)));
     out.truncate(top);
     (out, read, matched)
 }
